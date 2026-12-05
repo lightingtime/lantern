@@ -163,6 +163,7 @@ pub async fn stream_chat<R: Runtime>(
         if !api_key.is_empty() {
             request = request.bearer_auth(api_key);
         }
+        request = crate::ai::opencode::apply(request, base_url);
 
         let response = tokio::time::timeout(crate::ai::FIRST_BYTE_TIMEOUT, request.send())
             .await

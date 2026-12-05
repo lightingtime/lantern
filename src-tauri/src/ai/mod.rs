@@ -4,6 +4,7 @@ pub mod grounding;
 pub mod oauth;
 pub mod openai_compat;
 pub mod openai_responses;
+mod opencode;
 pub mod request_counts;
 pub mod router;
 mod sse;
