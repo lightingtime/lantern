@@ -7,9 +7,10 @@
 //! so the frontend tries this source and falls back to system voices. Misses are
 //! cached so the second attempt at the same text falls back instantly.
 //!
-//! The custom source posts to any OpenAI-compatible `/audio/speech` endpoint. It
-//! is metered, so it is only ever used when the user has explicitly selected it;
-//! the dictionary never escalates to it as a fallback.
+//! The custom source speaks two protocols: any OpenAI-compatible `/audio/speech`
+//! endpoint, or Xiaomi MiMo's `/chat/completions` audio output. It is metered, so
+//! it is only ever used when the user has explicitly selected it; the dictionary
+//! never escalates to it as a fallback.
 //!
 //! The Edge source drives the same neural voices Edge's Read aloud uses, over
 //! Microsoft's unofficial WebSocket protocol. It is free and needs no setup, but
@@ -101,6 +102,19 @@ const CUSTOM_SPEED_SETTING: &str = "tts_speed";
 const CUSTOM_CACHE_PASSAGES_SETTING: &str = "tts_cache_passages";
 /// The range OpenAI-compatible speech endpoints accept for `speed`.
 const CUSTOM_SPEED_RANGE: (f64, f64) = (0.25, 4.0);
+/// Which HTTP shape the custom source speaks: `openai` posts to `/audio/speech`,
+/// `mimo` asks `/chat/completions` for an audio block.
+const CUSTOM_PROTOCOL_SETTING: &str = "tts_protocol";
+/// MiMo picks a voice by name from its own catalogue instead of mapping the two
+/// accents, so it gets its own setting rather than reusing `tts_voice_us`.
+const CUSTOM_MIMO_VOICE_SETTING: &str = "tts_mimo_voice";
+/// Optional stage direction sent ahead of the text: MiMo treats the user turn as
+/// a style instruction for the assistant turn it reads aloud.
+const CUSTOM_MIMO_STYLE_SETTING: &str = "tts_mimo_style";
+const MIMO_DEFAULT_VOICE: &str = "mimo_default";
+/// MiMo returns the whole clip in one completion, which may take longer than a
+/// speech endpoint that streams nothing but bytes.
+const MIMO_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The source has no audio for this text. Cached; callers fall back silently.
 const ERR_NOT_IN_DICTIONARY: &str = "SPEECH_NOT_IN_DICTIONARY";
@@ -190,14 +204,21 @@ impl SourceIdentity {
     fn custom(config: &CustomConfig, accent: Accent) -> Self {
         // Speed belongs here: the provider bakes it into the audio, so two
         // speeds are two different clips rather than one clip played back
-        // differently.
-        Self(format!(
-            "openai|{}|{}|{}|{:.2}",
+        // differently. The style instruction is part of the identity too, or a
+        // changed direction would serve the old delivery from the cache.
+        let mut key = format!(
+            "{}|{}|{}|{}|{:.2}",
+            config.protocol.as_str(),
             config.base_url,
             config.model,
-            config.voice(accent),
+            config.requested_voice(accent),
             config.speed,
-        ))
+        );
+        if config.protocol == CustomProtocol::Mimo {
+            key.push('|');
+            key.push_str(&config.mimo_style);
+        }
+        Self(key)
     }
 }
 
@@ -324,13 +345,44 @@ fn evict(pinned: &HashSet<String>) -> AppResult<u64> {
     Ok(total)
 }
 
-/// Provider settings for the OpenAI-compatible source. The key lives in the
-/// secrets store, never in the settings table.
+/// Which HTTP shape the custom source speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustomProtocol {
+    /// OpenAI's `POST /audio/speech`: JSON in, raw audio out.
+    OpenAi,
+    /// Xiaomi MiMo's `POST /chat/completions` with an `audio` output block: the
+    /// clip arrives base64-encoded inside a chat completion.
+    Mimo,
+}
+
+impl CustomProtocol {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("mimo") => Self::Mimo,
+            _ => Self::OpenAi,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Mimo => "mimo",
+        }
+    }
+}
+
+/// Provider settings for the custom source. The key lives in the secrets store,
+/// never in the settings table.
 struct CustomConfig {
+    protocol: CustomProtocol,
     base_url: String,
     model: String,
     voice_uk: String,
     voice_us: String,
+    /// MiMo's named voice; the two accents do not apply to it.
+    mimo_voice: String,
+    /// Optional style instruction for MiMo, sent as the user turn.
+    mimo_style: String,
     speed: f64,
     api_key: String,
     /// Whether passage-length audio from this provider is kept on disk.
@@ -348,14 +400,27 @@ impl CustomConfig {
         }
     }
 
+    /// The voice that actually gets requested, which for MiMo ignores the accent.
+    fn requested_voice(&self, accent: Accent) -> &str {
+        match self.protocol {
+            CustomProtocol::OpenAi => self.voice(accent),
+            CustomProtocol::Mimo => &self.mimo_voice,
+        }
+    }
+
     /// `https://api.openai.com/v1` and `https://api.openai.com/v1/` must behave
-    /// the same, and a pasted full endpoint should not become `/audio/speech/audio/speech`.
+    /// the same, and a pasted full endpoint should not become
+    /// `/audio/speech/audio/speech`.
     fn endpoint(&self) -> String {
         let base = self.base_url.trim_end_matches('/');
-        if base.ends_with("/audio/speech") {
+        let suffix = match self.protocol {
+            CustomProtocol::OpenAi => "/audio/speech",
+            CustomProtocol::Mimo => "/chat/completions",
+        };
+        if base.ends_with(suffix) {
             base.to_string()
         } else {
-            format!("{base}/audio/speech")
+            format!("{base}{suffix}")
         }
     }
 }
@@ -432,12 +497,16 @@ fn load_custom_config(db: &Db, secrets: &Secrets) -> AppResult<CustomConfig> {
         .filter(|value| !value.is_empty())
     };
 
+    let protocol = CustomProtocol::parse(read(CUSTOM_PROTOCOL_SETTING).as_deref());
     let base_url = read(CUSTOM_BASE_URL_SETTING);
     let model = read(CUSTOM_MODEL_SETTING);
     let voice_us = read(CUSTOM_VOICE_US_SETTING);
     // A single-voice provider is normal, so British falls back to the American
     // voice rather than refusing to play.
     let voice_uk = read(CUSTOM_VOICE_UK_SETTING).or_else(|| voice_us.clone());
+    let mimo_voice =
+        read(CUSTOM_MIMO_VOICE_SETTING).unwrap_or_else(|| MIMO_DEFAULT_VOICE.to_string());
+    let mimo_style = read(CUSTOM_MIMO_STYLE_SETTING).unwrap_or_default();
     let speed = read(CUSTOM_SPEED_SETTING)
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite())
@@ -453,23 +522,56 @@ fn load_custom_config(db: &Db, secrets: &Secrets) -> AppResult<CustomConfig> {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
-    match (base_url, model, voice_uk, voice_us, api_key) {
-        (Some(base_url), Some(model), Some(voice_uk), Some(voice_us), Some(api_key)) => {
-            Ok(CustomConfig {
-                base_url,
-                model,
-                voice_uk,
-                voice_us,
-                speed,
-                api_key,
-                cache_passages,
-            })
+    match (base_url, model, api_key) {
+        (Some(base_url), Some(model), Some(api_key)) => {
+            // MiMo names its own voice catalogue, so the two accent voices are
+            // only required for the OpenAI-compatible shape.
+            match (protocol, voice_uk, voice_us) {
+                (CustomProtocol::Mimo, _, _) => Ok(CustomConfig {
+                    protocol,
+                    base_url,
+                    model,
+                    voice_uk: String::new(),
+                    voice_us: String::new(),
+                    mimo_voice,
+                    mimo_style,
+                    speed,
+                    api_key,
+                    cache_passages,
+                }),
+                (CustomProtocol::OpenAi, Some(voice_uk), Some(voice_us)) => Ok(CustomConfig {
+                    protocol,
+                    base_url,
+                    model,
+                    voice_uk,
+                    voice_us,
+                    mimo_voice,
+                    mimo_style,
+                    speed,
+                    api_key,
+                    cache_passages,
+                }),
+                _ => Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.to_string())),
+            }
         }
         _ => Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.to_string())),
     }
 }
 
 async fn fetch_custom(
+    text: &str,
+    accent: Accent,
+    config: &CustomConfig,
+    db: &Db,
+) -> AppResult<Vec<u8>> {
+    match config.protocol {
+        CustomProtocol::OpenAi => fetch_openai_speech(text, accent, config, db).await,
+        CustomProtocol::Mimo => fetch_mimo_speech(text, config).await,
+    }
+}
+
+/// The OpenAI speech shape: one JSON request, raw audio bytes back.
+async fn fetch_openai_speech(
     text: &str,
     accent: Accent,
     config: &CustomConfig,
@@ -523,6 +625,65 @@ async fn fetch_custom(
         return Err(AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()));
     }
     Ok(bytes.to_vec())
+}
+
+/// MiMo speaks the chat shape rather than the speech shape: the text is the
+/// assistant turn, an optional user turn stages it, and the clip comes back
+/// base64-encoded inside the completion.
+async fn fetch_mimo_speech(text: &str, config: &CustomConfig) -> AppResult<Vec<u8>> {
+    let mut messages = Vec::new();
+    let style = config.mimo_style.trim();
+    if !style.is_empty() {
+        messages.push(serde_json::json!({ "role": "user", "content": style }));
+    }
+    messages.push(serde_json::json!({ "role": "assistant", "content": text }));
+
+    let response = crate::ai::http_client()
+        .post(config.endpoint())
+        .bearer_auth(&config.api_key)
+        .json(&serde_json::json!({
+            "model": config.model,
+            "messages": messages,
+            "audio": {
+                "format": "mp3",
+                "voice": config.mimo_voice,
+            },
+        }))
+        .timeout(MIMO_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|_| AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()))?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.to_string()));
+    }
+    if !status.is_success() {
+        return Err(AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()));
+    }
+
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|_| AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()))?;
+    let encoded = body
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("audio"))
+        .and_then(|audio| audio.get("data"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()))?;
+
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|_| AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()))?;
+    if bytes.is_empty() || bytes.len() > MAX_AUDIO_BYTES {
+        return Err(AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()));
+    }
+    Ok(bytes)
 }
 
 /// The Edge protocol carries the text inside an SSML document that the client
@@ -894,6 +1055,7 @@ pub async fn speech_list_models(
     let base_url = base_url
         .trim_end_matches('/')
         .trim_end_matches("/audio/speech")
+        .trim_end_matches("/chat/completions")
         .to_string();
     let api_key = secrets.get(CUSTOM_KEY_SECRET)?.unwrap_or_default();
     crate::ai::router::list_openai_models(&base_url, &api_key).await
@@ -1004,10 +1166,28 @@ mod tests {
 
     fn custom_config(base_url: &str, model: &str, voice_uk: &str, voice_us: &str) -> CustomConfig {
         CustomConfig {
+            protocol: CustomProtocol::OpenAi,
             base_url: base_url.to_string(),
             model: model.to_string(),
             voice_uk: voice_uk.to_string(),
             voice_us: voice_us.to_string(),
+            mimo_voice: MIMO_DEFAULT_VOICE.to_string(),
+            mimo_style: String::new(),
+            speed: 1.0,
+            api_key: "sk-test".to_string(),
+            cache_passages: true,
+        }
+    }
+
+    fn mimo_config(base_url: &str, model: &str, voice: &str, style: &str) -> CustomConfig {
+        CustomConfig {
+            protocol: CustomProtocol::Mimo,
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+            voice_uk: String::new(),
+            voice_us: String::new(),
+            mimo_voice: voice.to_string(),
+            mimo_style: style.to_string(),
             speed: 1.0,
             api_key: "sk-test".to_string(),
             cache_passages: true,
@@ -1371,6 +1551,72 @@ mod tests {
         // The US accent must pick the US voice, not the first one configured.
         assert!(request.contains(r#""voice":"nova""#), "{request}");
         assert!(request.contains(r#""response_format":"mp3""#), "{request}");
+    }
+
+    /// MiMo answers a chat completion whose audio block carries the clip, so the
+    /// request shape differs from the OpenAI speech endpoint even though both
+    /// are "OpenAI-compatible".
+    #[tokio::test]
+    async fn mimo_request_uses_the_chat_completions_audio_shape() {
+        let (port, server) = one_shot_server_with_body(
+            200,
+            br#"{"choices":[{"message":{"audio":{"data":"SUQzBA=="}}}]}"#,
+            "application/json",
+        );
+        let config = mimo_config(
+            &format!("http://127.0.0.1:{port}/v1"),
+            "mimo-v2.5-tts",
+            "茉莉",
+            "温柔一点，语速稍慢。",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let audio = fetch_custom("schedule", Accent::Us, &config, &db)
+            .await
+            .expect("audio");
+        assert_eq!(audio, b"ID3\x04");
+
+        let request = server.join().expect("server thread");
+        assert!(
+            request.starts_with("POST /v1/chat/completions "),
+            "unexpected request line: {request}",
+        );
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-test"));
+        assert!(request.contains(r#""model":"mimo-v2.5-tts""#), "{request}");
+        assert!(request.contains(r#""role":"assistant""#), "{request}");
+        assert!(request.contains(r#""content":"schedule""#), "{request}");
+        // The optional style instruction must arrive as a user turn, or MiMo
+        // would read it aloud as part of the text.
+        assert!(request.contains(r#""role":"user""#), "{request}");
+        assert!(request.contains("温柔一点，语速稍慢。"), "{request}");
+        assert!(request.contains(r#""format":"mp3""#), "{request}");
+        assert!(request.contains(r#""voice":"茉莉""#), "{request}");
+    }
+
+    #[test]
+    fn mimo_endpoint_appends_chat_completions_once() {
+        for (base, expected) in [
+            (
+                "https://api.xiaomimimo.com/v1",
+                "https://api.xiaomimimo.com/v1/chat/completions",
+            ),
+            (
+                "https://api.xiaomimimo.com/v1/",
+                "https://api.xiaomimimo.com/v1/chat/completions",
+            ),
+            (
+                "https://api.xiaomimimo.com/v1/chat/completions",
+                "https://api.xiaomimimo.com/v1/chat/completions",
+            ),
+        ] {
+            assert_eq!(
+                mimo_config(base, "mimo-v2.5-tts", "Mia", "").endpoint(),
+                expected
+            );
+        }
     }
 
     /// A rejected key must point at settings, not blame the network.

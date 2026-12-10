@@ -5,6 +5,7 @@ import {
   DEFAULT_SPEECH_SETTINGS,
   parseSpeechSettings,
   SPEECH_CUSTOM_SPEED_RANGE,
+  SPEECH_MIMO_DEFAULT_VOICE,
   SPEECH_RATE_PRESETS,
   SPEECH_RATE_RANGE,
 } from "../src/components/speech/types.ts";
@@ -67,10 +68,13 @@ test("the custom source and its provider settings round-trip", () => {
   assert.equal(parsed.source, "custom");
   // Trimmed, or a stray space would end up in the request URL.
   assert.deepEqual(parsed.custom, {
+    protocol: "openai",
     baseUrl: "https://api.openai.com/v1",
     model: "gpt-4o-mini-tts",
     voiceUk: "alloy",
     voiceUs: "nova",
+    mimoVoice: SPEECH_MIMO_DEFAULT_VOICE,
+    mimoStyle: "",
     speed: 1.25,
     cachePassages: true,
   });
@@ -78,13 +82,45 @@ test("the custom source and its provider settings round-trip", () => {
 
 test("provider settings default to empty rather than undefined", () => {
   assert.deepEqual(parseSpeechSettings({}).custom, {
+    protocol: "openai",
     baseUrl: "",
     model: "",
     voiceUk: "",
     voiceUs: "",
+    mimoVoice: SPEECH_MIMO_DEFAULT_VOICE,
+    mimoStyle: "",
     speed: 1,
     cachePassages: true,
   });
+});
+
+test("the MiMo protocol round-trips its endpoint, voice and style", () => {
+  const parsed = parseSpeechSettings({
+    speech_source: "custom",
+    tts_protocol: "mimo",
+    tts_base_url: "https://api.xiaomimimo.com/v1",
+    tts_model: "mimo-v2.5-tts",
+    tts_mimo_voice: "茉莉",
+    tts_mimo_style: "温柔一点，语速稍慢",
+  });
+  assert.equal(parsed.custom.protocol, "mimo");
+  assert.equal(parsed.custom.baseUrl, "https://api.xiaomimimo.com/v1");
+  assert.equal(parsed.custom.model, "mimo-v2.5-tts");
+  assert.equal(parsed.custom.mimoVoice, "茉莉");
+  assert.equal(parsed.custom.mimoStyle, "温柔一点，语速稍慢");
+});
+
+test("an unknown protocol reads as the OpenAI shape and MiMo keeps a usable default voice", () => {
+  // Anything but an explicit "mimo" must leave existing users on the shape they
+  // were already using.
+  assert.equal(parseSpeechSettings({ tts_protocol: "nonsense" }).custom.protocol, "openai");
+  assert.equal(parseSpeechSettings({ tts_protocol: "" }).custom.protocol, "openai");
+  // An empty voice would be rejected by MiMo, so the pick falls back to its default.
+  assert.equal(parseSpeechSettings({}).custom.mimoVoice, SPEECH_MIMO_DEFAULT_VOICE);
+  assert.equal(
+    parseSpeechSettings({ tts_mimo_voice: "  " }).custom.mimoVoice,
+    SPEECH_MIMO_DEFAULT_VOICE,
+  );
 });
 
 // Caching passages is on unless it was deliberately turned off: disk has a
