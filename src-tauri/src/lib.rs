@@ -1068,6 +1068,9 @@ pub fn run() {
             commands::speech::speech_list_models,
             commands::speech::speech_voice_options,
             commands::speech::speech_forget_voice_options,
+            commands::speech::speech_clone_sample,
+            commands::speech::speech_import_clone_sample,
+            commands::speech::speech_clear_clone_sample,
             // Learner profile and exam-to-CEFR estimates
             commands::language_assessments::estimate_cefr,
             commands::language_assessments::summarize_language_assessments,

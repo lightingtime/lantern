@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import { ChevronRight, Trash2 } from "../icons.ts";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
@@ -32,6 +33,7 @@ import {
   SPEECH_CUSTOM_SPEED_KEY,
   SPEECH_CUSTOM_SPEED_RANGE,
   SPEECH_CUSTOM_VOICE_US_KEY,
+  SPEECH_MIMO_CLONE_DEFAULTS,
   SPEECH_MIMO_DEFAULT_VOICE,
   SPEECH_MIMO_DEFAULTS,
   SPEECH_MIMO_VOICES,
@@ -50,6 +52,12 @@ interface SpeechCacheStats {
   bytes: number;
   entries: number;
   limitBytes: number;
+}
+
+/** The reference clip the voice-cloning protocol speaks from, if imported. */
+interface CloneSampleInfo {
+  name: string;
+  bytes: number;
 }
 
 /** Voice names this endpoint reported when it rejected one, and when. */
@@ -115,6 +123,7 @@ export default function SpeechSettings({
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const [voiceHints, setVoiceHints] = useState<SpeechVoiceHints>(NO_VOICE_HINTS);
+  const [cloneSample, setCloneSample] = useState<CloneSampleInfo | null>(null);
 
   useEffect(() => {
     ensureSpeechSettings();
@@ -205,6 +214,41 @@ export default function SpeechSettings({
       setVoiceHints(NO_VOICE_HINTS);
     } catch (error) {
       console.error("Failed to forget speech voice options:", error);
+    }
+  };
+
+  const refreshCloneSample = useCallback(() => {
+    invoke<CloneSampleInfo | null>("speech_clone_sample")
+      .then(setCloneSample)
+      .catch((error) => console.error("Failed to read the clone sample:", error));
+  }, []);
+
+  useEffect(refreshCloneSample, [refreshCloneSample]);
+
+  const pickCloneSample = async () => {
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [
+          { name: t("settings.speech.custom.cloneSampleFilter"), extensions: ["wav", "mp3"] },
+        ],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      await invoke("speech_import_clone_sample", { sourcePath: picked });
+      refreshCloneSample();
+      showSavedToast();
+    } catch (error) {
+      console.error("Failed to import the clone sample:", error);
+      showSavedToast(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const clearCloneSample = async () => {
+    try {
+      await invoke("speech_clear_clone_sample");
+      refreshCloneSample();
+    } catch (error) {
+      console.error("Failed to clear the clone sample:", error);
     }
   };
 
@@ -310,30 +354,39 @@ export default function SpeechSettings({
                 onChange={(value) => {
                   const protocol = value as SpeechCustomProtocol;
                   if (protocol === custom.protocol) return;
-                  // MiMo brings its own endpoint shape and voice names; prefill
-                  // what it needs so switching is one pasted key from working.
-                  const baseUrl = custom.baseUrl.trim() || SPEECH_MIMO_DEFAULTS.baseUrl;
-                  const model = custom.model.trim() || SPEECH_MIMO_DEFAULTS.model;
+                  if (protocol === "openai") {
+                    setCustom((current) => ({ ...current, protocol }));
+                    persist({ [SPEECH_CUSTOM_PROTOCOL_KEY]: protocol });
+                    return;
+                  }
+                  // Both MiMo protocols bring their own endpoint shape; prefill
+                  // what they need so switching is one pasted key from working.
+                  const defaults =
+                    protocol === "mimo-clone" ? SPEECH_MIMO_CLONE_DEFAULTS : SPEECH_MIMO_DEFAULTS;
+                  const baseUrl = custom.baseUrl.trim() || defaults.baseUrl;
+                  const model = custom.model.trim() || defaults.model;
                   const mimoVoice = custom.mimoVoice || SPEECH_MIMO_DEFAULT_VOICE;
                   setCustom((current) => ({
                     ...current,
                     protocol,
-                    ...(protocol === "mimo" ? { baseUrl, model, mimoVoice } : {}),
+                    baseUrl,
+                    model,
+                    ...(protocol === "mimo" ? { mimoVoice } : {}),
                   }));
                   persist({
                     [SPEECH_CUSTOM_PROTOCOL_KEY]: protocol,
-                    ...(protocol === "mimo"
-                      ? {
-                          [SPEECH_CUSTOM_BASE_URL_KEY]: baseUrl,
-                          [SPEECH_CUSTOM_MODEL_KEY]: model,
-                          [SPEECH_CUSTOM_MIMO_VOICE_KEY]: mimoVoice,
-                        }
-                      : {}),
+                    [SPEECH_CUSTOM_BASE_URL_KEY]: baseUrl,
+                    [SPEECH_CUSTOM_MODEL_KEY]: model,
+                    ...(protocol === "mimo" ? { [SPEECH_CUSTOM_MIMO_VOICE_KEY]: mimoVoice } : {}),
                   });
                 }}
                 options={[
                   { value: "openai", label: t("settings.speech.custom.protocolOption.openai") },
                   { value: "mimo", label: t("settings.speech.custom.protocolOption.mimo") },
+                  {
+                    value: "mimo-clone",
+                    label: t("settings.speech.custom.protocolOption.mimoClone"),
+                  },
                 ]}
               />
             )}
@@ -342,7 +395,7 @@ export default function SpeechSettings({
             stacked
             title={t("settings.speech.custom.baseUrl")}
             hint={t("settings.speech.custom.baseUrlHint", {
-              endpoint: custom.protocol === "mimo" ? "/chat/completions" : "/audio/speech",
+              endpoint: custom.protocol === "openai" ? "/audio/speech" : "/chat/completions",
             })}
             control={(
               <Input
@@ -367,7 +420,13 @@ export default function SpeechSettings({
                 <ComboField
                   label={t("settings.speech.custom.model")}
                   value={custom.model}
-                  placeholder={custom.protocol === "mimo" ? SPEECH_MIMO_DEFAULTS.model : "tts-1"}
+                  placeholder={
+                    custom.protocol === "openai"
+                      ? "tts-1"
+                      : custom.protocol === "mimo"
+                        ? SPEECH_MIMO_DEFAULTS.model
+                        : SPEECH_MIMO_CLONE_DEFAULTS.model
+                  }
                   groups={
                     models.length > 0
                       ? [{ label: t("settings.speech.custom.modelGroupFetched"), options: models }]
@@ -444,6 +503,48 @@ export default function SpeechSettings({
               stacked
               title={t("settings.speech.custom.mimoStyle")}
               hint={t("settings.speech.custom.mimoStyleHint")}
+              control={(
+                <Input
+                  value={custom.mimoStyle}
+                  placeholder={t("settings.speech.custom.mimoStylePlaceholder")}
+                  onChange={(event) =>
+                    setCustom((current) => ({ ...current, mimoStyle: event.target.value }))
+                  }
+                  onBlur={() => persist({ [SPEECH_CUSTOM_MIMO_STYLE_KEY]: custom.mimoStyle.trim() })}
+                  onKeyDown={commitOnEnter}
+                />
+              )}
+            />
+          </SettingsGroup>
+        ) : custom.protocol === "mimo-clone" ? (
+          <SettingsGroup label={t("settings.speech.custom.groupVoiceClone")}>
+            <Row
+              title={t("settings.speech.custom.cloneSample")}
+              hint={
+                cloneSample
+                  ? t("settings.speech.custom.cloneSampleHint", {
+                      name: cloneSample.name,
+                      size: formatBytes(cloneSample.bytes),
+                    })
+                  : t("settings.speech.custom.cloneSampleMissing")
+              }
+              control={(
+                <div className="flex items-center gap-2">
+                  <Button variant="secondary" size="sm" onClick={() => void pickCloneSample()}>
+                    {t("settings.speech.custom.cloneSamplePick")}
+                  </Button>
+                  {cloneSample && (
+                    <Button variant="ghost" size="sm" onClick={() => void clearCloneSample()}>
+                      {t("settings.speech.custom.cloneSampleClear")}
+                    </Button>
+                  )}
+                </div>
+              )}
+            />
+            <Row
+              stacked
+              title={t("settings.speech.custom.mimoStyle")}
+              hint={t("settings.speech.custom.mimoCloneStyleHint")}
               control={(
                 <Input
                   value={custom.mimoStyle}
@@ -537,7 +638,9 @@ export default function SpeechSettings({
         <p className="settings-footnote">
           {custom.protocol === "mimo"
             ? t("settings.speech.custom.mimoNote")
-            : t("settings.speech.custom.meteredNote")}
+            : custom.protocol === "mimo-clone"
+              ? t("settings.speech.custom.mimoCloneNote")
+              : t("settings.speech.custom.meteredNote")}
         </p>
       </div>
     );
