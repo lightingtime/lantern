@@ -420,11 +420,26 @@ export function getFontFamily(fontId: ReaderFont, cjkId?: string): string {
     ? `${customFontFamily(fontId)}, ${CJK_SERIF}, serif`
     : fonts.find((font) => font.id === fontId)?.family ?? "Inter, system-ui, sans-serif";
   if (cjkId === undefined) return base;
-  const cjkFamily = cjkFonts.find((font) => font.id === cjkId)?.family;
+  const cjkFamily = resolveCjkFamily(cjkId);
   if (!cjkFamily) return base;
   if (base.includes(CJK_SERIF)) return base.replace(CJK_SERIF, cjkFamily);
   if (base.includes(CJK_SANS)) return base.replace(CJK_SANS, cjkFamily);
   return base;
+}
+
+/**
+ * The CJK segment named by one id, or `undefined` when nothing answers to it.
+ *
+ * The built-in choices (`system`, `system-sans`, `enhanced`) each name a
+ * wrapper family from `builtin-fonts.ts`. An imported font is spliced in the
+ * same way and keeps that wrapper behind it, so characters the imported face
+ * does not cover — and any reader on a device that never got the font file —
+ * still land on the platform's CJK serif instead of the Latin fallback.
+ */
+function resolveCjkFamily(cjkId: string): string | undefined {
+  const builtin = cjkFonts.find((font) => font.id === cjkId)?.family;
+  if (builtin) return builtin;
+  return cjkId.startsWith("custom-") ? `${customFontFamily(cjkId)}, ${CJK_SERIF}` : undefined;
 }
 
 export function isReaderFontAvailable(fontId: ReaderFont): boolean {
