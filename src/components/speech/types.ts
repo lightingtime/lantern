@@ -16,6 +16,8 @@ export const SPEECH_CUSTOM_CACHE_PASSAGES_KEY = "tts_cache_passages";
 export const SPEECH_CUSTOM_PROTOCOL_KEY = "tts_protocol";
 export const SPEECH_CUSTOM_MIMO_VOICE_KEY = "tts_mimo_voice";
 export const SPEECH_CUSTOM_MIMO_STYLE_KEY = "tts_mimo_style";
+/** File name of the imported reference clip, resolved in the app data dir. */
+export const SPEECH_CUSTOM_CLONE_SAMPLE_KEY = "tts_clone_sample";
 
 export const SPEECH_SETTING_KEYS = [
   SPEECH_SOURCE_SETTING_KEY,
@@ -30,9 +32,10 @@ export const SPEECH_SETTING_KEYS = [
   SPEECH_CUSTOM_PROTOCOL_KEY,
   SPEECH_CUSTOM_MIMO_VOICE_KEY,
   SPEECH_CUSTOM_MIMO_STYLE_KEY,
+  SPEECH_CUSTOM_CLONE_SAMPLE_KEY,
 ] as const;
 
-export type SpeechCustomProtocol = "openai" | "mimo";
+export type SpeechCustomProtocol = "openai" | "mimo" | "mimo-clone";
 
 /** Provider settings for the custom source. The key is never here. */
 export interface CustomSpeechConfig {
@@ -45,6 +48,8 @@ export interface CustomSpeechConfig {
   mimoVoice: string;
   /** Optional stage direction MiMo reads as a user turn before the text. */
   mimoStyle: string;
+  /** File name of the imported reference clip the clone protocol speaks from. */
+  cloneSample: string;
   /** Sent to the provider, which bakes it into the audio it returns. */
   speed: number;
   /**
@@ -80,6 +85,11 @@ export const SPEECH_MIMO_DEFAULTS = {
   baseUrl: "https://api.xiaomimimo.com/v1",
   model: "mimo-v2.5-tts",
 } as const;
+/** Prefilled on switching to the cloning model: a sample is the only input. */
+export const SPEECH_MIMO_CLONE_DEFAULTS = {
+  baseUrl: "https://api.xiaomimimo.com/v1",
+  model: "mimo-v2.5-tts-voiceclone",
+} as const;
 
 /**
  * Automatic is the default because no single source is right for everything: a
@@ -99,6 +109,7 @@ export const DEFAULT_SPEECH_SETTINGS: SpeechSettings = {
     voiceUs: "",
     mimoVoice: SPEECH_MIMO_DEFAULT_VOICE,
     mimoStyle: "",
+    cloneSample: "",
     speed: 1,
     cachePassages: true,
   },
@@ -131,6 +142,14 @@ function parseSource(value: string | undefined): SpeechSourceId {
   return SPEECH_SOURCE_IDS.find((id) => id === value) ?? DEFAULT_SPEECH_SETTINGS.source;
 }
 
+function parseCustomProtocol(value: string | undefined): SpeechCustomProtocol {
+  if (value === "mimo") return "mimo";
+  // The underscore spelling is what a hand-written row tends to use; the app
+  // itself always writes the kebab-case form.
+  if (value === "mimo-clone" || value === "mimo_clone") return "mimo-clone";
+  return "openai";
+}
+
 export function parseSpeechSettings(values: Record<string, string | undefined>): SpeechSettings {
   const source = values[SPEECH_SOURCE_SETTING_KEY];
   const accent = values[SPEECH_ACCENT_SETTING_KEY];
@@ -144,13 +163,14 @@ export function parseSpeechSettings(values: Record<string, string | undefined>):
       ? Math.min(SPEECH_RATE_RANGE.max, Math.max(SPEECH_RATE_RANGE.min, rate))
       : DEFAULT_SPEECH_SETTINGS.rate,
     custom: {
-      protocol: values[SPEECH_CUSTOM_PROTOCOL_KEY] === "mimo" ? "mimo" : "openai",
+      protocol: parseCustomProtocol(values[SPEECH_CUSTOM_PROTOCOL_KEY]),
       baseUrl: text(SPEECH_CUSTOM_BASE_URL_KEY),
       model: text(SPEECH_CUSTOM_MODEL_KEY),
       voiceUk: text(SPEECH_CUSTOM_VOICE_UK_KEY),
       voiceUs: text(SPEECH_CUSTOM_VOICE_US_KEY),
       mimoVoice: text(SPEECH_CUSTOM_MIMO_VOICE_KEY) || SPEECH_MIMO_DEFAULT_VOICE,
       mimoStyle: text(SPEECH_CUSTOM_MIMO_STYLE_KEY),
+      cloneSample: text(SPEECH_CUSTOM_CLONE_SAMPLE_KEY),
       speed: clampCustomSpeed(Number.parseFloat(values[SPEECH_CUSTOM_SPEED_KEY] ?? "")),
       // Only an explicit "false" turns it off, so an unset key keeps the safe
       // default rather than reading as disabled.
