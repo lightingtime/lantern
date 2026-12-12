@@ -74,6 +74,9 @@ const TTS_SETTING_KEYS: &[&str] = &[
     "tts_voice_uk",
     "tts_voice_us",
     "tts_speed",
+    "tts_protocol",
+    "tts_mimo_voice",
+    "tts_mimo_style",
 ];
 const TTS_SECRET: &str = "tts_api_key";
 

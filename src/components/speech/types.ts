@@ -12,6 +12,10 @@ export const SPEECH_CUSTOM_VOICE_UK_KEY = "tts_voice_uk";
 export const SPEECH_CUSTOM_VOICE_US_KEY = "tts_voice_us";
 export const SPEECH_CUSTOM_SPEED_KEY = "tts_speed";
 export const SPEECH_CUSTOM_CACHE_PASSAGES_KEY = "tts_cache_passages";
+/** `openai` posts to `/audio/speech`; `mimo` asks `/chat/completions` for audio. */
+export const SPEECH_CUSTOM_PROTOCOL_KEY = "tts_protocol";
+export const SPEECH_CUSTOM_MIMO_VOICE_KEY = "tts_mimo_voice";
+export const SPEECH_CUSTOM_MIMO_STYLE_KEY = "tts_mimo_style";
 
 export const SPEECH_SETTING_KEYS = [
   SPEECH_SOURCE_SETTING_KEY,
@@ -23,14 +27,24 @@ export const SPEECH_SETTING_KEYS = [
   SPEECH_CUSTOM_VOICE_US_KEY,
   SPEECH_CUSTOM_SPEED_KEY,
   SPEECH_CUSTOM_CACHE_PASSAGES_KEY,
+  SPEECH_CUSTOM_PROTOCOL_KEY,
+  SPEECH_CUSTOM_MIMO_VOICE_KEY,
+  SPEECH_CUSTOM_MIMO_STYLE_KEY,
 ] as const;
 
-/** Provider settings for the OpenAI-compatible source. The key is never here. */
+export type SpeechCustomProtocol = "openai" | "mimo";
+
+/** Provider settings for the custom source. The key is never here. */
 export interface CustomSpeechConfig {
+  protocol: SpeechCustomProtocol;
   baseUrl: string;
   model: string;
   voiceUk: string;
   voiceUs: string;
+  /** MiMo's named voice; the two accents do not apply to it. */
+  mimoVoice: string;
+  /** Optional stage direction MiMo reads as a user turn before the text. */
+  mimoStyle: string;
   /** Sent to the provider, which bakes it into the audio it returns. */
   speed: number;
   /**
@@ -48,6 +62,25 @@ export interface SpeechSettings {
   custom: CustomSpeechConfig;
 }
 
+/** The voices `mimo-v2.5-tts` ships with, as its docs list them. */
+export const SPEECH_MIMO_VOICES = [
+  "mimo_default",
+  "冰糖",
+  "茉莉",
+  "苏打",
+  "白桦",
+  "Mia",
+  "Chloe",
+  "Milo",
+  "Dean",
+] as const;
+export const SPEECH_MIMO_DEFAULT_VOICE = "mimo_default";
+/** Prefilled on switching to MiMo, so one pasted key is the whole setup. */
+export const SPEECH_MIMO_DEFAULTS = {
+  baseUrl: "https://api.xiaomimimo.com/v1",
+  model: "mimo-v2.5-tts",
+} as const;
+
 /**
  * Automatic is the default because no single source is right for everything: a
  * word wants the dictionary's human recording, a passage wants a synthesizer the
@@ -59,10 +92,13 @@ export const DEFAULT_SPEECH_SETTINGS: SpeechSettings = {
   accent: "us",
   rate: 1,
   custom: {
+    protocol: "openai",
     baseUrl: "",
     model: "",
     voiceUk: "",
     voiceUs: "",
+    mimoVoice: SPEECH_MIMO_DEFAULT_VOICE,
+    mimoStyle: "",
     speed: 1,
     cachePassages: true,
   },
@@ -108,10 +144,13 @@ export function parseSpeechSettings(values: Record<string, string | undefined>):
       ? Math.min(SPEECH_RATE_RANGE.max, Math.max(SPEECH_RATE_RANGE.min, rate))
       : DEFAULT_SPEECH_SETTINGS.rate,
     custom: {
+      protocol: values[SPEECH_CUSTOM_PROTOCOL_KEY] === "mimo" ? "mimo" : "openai",
       baseUrl: text(SPEECH_CUSTOM_BASE_URL_KEY),
       model: text(SPEECH_CUSTOM_MODEL_KEY),
       voiceUk: text(SPEECH_CUSTOM_VOICE_UK_KEY),
       voiceUs: text(SPEECH_CUSTOM_VOICE_US_KEY),
+      mimoVoice: text(SPEECH_CUSTOM_MIMO_VOICE_KEY) || SPEECH_MIMO_DEFAULT_VOICE,
+      mimoStyle: text(SPEECH_CUSTOM_MIMO_STYLE_KEY),
       speed: clampCustomSpeed(Number.parseFloat(values[SPEECH_CUSTOM_SPEED_KEY] ?? "")),
       // Only an explicit "false" turns it off, so an unset key keeps the safe
       // default rather than reading as disabled.

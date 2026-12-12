@@ -24,16 +24,23 @@ import {
   SPEECH_ACCENT_SETTING_KEY,
   SPEECH_CUSTOM_BASE_URL_KEY,
   SPEECH_CUSTOM_CACHE_PASSAGES_KEY,
+  SPEECH_CUSTOM_MIMO_STYLE_KEY,
+  SPEECH_CUSTOM_MIMO_VOICE_KEY,
   SPEECH_CUSTOM_MODEL_KEY,
+  SPEECH_CUSTOM_PROTOCOL_KEY,
   SPEECH_CUSTOM_VOICE_UK_KEY,
   SPEECH_CUSTOM_SPEED_KEY,
   SPEECH_CUSTOM_SPEED_RANGE,
   SPEECH_CUSTOM_VOICE_US_KEY,
+  SPEECH_MIMO_DEFAULT_VOICE,
+  SPEECH_MIMO_DEFAULTS,
+  SPEECH_MIMO_VOICES,
   SPEECH_RATE_PRESETS,
   SPEECH_RATE_RANGE,
   SPEECH_RATE_SETTING_KEY,
   SPEECH_SOURCE_SETTING_KEY,
   type SpeechAccent,
+  type SpeechCustomProtocol,
   type SpeechSourceId,
 } from "../speech/types";
 import { ROW_CONTROL_WIDTH, SETTINGS_ROW } from "./types";
@@ -294,13 +301,57 @@ export default function SpeechSettings({
         )}
         <SettingsGroup label={t("settings.speech.custom.groupService")}>
           <Row
+            title={t("settings.speech.custom.protocol")}
+            hint={t(`settings.speech.custom.protocolHint.${custom.protocol}`)}
+            control={(
+              <Segmented
+                label={t("settings.speech.custom.protocol")}
+                value={custom.protocol}
+                onChange={(value) => {
+                  const protocol = value as SpeechCustomProtocol;
+                  if (protocol === custom.protocol) return;
+                  // MiMo brings its own endpoint shape and voice names; prefill
+                  // what it needs so switching is one pasted key from working.
+                  const baseUrl = custom.baseUrl.trim() || SPEECH_MIMO_DEFAULTS.baseUrl;
+                  const model = custom.model.trim() || SPEECH_MIMO_DEFAULTS.model;
+                  const mimoVoice = custom.mimoVoice || SPEECH_MIMO_DEFAULT_VOICE;
+                  setCustom((current) => ({
+                    ...current,
+                    protocol,
+                    ...(protocol === "mimo" ? { baseUrl, model, mimoVoice } : {}),
+                  }));
+                  persist({
+                    [SPEECH_CUSTOM_PROTOCOL_KEY]: protocol,
+                    ...(protocol === "mimo"
+                      ? {
+                          [SPEECH_CUSTOM_BASE_URL_KEY]: baseUrl,
+                          [SPEECH_CUSTOM_MODEL_KEY]: model,
+                          [SPEECH_CUSTOM_MIMO_VOICE_KEY]: mimoVoice,
+                        }
+                      : {}),
+                  });
+                }}
+                options={[
+                  { value: "openai", label: t("settings.speech.custom.protocolOption.openai") },
+                  { value: "mimo", label: t("settings.speech.custom.protocolOption.mimo") },
+                ]}
+              />
+            )}
+          />
+          <Row
             stacked
             title={t("settings.speech.custom.baseUrl")}
-            hint={t("settings.speech.custom.baseUrlHint")}
+            hint={t("settings.speech.custom.baseUrlHint", {
+              endpoint: custom.protocol === "mimo" ? "/chat/completions" : "/audio/speech",
+            })}
             control={(
               <Input
                 value={custom.baseUrl}
-                placeholder="https://api.example.com/v1"
+                placeholder={
+                  custom.protocol === "mimo"
+                    ? SPEECH_MIMO_DEFAULTS.baseUrl
+                    : "https://api.example.com/v1"
+                }
                 onChange={(event) => setCustom((current) => ({ ...current, baseUrl: event.target.value }))}
                 onBlur={() => persist({ [SPEECH_CUSTOM_BASE_URL_KEY]: custom.baseUrl.trim() })}
                 onKeyDown={commitOnEnter}
@@ -316,6 +367,7 @@ export default function SpeechSettings({
                 <ComboField
                   label={t("settings.speech.custom.model")}
                   value={custom.model}
+                  placeholder={custom.protocol === "mimo" ? SPEECH_MIMO_DEFAULTS.model : "tts-1"}
                   groups={
                     models.length > 0
                       ? [{ label: t("settings.speech.custom.modelGroupFetched"), options: models }]
@@ -361,82 +413,132 @@ export default function SpeechSettings({
             )}
           />
         </SettingsGroup>
-        <SettingsGroup
-          label={t("settings.speech.custom.groupVoice")}
-          footnote={voiceHints.options.length > 0 ? (
-            <>
-              {t("settings.speech.custom.voiceSource", {
-                count: voiceHints.options.length,
-                model: custom.model,
-                date: new Date(voiceHints.updated_at ?? 0).toLocaleDateString(),
-              })}
-              {" "}
-              <button type="button" className="tap-44 cursor-pointer hover:underline" onClick={() => void forgetVoiceOptions()}>
-                {t("settings.speech.custom.voiceForget")}
-              </button>
-            </>
-          ) : undefined}
-        >
-          <Row
-            title={t("settings.speech.custom.voiceUs")}
-            control={(
-              <div className={ROW_CONTROL_WIDTH}>
-                <ComboField
-                  label={t("settings.speech.custom.voiceUs")}
-                  value={custom.voiceUs}
-                  placeholder="nova"
-                  groups={voiceGroups}
-                  onChange={(value) => setCustom((current) => ({ ...current, voiceUs: value }))}
-                  onCommit={(value) => persist({ [SPEECH_CUSTOM_VOICE_US_KEY]: value.trim() })}
-                />
-              </div>
-            )}
-          />
-          <Row
-            title={t("settings.speech.custom.voiceUk")}
-            hint={t("settings.speech.custom.voiceUkHint")}
-            control={(
-              <div className={ROW_CONTROL_WIDTH}>
-                <ComboField
-                  label={t("settings.speech.custom.voiceUk")}
-                  value={custom.voiceUk}
-                  placeholder={custom.voiceUs || "alloy"}
-                  groups={voiceGroups}
-                  onChange={(value) => setCustom((current) => ({ ...current, voiceUk: value }))}
-                  onCommit={(value) => persist({ [SPEECH_CUSTOM_VOICE_UK_KEY]: value.trim() })}
-                />
-              </div>
-            )}
-          />
-          <Row
-            title={t("settings.speech.custom.speed")}
-            hint={t("settings.speech.custom.speedHint")}
-            control={(
-              <div className={ROW_CONTROL_WIDTH}>
+        {custom.protocol === "mimo" ? (
+          <SettingsGroup label={t("settings.speech.custom.groupVoiceMimo")}>
+            <Row
+              title={t("settings.speech.custom.mimoVoice")}
+              hint={t("settings.speech.custom.mimoVoiceHint")}
+              control={(
+                <div className={ROW_CONTROL_WIDTH}>
+                  <ComboField
+                    label={t("settings.speech.custom.mimoVoice")}
+                    value={custom.mimoVoice}
+                    placeholder={SPEECH_MIMO_DEFAULT_VOICE}
+                    groups={[
+                      {
+                        label: t("settings.speech.custom.mimoVoiceGroup"),
+                        options: [...SPEECH_MIMO_VOICES],
+                      },
+                    ]}
+                    onChange={(value) => setCustom((current) => ({ ...current, mimoVoice: value }))}
+                    onCommit={(value) =>
+                      persist({
+                        [SPEECH_CUSTOM_MIMO_VOICE_KEY]: value.trim() || SPEECH_MIMO_DEFAULT_VOICE,
+                      })
+                    }
+                  />
+                </div>
+              )}
+            />
+            <Row
+              stacked
+              title={t("settings.speech.custom.mimoStyle")}
+              hint={t("settings.speech.custom.mimoStyleHint")}
+              control={(
                 <Input
-                  value={speedDraft}
-                  inputMode="decimal"
-                  placeholder="1.0"
-                  aria-label={t("settings.speech.custom.speed")}
-                  onChange={(event) => setSpeedDraft(event.target.value)}
-                  onBlur={() => {
-                    const parsed = Number.parseFloat(speedDraft);
-                    const next = Number.isFinite(parsed)
-                      ? Math.min(
-                          SPEECH_CUSTOM_SPEED_RANGE.max,
-                          Math.max(SPEECH_CUSTOM_SPEED_RANGE.min, parsed),
-                        )
-                      : custom.speed;
-                    setSpeedDraft(String(next));
-                    if (next !== custom.speed) persist({ [SPEECH_CUSTOM_SPEED_KEY]: String(next) });
-                  }}
+                  value={custom.mimoStyle}
+                  placeholder={t("settings.speech.custom.mimoStylePlaceholder")}
+                  onChange={(event) =>
+                    setCustom((current) => ({ ...current, mimoStyle: event.target.value }))
+                  }
+                  onBlur={() => persist({ [SPEECH_CUSTOM_MIMO_STYLE_KEY]: custom.mimoStyle.trim() })}
                   onKeyDown={commitOnEnter}
                 />
-              </div>
-            )}
-          />
-        </SettingsGroup>
-        <p className="settings-footnote">{t("settings.speech.custom.meteredNote")}</p>
+              )}
+            />
+          </SettingsGroup>
+        ) : (
+          <SettingsGroup
+            label={t("settings.speech.custom.groupVoice")}
+            footnote={voiceHints.options.length > 0 ? (
+              <>
+                {t("settings.speech.custom.voiceSource", {
+                  count: voiceHints.options.length,
+                  model: custom.model,
+                  date: new Date(voiceHints.updated_at ?? 0).toLocaleDateString(),
+                })}
+                {" "}
+                <button type="button" className="tap-44 cursor-pointer hover:underline" onClick={() => void forgetVoiceOptions()}>
+                  {t("settings.speech.custom.voiceForget")}
+                </button>
+              </>
+            ) : undefined}
+          >
+            <Row
+              title={t("settings.speech.custom.voiceUs")}
+              control={(
+                <div className={ROW_CONTROL_WIDTH}>
+                  <ComboField
+                    label={t("settings.speech.custom.voiceUs")}
+                    value={custom.voiceUs}
+                    placeholder="nova"
+                    groups={voiceGroups}
+                    onChange={(value) => setCustom((current) => ({ ...current, voiceUs: value }))}
+                    onCommit={(value) => persist({ [SPEECH_CUSTOM_VOICE_US_KEY]: value.trim() })}
+                  />
+                </div>
+              )}
+            />
+            <Row
+              title={t("settings.speech.custom.voiceUk")}
+              hint={t("settings.speech.custom.voiceUkHint")}
+              control={(
+                <div className={ROW_CONTROL_WIDTH}>
+                  <ComboField
+                    label={t("settings.speech.custom.voiceUk")}
+                    value={custom.voiceUk}
+                    placeholder={custom.voiceUs || "alloy"}
+                    groups={voiceGroups}
+                    onChange={(value) => setCustom((current) => ({ ...current, voiceUk: value }))}
+                    onCommit={(value) => persist({ [SPEECH_CUSTOM_VOICE_UK_KEY]: value.trim() })}
+                  />
+                </div>
+              )}
+            />
+            <Row
+              title={t("settings.speech.custom.speed")}
+              hint={t("settings.speech.custom.speedHint")}
+              control={(
+                <div className={ROW_CONTROL_WIDTH}>
+                  <Input
+                    value={speedDraft}
+                    inputMode="decimal"
+                    placeholder="1.0"
+                    aria-label={t("settings.speech.custom.speed")}
+                    onChange={(event) => setSpeedDraft(event.target.value)}
+                    onBlur={() => {
+                      const parsed = Number.parseFloat(speedDraft);
+                      const next = Number.isFinite(parsed)
+                        ? Math.min(
+                            SPEECH_CUSTOM_SPEED_RANGE.max,
+                            Math.max(SPEECH_CUSTOM_SPEED_RANGE.min, parsed),
+                          )
+                        : custom.speed;
+                      setSpeedDraft(String(next));
+                      if (next !== custom.speed) persist({ [SPEECH_CUSTOM_SPEED_KEY]: String(next) });
+                    }}
+                    onKeyDown={commitOnEnter}
+                  />
+                </div>
+              )}
+            />
+          </SettingsGroup>
+        )}
+        <p className="settings-footnote">
+          {custom.protocol === "mimo"
+            ? t("settings.speech.custom.mimoNote")
+            : t("settings.speech.custom.meteredNote")}
+        </p>
       </div>
     );
   }
