@@ -325,8 +325,28 @@ fn boot_sync_engine(
 /// so calling them unconditionally is a compile error for an ios/android target.
 /// A phone has no menu bar and no Finder/Explorer to reveal logs in, so the
 /// mobile arm is the identity function rather than a reduced menu.
+///
+/// The desktop menu is macOS-only. `Menu::default` gives macOS the app menu a
+/// Mac window is expected to have (About/Quit/Services live nowhere else) and
+/// costs that platform nothing, because the window frame already leaves room
+/// for the strip. On Windows the very same menu renders as a File/Edit/Window/
+/// Help bar stacked above the reader's own header — a second chrome strip
+/// repeating what the toolbar does — so it is not installed there. Nothing is
+/// lost by dropping it: "Show Logs" is a Settings button (`GeneralSettings`)
+/// and a reader diagnostics action, both calling the same `reveal_logs`
+/// command, and update checks run from the Settings UI.
 #[cfg(desktop)]
 fn install_menu(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    #[cfg(target_os = "macos")]
+    return install_macos_menu(builder);
+
+    #[cfg(not(target_os = "macos"))]
+    return builder;
+}
+
+/// The macOS menu: the platform default menu plus the two Lantern entries.
+#[cfg(all(desktop, target_os = "macos"))]
+fn install_macos_menu(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     builder
         .menu(|handle| {
             // Start from the per-platform default menu so the standard
