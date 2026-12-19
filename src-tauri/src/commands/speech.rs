@@ -116,6 +116,19 @@ const MIMO_DEFAULT_VOICE: &str = "mimo_default";
 /// speech endpoint that streams nothing but bytes.
 const MIMO_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The speaker sample the cloning model reads with every request. Only the file
+/// name is stored: the directory is per machine, and syncing an absolute path
+/// across devices would point at nothing on the others.
+const CLONE_SAMPLE_SETTING: &str = "tts_clone_sample";
+const CLONE_SAMPLE_DIR_NAME: &str = "tts-clone";
+/// The reference clip travels base64-encoded inside the request body, and the
+/// service caps that at 10 MB — 8 MB of file leaves room for the rest of it.
+const CLONE_SAMPLE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Cloning is the slowest shape: the service has to encode the reference before
+/// it can speak, so it gets a longer budget than plain MiMo synthesis.
+const MIMO_CLONE_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+const ERR_CLONE_SAMPLE_INVALID: &str = "SPEECH_CLONE_SAMPLE_INVALID";
+
 /// The source has no audio for this text. Cached; callers fall back silently.
 const ERR_NOT_IN_DICTIONARY: &str = "SPEECH_NOT_IN_DICTIONARY";
 /// Transport failure. Never cached, since it says nothing about the text.
@@ -215,6 +228,19 @@ impl SourceIdentity {
             config.speed,
         );
         if config.protocol == CustomProtocol::Mimo {
+            key.push('|');
+            key.push_str(&config.mimo_style);
+        }
+        if config.protocol == CustomProtocol::MimoClone {
+            // The clip is only as good as the reference it was cloned from, so a
+            // changed sample must not serve audio cloned from the previous one.
+            key.push_str("|clone|");
+            if let Some(sample) = config.clone_sample.as_deref() {
+                key.push_str(&sample.to_string_lossy());
+                if let Ok(metadata) = fs::metadata(sample) {
+                    key.push_str(&format!("|{}|{}", metadata.len(), modified_ms(&metadata)));
+                }
+            }
             key.push('|');
             key.push_str(&config.mimo_style);
         }
@@ -353,12 +379,16 @@ enum CustomProtocol {
     /// Xiaomi MiMo's `POST /chat/completions` with an `audio` output block: the
     /// clip arrives base64-encoded inside a chat completion.
     Mimo,
+    /// MiMo's cloning model: the same chat shape, except the `voice` field is a
+    /// data URL carrying the reference clip the requested text is spoken in.
+    MimoClone,
 }
 
 impl CustomProtocol {
     fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
             Some("mimo") => Self::Mimo,
+            Some("mimo-clone") | Some("mimo_clone") => Self::MimoClone,
             _ => Self::OpenAi,
         }
     }
@@ -367,6 +397,7 @@ impl CustomProtocol {
         match self {
             Self::OpenAi => "openai",
             Self::Mimo => "mimo",
+            Self::MimoClone => "mimo-clone",
         }
     }
 }
@@ -383,6 +414,9 @@ struct CustomConfig {
     mimo_voice: String,
     /// Optional style instruction for MiMo, sent as the user turn.
     mimo_style: String,
+    /// Absolute path of the reference clip, resolved when settings load. `None`
+    /// for the protocols that do not read one.
+    clone_sample: Option<PathBuf>,
     speed: f64,
     api_key: String,
     /// Whether passage-length audio from this provider is kept on disk.
@@ -405,6 +439,9 @@ impl CustomConfig {
         match self.protocol {
             CustomProtocol::OpenAi => self.voice(accent),
             CustomProtocol::Mimo => &self.mimo_voice,
+            // The clone protocol has no voice name; the sample is the voice, and
+            // it enters `SourceIdentity` through its own arm.
+            CustomProtocol::MimoClone => "",
         }
     }
 
@@ -415,7 +452,7 @@ impl CustomConfig {
         let base = self.base_url.trim_end_matches('/');
         let suffix = match self.protocol {
             CustomProtocol::OpenAi => "/audio/speech",
-            CustomProtocol::Mimo => "/chat/completions",
+            CustomProtocol::Mimo | CustomProtocol::MimoClone => "/chat/completions",
         };
         if base.ends_with(suffix) {
             base.to_string()
@@ -484,6 +521,32 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn modified_ms(metadata: &fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Where imported reference clips live, beside the settings that name them. A
+/// multi-megabyte blob does not belong in a key-value store that other features
+/// sync.
+fn clone_sample_dir() -> PathBuf {
+    crate::platform::paths::resolve_app_data_dir().join(CLONE_SAMPLE_DIR_NAME)
+}
+
+/// Only the file name reaches the disk: a value carried over from another
+/// machine, or one edited by hand, must not escape the directory.
+fn clone_sample_path(name: &str) -> PathBuf {
+    let file_name = Path::new(name)
+        .file_name()
+        .map(|value| value.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("sample.wav"));
+    clone_sample_dir().join(file_name)
+}
+
 fn load_custom_config(db: &Db, secrets: &Secrets) -> AppResult<CustomConfig> {
     let read = |key: &str| -> Option<String> {
         let conn = db.reader();
@@ -507,6 +570,10 @@ fn load_custom_config(db: &Db, secrets: &Secrets) -> AppResult<CustomConfig> {
     let mimo_voice =
         read(CUSTOM_MIMO_VOICE_SETTING).unwrap_or_else(|| MIMO_DEFAULT_VOICE.to_string());
     let mimo_style = read(CUSTOM_MIMO_STYLE_SETTING).unwrap_or_default();
+    // The setting holds a file name; the path is resolved against this machine's
+    // app data dir. A missing file is reported below as an incomplete setup, not
+    // as a transport failure.
+    let clone_sample = read(CLONE_SAMPLE_SETTING).map(|name| clone_sample_path(&name));
     let speed = read(CUSTOM_SPEED_SETTING)
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite())
@@ -522,39 +589,43 @@ fn load_custom_config(db: &Db, secrets: &Secrets) -> AppResult<CustomConfig> {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
-    match (base_url, model, api_key) {
-        (Some(base_url), Some(model), Some(api_key)) => {
-            // MiMo names its own voice catalogue, so the two accent voices are
-            // only required for the OpenAI-compatible shape.
-            match (protocol, voice_uk, voice_us) {
-                (CustomProtocol::Mimo, _, _) => Ok(CustomConfig {
-                    protocol,
-                    base_url,
-                    model,
-                    voice_uk: String::new(),
-                    voice_us: String::new(),
-                    mimo_voice,
-                    mimo_style,
-                    speed,
-                    api_key,
-                    cache_passages,
-                }),
-                (CustomProtocol::OpenAi, Some(voice_uk), Some(voice_us)) => Ok(CustomConfig {
-                    protocol,
-                    base_url,
-                    model,
-                    voice_uk,
-                    voice_us,
-                    mimo_voice,
-                    mimo_style,
-                    speed,
-                    api_key,
-                    cache_passages,
-                }),
-                _ => Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.to_string())),
-            }
+    let (Some(base_url), Some(model), Some(api_key)) = (base_url, model, api_key) else {
+        return Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.to_string()));
+    };
+    // The OpenAI shape addresses a voice per accent, so both must exist; the MiMo
+    // protocols name no voice that the accents would apply to.
+    let accents_ready = voice_uk.is_some() && voice_us.is_some();
+    let config = CustomConfig {
+        protocol,
+        base_url,
+        model,
+        voice_uk: voice_uk.unwrap_or_default(),
+        voice_us: voice_us.unwrap_or_default(),
+        mimo_voice,
+        mimo_style,
+        clone_sample,
+        speed,
+        api_key,
+        cache_passages,
+    };
+
+    match config.protocol {
+        CustomProtocol::OpenAi if !accents_ready => {
+            Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.to_string()))
         }
-        _ => Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.to_string())),
+        // A clone protocol with no readable reference clip cannot speak at all,
+        // and saying so up front keeps the failure in settings rather than in a
+        // 400 from the provider.
+        CustomProtocol::MimoClone
+            if !config
+                .clone_sample
+                .as_deref()
+                .map(|path| path.is_file())
+                .unwrap_or(false) =>
+        {
+            Err(AppError::Other(ERR_CLONE_SAMPLE_INVALID.to_string()))
+        }
+        _ => Ok(config),
     }
 }
 
@@ -567,6 +638,7 @@ async fn fetch_custom(
     match config.protocol {
         CustomProtocol::OpenAi => fetch_openai_speech(text, accent, config, db).await,
         CustomProtocol::Mimo => fetch_mimo_speech(text, config).await,
+        CustomProtocol::MimoClone => fetch_mimo_clone_speech(text, config).await,
     }
 }
 
@@ -666,6 +738,12 @@ async fn fetch_mimo_speech(text: &str, config: &CustomConfig) -> AppResult<Vec<u
         .json()
         .await
         .map_err(|_| AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()))?;
+    decode_mimo_audio(&body)
+}
+
+/// Unwraps the base64 clip from a MiMo chat completion. Shared by the plain and
+/// cloning models: only how `voice` is filled in differs.
+fn decode_mimo_audio(body: &serde_json::Value) -> AppResult<Vec<u8>> {
     let encoded = body
         .get("choices")
         .and_then(serde_json::Value::as_array)
@@ -684,6 +762,71 @@ async fn fetch_mimo_speech(text: &str, config: &CustomConfig) -> AppResult<Vec<u
         return Err(AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()));
     }
     Ok(bytes)
+}
+
+/// The cloning model: the same chat shape as plain MiMo, except `voice` is a data
+/// URL whose payload is the reference clip, so the text comes back in the voice
+/// the sample speaks in. The clip is read from disk on every request — there is
+/// no server-side voice to create once.
+async fn fetch_mimo_clone_speech(text: &str, config: &CustomConfig) -> AppResult<Vec<u8>> {
+    let sample = config
+        .clone_sample
+        .as_deref()
+        .filter(|path| path.is_file())
+        .ok_or_else(|| AppError::Other(ERR_CLONE_SAMPLE_INVALID.to_string()))?;
+    let bytes =
+        fs::read(sample).map_err(|_| AppError::Other(ERR_CLONE_SAMPLE_INVALID.to_string()))?;
+    if bytes.is_empty() || bytes.len() as u64 > CLONE_SAMPLE_MAX_BYTES {
+        return Err(AppError::Other(ERR_CLONE_SAMPLE_INVALID.to_string()));
+    }
+    let is_mp3 = sample
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.eq_ignore_ascii_case("mp3"))
+        .unwrap_or(false);
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let voice = format!(
+        "data:{};base64,{encoded}",
+        if is_mp3 { "audio/mpeg" } else { "audio/wav" }
+    );
+
+    let mut messages = Vec::new();
+    let style = config.mimo_style.trim();
+    if !style.is_empty() {
+        messages.push(serde_json::json!({ "role": "user", "content": style }));
+    }
+    messages.push(serde_json::json!({ "role": "assistant", "content": text }));
+
+    let response = crate::ai::http_client()
+        .post(config.endpoint())
+        .bearer_auth(&config.api_key)
+        .json(&serde_json::json!({
+            "model": config.model,
+            "messages": messages,
+            "audio": {
+                "format": "mp3",
+                "voice": voice,
+            },
+        }))
+        .timeout(MIMO_CLONE_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|_| AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()))?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.to_string()));
+    }
+    if !status.is_success() {
+        return Err(AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()));
+    }
+
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|_| AppError::Other(ERR_SOURCE_UNAVAILABLE.to_string()))?;
+    decode_mimo_audio(&body)
 }
 
 /// The Edge protocol carries the text inside an SSML document that the client
@@ -1153,6 +1296,105 @@ pub fn speech_cache_clear() -> AppResult<SpeechCacheStats> {
     })
 }
 
+/// What the settings page shows for the imported reference clip.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechCloneSample {
+    pub name: String,
+    pub bytes: u64,
+}
+
+fn stored_clone_sample(db: &Db) -> AppResult<Option<SpeechCloneSample>> {
+    let name: Option<String> = db
+        .reader()
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![CLONE_SAMPLE_SETTING],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    Ok(name.and_then(|name| {
+        let path = clone_sample_path(&name);
+        fs::metadata(&path)
+            .ok()
+            .map(|metadata| SpeechCloneSample {
+                name,
+                bytes: metadata.len(),
+            })
+    }))
+}
+
+/// Copies the picked clip into the app data dir and remembers its name. WAV and
+/// MP3 only: those are the two containers the service accepts, and a file whose
+/// label lies about its bytes is rejected on every request.
+#[tauri::command]
+pub fn speech_import_clone_sample(
+    source_path: String,
+    db: State<'_, Db>,
+) -> AppResult<SpeechCloneSample> {
+    let source = PathBuf::from(source_path.trim());
+    let extension = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| value == "wav" || value == "mp3")
+        .ok_or_else(|| AppError::Other(ERR_CLONE_SAMPLE_INVALID.to_string()))?;
+    let metadata =
+        fs::metadata(&source).map_err(|_| AppError::Other(ERR_CLONE_SAMPLE_INVALID.to_string()))?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > CLONE_SAMPLE_MAX_BYTES {
+        return Err(AppError::Other(ERR_CLONE_SAMPLE_INVALID.to_string()));
+    }
+
+    let dir = clone_sample_dir();
+    fs::create_dir_all(&dir)?;
+    // One sample at a time: leaving the previous file behind would keep a clip
+    // nobody references and make the stored name ambiguous.
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let name = format!("speaker.{extension}");
+    fs::copy(&source, dir.join(&name))?;
+    db.conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?
+        .execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![CLONE_SAMPLE_SETTING, name],
+        )?;
+    Ok(SpeechCloneSample {
+        name,
+        bytes: metadata.len(),
+    })
+}
+
+#[tauri::command]
+pub fn speech_clone_sample(db: State<'_, Db>) -> AppResult<Option<SpeechCloneSample>> {
+    stored_clone_sample(&db)
+}
+
+#[tauri::command]
+pub fn speech_clear_clone_sample(db: State<'_, Db>) -> AppResult<()> {
+    let dir = clone_sample_dir();
+    if dir.exists() {
+        for entry in fs::read_dir(&dir)? {
+            let _ = fs::remove_file(entry?.path());
+        }
+    }
+    db.conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?
+        .execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![CLONE_SAMPLE_SETTING],
+        )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1173,6 +1415,7 @@ mod tests {
             voice_us: voice_us.to_string(),
             mimo_voice: MIMO_DEFAULT_VOICE.to_string(),
             mimo_style: String::new(),
+            clone_sample: None,
             speed: 1.0,
             api_key: "sk-test".to_string(),
             cache_passages: true,
@@ -1188,6 +1431,23 @@ mod tests {
             voice_us: String::new(),
             mimo_voice: voice.to_string(),
             mimo_style: style.to_string(),
+            clone_sample: None,
+            speed: 1.0,
+            api_key: "sk-test".to_string(),
+            cache_passages: true,
+        }
+    }
+
+    fn clone_config(base_url: &str, model: &str, sample: &Path, style: &str) -> CustomConfig {
+        CustomConfig {
+            protocol: CustomProtocol::MimoClone,
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+            voice_uk: String::new(),
+            voice_us: String::new(),
+            mimo_voice: String::new(),
+            mimo_style: style.to_string(),
+            clone_sample: Some(sample.to_path_buf()),
             speed: 1.0,
             api_key: "sk-test".to_string(),
             cache_passages: true,
@@ -1614,6 +1874,98 @@ mod tests {
         ] {
             assert_eq!(
                 mimo_config(base, "mimo-v2.5-tts", "Mia", "").endpoint(),
+                expected
+            );
+        }
+    }
+
+    /// The clone request must carry the reference clip itself: there is no
+    /// stored voice on the server, so every request re-uploads the sample.
+    #[tokio::test]
+    async fn clone_request_carries_the_sample_as_a_data_url() {
+        let (port, server) = one_shot_server_with_body(
+            200,
+            br#"{"choices":[{"message":{"audio":{"data":"SUQzBA=="}}}]}"#,
+            "application/json",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("speaker.wav");
+        fs::write(&sample, b"RIFF____WAVEfmt ").unwrap();
+        let config = clone_config(
+            &format!("http://127.0.0.1:{port}/v1"),
+            "mimo-v2.5-tts-voiceclone",
+            &sample,
+            "温柔一点，语速稍慢。",
+        );
+
+        let db = Db::init(dir.path()).unwrap();
+        let audio = fetch_custom("schedule", Accent::Us, &config, &db)
+            .await
+            .expect("audio");
+        assert_eq!(audio, b"ID3\x04");
+
+        let request = server.join().expect("server thread");
+        assert!(
+            request.starts_with("POST /v1/chat/completions "),
+            "unexpected request line: {request}",
+        );
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-test"));
+        assert!(
+            request.contains(r#""model":"mimo-v2.5-tts-voiceclone""#),
+            "{request}"
+        );
+        // The WAV bytes, base64ed, labelled with their real container: the
+        // service rejects a sample whose data URL lies about its type.
+        assert!(
+            request.contains(r#""voice":"data:audio/wav;base64,"#),
+            "{request}"
+        );
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"RIFF____WAVEfmt ");
+        assert!(request.contains(&encoded), "{request}");
+        assert!(request.contains(r#""role":"assistant""#), "{request}");
+        assert!(request.contains(r#""content":"schedule""#), "{request}");
+        assert!(request.contains("温柔一点，语速稍慢。"), "{request}");
+    }
+
+    /// A clone protocol with no readable clip fails in settings, not as a
+    /// transport error after a request the provider would reject.
+    #[tokio::test]
+    async fn clone_without_a_sample_points_at_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = clone_config(
+            "http://127.0.0.1:9/v1",
+            "mimo-v2.5-tts-voiceclone",
+            &dir.path().join("missing.wav"),
+            "",
+        );
+
+        let db = Db::init(dir.path()).unwrap();
+        let error = fetch_custom("schedule", Accent::Us, &config, &db)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), ERR_CLONE_SAMPLE_INVALID);
+    }
+
+    #[test]
+    fn clone_endpoint_appends_chat_completions_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("speaker.wav");
+        fs::write(&sample, b"RIFF").unwrap();
+        for (base, expected) in [
+            (
+                "https://api.xiaomimimo.com/v1",
+                "https://api.xiaomimimo.com/v1/chat/completions",
+            ),
+            (
+                "https://api.xiaomimimo.com/v1/chat/completions",
+                "https://api.xiaomimimo.com/v1/chat/completions",
+            ),
+        ] {
+            assert_eq!(
+                clone_config(base, "mimo-v2.5-tts-voiceclone", &sample, "").endpoint(),
                 expected
             );
         }

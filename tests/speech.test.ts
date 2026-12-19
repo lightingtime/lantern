@@ -75,6 +75,7 @@ test("the custom source and its provider settings round-trip", () => {
     voiceUs: "nova",
     mimoVoice: SPEECH_MIMO_DEFAULT_VOICE,
     mimoStyle: "",
+    cloneSample: "",
     speed: 1.25,
     cachePassages: true,
   });
@@ -89,6 +90,7 @@ test("provider settings default to empty rather than undefined", () => {
     voiceUs: "",
     mimoVoice: SPEECH_MIMO_DEFAULT_VOICE,
     mimoStyle: "",
+    cloneSample: "",
     speed: 1,
     cachePassages: true,
   });
@@ -121,6 +123,23 @@ test("an unknown protocol reads as the OpenAI shape and MiMo keeps a usable defa
     parseSpeechSettings({ tts_mimo_voice: "  " }).custom.mimoVoice,
     SPEECH_MIMO_DEFAULT_VOICE,
   );
+});
+
+test("the MiMo clone protocol round-trips its sample and style", () => {
+  const parsed = parseSpeechSettings({
+    speech_source: "custom",
+    tts_protocol: "mimo-clone",
+    tts_base_url: "https://api.xiaomimimo.com/v1",
+    tts_model: "mimo-v2.5-tts-voiceclone",
+    tts_clone_sample: "speaker.wav",
+    tts_mimo_style: "尽量自然",
+  });
+  assert.equal(parsed.custom.protocol, "mimo-clone");
+  assert.equal(parsed.custom.model, "mimo-v2.5-tts-voiceclone");
+  assert.equal(parsed.custom.cloneSample, "speaker.wav");
+  assert.equal(parsed.custom.mimoStyle, "尽量自然");
+  // The underscore spelling is accepted too, so a hand-written row still works.
+  assert.equal(parseSpeechSettings({ tts_protocol: "mimo_clone" }).custom.protocol, "mimo-clone");
 });
 
 // Caching passages is on unless it was deliberately turned off: disk has a
