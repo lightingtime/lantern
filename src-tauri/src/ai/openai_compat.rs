@@ -228,6 +228,23 @@ pub async fn stream_chat<R: Runtime>(
         if !api_key.is_empty() {
             request = request.bearer_auth(api_key);
         }
+        // OpenCode's Go gateway refuses an inference call that carries no
+        // x-opencode-session header (400 MissingSessionID). The value only
+        // has to stay put for one app run, so one id is enough.
+        if let Ok(gateway) = reqwest::Url::parse(base_url) {
+            let host = gateway
+                .host_str()
+                .unwrap_or_default()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let is_go = (host == "opencode.ai" || host.ends_with(".opencode.ai"))
+                && gateway.path().contains("/zen/go/");
+            if is_go {
+                static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                let session = SESSION.get_or_init(|| uuid::Uuid::new_v4().to_string());
+                request = request.header("x-opencode-session", session);
+            }
+        }
 
         let response = tokio::time::timeout(crate::ai::FIRST_BYTE_TIMEOUT, request.send())
             .await
