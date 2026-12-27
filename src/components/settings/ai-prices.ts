@@ -73,6 +73,13 @@ export const KNOWN_MODELS: readonly KnownModel[] = [
     checked: "2026-12-05",
   },
   {
+    id: "gemini-3.5-flash-lite",
+    name: "Gemini 3.5 Flash-Lite",
+    price: { input: 0.3, cachedInput: 0.03, output: 2.5 },
+    source: "https://ai.google.dev/gemini-api/docs/pricing",
+    checked: "2026-12-27",
+  },
+  {
     id: "gemini-3.8-flash",
     name: "Gemini 3.8 Flash",
     price: { input: 0.75, cachedInput: 0.075, output: 3.75 },
@@ -166,7 +173,7 @@ export function formatYuan(yuan: number): string {
  */
 export function commonModelsFor(provider: string): string[] {
   if (provider === "deepseek") return ["deepseek-flash", "deepseek-v4-pro"];
-  if (provider === "gemini") return ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-2.5-flash"];
+  if (provider === "gemini") return ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"];
   if (provider === "custom" || provider === "openai") return ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"];
   return [];
 }

@@ -23,7 +23,8 @@ test("OpenAI and DeepSeek take sk- keys but not Anthropic's; relays are never ch
   assert.equal(keyFormatCheck("anthropic", "sk-a"), null);
 });
 
-test("Google Gemini takes AIza keys and flags other services", () => {
+test("Google Gemini takes AQ. and AIza keys and flags other services", () => {
+  assert.equal(keyFormatCheck("gemini", "AQ.Ab8RN6AbCdEfGhIjKlMnOpQr"), null);
   assert.equal(keyFormatCheck("gemini", "AIzaSyAbCdEfGhIjKlMnOpQr"), null);
   assert.deepEqual(keyFormatCheck("gemini", "sk-ant-api03-abcdefgh"), { problem: "otherService", looksLike: "anthropic" });
   assert.deepEqual(keyFormatCheck("gemini", "sk-proj-abcdefgh"), { problem: "otherService", looksLike: "openai" });

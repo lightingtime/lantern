@@ -3814,7 +3814,7 @@
   "settings.models.keyFormat.where.anthropic": "在 Anthropic 控制台的 API Keys 页新建，以 sk-ant-api 开头",
   "settings.models.keyFormat.where.openai": "在 OpenAI 平台的 API keys 页新建，以 sk- 开头",
   "settings.models.keyFormat.where.deepseek": "在 DeepSeek 开放平台的 API keys 页新建，以 sk- 开头",
-  "settings.models.keyFormat.where.gemini": "在 Google AI Studio 的 API keys 页新建，以 AIza 开头",
+  "settings.models.keyFormat.where.gemini": "在 Google AI Studio 的 API keys 页新建，以 AQ. 或 AIza 开头",
   "settings.models.keyFormat.where.other": "在{{service}}的控制台新建 API 密钥",
   "settings.models.advanced": "高级",
   "settings.models.thinkingDepth": "思考深度",

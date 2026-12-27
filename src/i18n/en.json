@@ -3814,7 +3814,7 @@
   "settings.models.keyFormat.where.anthropic": "Create one on the API Keys page of the Anthropic Console; it starts with sk-ant-api",
   "settings.models.keyFormat.where.openai": "Create one on the API keys page of the OpenAI platform; it starts with sk-",
   "settings.models.keyFormat.where.deepseek": "Create one on the API keys page of the DeepSeek platform; it starts with sk-",
-  "settings.models.keyFormat.where.gemini": "Create one on the API keys page of Google AI Studio; it starts with AIza",
+  "settings.models.keyFormat.where.gemini": "Create one on the API keys page of Google AI Studio; it starts with AQ. or AIza",
   "settings.models.keyFormat.where.other": "Create an API key in {{service}}'s console",
   "settings.models.advanced": "Advanced",
   "settings.models.thinkingDepth": "Thinking depth",

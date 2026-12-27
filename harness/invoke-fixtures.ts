@@ -1955,7 +1955,7 @@ function demoCredentials(profileId: string): AiCredential[] {
 
 function demoModelList(provider: string): string[] {
   if (provider === "deepseek") return ["deepseek-flash", "deepseek-v4-pro"];
-  if (provider === "gemini") return ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-2.5-flash"];
+  if (provider === "gemini") return ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"];
   return ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "claude-sonnet-5", "deepseek-flash", "gemini-3-flash", "qwen3.5-plus", "text-embedding-4"];
 }
 

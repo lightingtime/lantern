@@ -14,7 +14,8 @@
  * - OpenAI and DeepSeek: `sk-` (OpenAI's project and service-account keys
  *   carry more after it, `sk-proj-`, `sk-svcacct-`). The two cannot be told
  *   apart by their keys, so neither is flagged as the other.
- * - Google Gemini: Google AI Studio API keys start with `AIza`.
+ * - Google Gemini: Google AI Studio authorization keys start with `AQ.` (default
+ *   since 2026-05-28) and legacy standard keys start with `AIza`.
  * Custom (OpenAI-compatible) services and local model servers: a relay issues
  * keys in any shape, so nothing is checked.
  */
@@ -50,7 +51,7 @@ export function keyFormatCheck(provider: string, key: string): KeyFormatCheck | 
     return { problem: "unexpected" };
   }
   if (provider === "gemini") {
-    if (value.startsWith("AIza")) return null;
+    if (value.startsWith("AQ.") || value.startsWith("AIza")) return null;
     if (anthropicShaped) return { problem: "otherService", looksLike: "anthropic" };
     if (value.startsWith("sk-")) return { problem: "otherService", looksLike: "openai" };
     return { problem: "unexpected" };
