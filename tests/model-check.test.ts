@@ -68,6 +68,8 @@ test("no preset starts a new service on a model that is retiring or renamed", ()
   assert.equal(presetFor("deepseek")?.model, "deepseek-flash");
   assert.equal(presetFor("openai")?.model, "gpt-6-luna");
   assert.equal(presetFor("anthropic")?.model, "claude-sonnet-5-5");
+  assert.equal(presetFor("gemini")?.model, "gemini-3.8-flash");
+  assert.equal(presetFor("gemini")?.baseUrl, "https://generativelanguage.googleapis.com/v1beta/openai");
 });
 
 test("a replacement is never itself on its way out", () => {

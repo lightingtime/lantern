@@ -3470,12 +3470,16 @@ fn provider_default_base_url(provider: &str) -> Option<&'static str> {
         // the preset keeps a stable identity after the user renames the
         // profile, which a label-only match would lose.
         "deepseek" => Some(DEEPSEEK_BASE_URL),
+        "gemini" => Some(GEMINI_BASE_URL),
         _ => None,
     }
 }
 
 /// Published without a version segment, so `compat_endpoint` appends `/v1`.
 pub(crate) const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
+
+/// Google Gemini's OpenAI-compatible base URL; `compat_endpoint` keeps `/v1beta/openai` intact.
+pub(crate) const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 
 /// Mirrors `DEEPSEEK_DEFAULT_MODEL` in `settings/aiPresets.ts`. Only the
 /// placeholder profile a fresh install is seeded with reads it here; a profile
@@ -3498,7 +3502,7 @@ fn models_endpoint(profile: &AiProfileView) -> AppResult<String> {
         )),
         // LM Studio is OpenAI-shaped despite being a local, keyless provider —
         // it belongs with `custom` here, not with `ollama` above.
-        "openai" | "custom" | "deepseek" | "lmstudio" => {
+        "openai" | "custom" | "deepseek" | "gemini" | "lmstudio" => {
             Ok(crate::ai::compat_endpoint(base, "models"))
         }
         _ => Err(AppError::Other("AI_PROVIDER_UNSUPPORTED".to_string())),
@@ -3544,7 +3548,7 @@ fn parse_model_ids(provider: &str, value: &serde_json::Value) -> AppResult<Vec<S
             false,
         )
     } else if let Some(data) = value.get("data").and_then(serde_json::Value::as_array) {
-        (data, false)
+        (data, provider == "gemini")
     } else if let Some(models) = value
         .get("models")
         .and_then(serde_json::Value::as_array)
@@ -4765,7 +4769,7 @@ fn normalize_profile_config(
     }
     if !matches!(
         provider.as_str(),
-        "openai" | "anthropic" | "ollama" | "lmstudio" | "custom" | "deepseek"
+        "openai" | "anthropic" | "gemini" | "ollama" | "lmstudio" | "custom" | "deepseek"
     ) {
         return Err(AppError::Other("AI_PROVIDER_UNSUPPORTED".to_string()));
     }
@@ -8350,6 +8354,19 @@ mod tests {
         assert_eq!(
             parse_model_ids("openai", &value).unwrap(),
             vec!["a-model".to_string(), "z-model".to_string()]
+        );
+        let gemini_value = serde_json::json!({
+            "data": [
+                {"id": "models/gemini-3.8-flash"},
+                {"id": "gemini-4-hydrogen"}
+            ]
+        });
+        assert_eq!(
+            parse_model_ids("gemini", &gemini_value).unwrap(),
+            vec![
+                "gemini-3.8-flash".to_string(),
+                "gemini-4-hydrogen".to_string()
+            ]
         );
     }
 

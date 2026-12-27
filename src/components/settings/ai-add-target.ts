@@ -6,7 +6,7 @@ import type { AiService } from "./ai-service-view";
  * name, 「自定义（OpenAI 兼容）」 (maple, 12-06: the word 中转站 does not
  * appear in the menu).
  */
-export type NewServiceKind = "custom" | "deepseek" | "openai" | "anthropic" | "ollama" | "lmstudio";
+export type NewServiceKind = "custom" | "deepseek" | "openai" | "anthropic" | "gemini" | "ollama" | "lmstudio";
 
 export interface NewServiceTarget {
   kind: "new";

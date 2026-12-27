@@ -58,6 +58,10 @@ export interface AiPreset {
 export const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 export const DEEPSEEK_DEFAULT_MODEL = "deepseek-flash";
 
+/** Google Gemini's OpenAI-compatible endpoint includes `/v1beta/openai`. */
+export const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
+export const GEMINI_DEFAULT_MODEL = "gemini-3.8-flash";
+
 /**
  * Catalog order, which is also the order of the provider dropdown. DeepSeek
  * comes first: it is the cheapest endpoint here that still answers grammar and
@@ -114,6 +118,18 @@ export const AI_PRESETS: AiPreset[] = [
     rechargePage: "https://platform.claude.com/settings/billing",
     nameKey: "settings.ai.presetName.anthropic",
     descriptionKey: "settings.ai.presetDesc.anthropic",
+  },
+  {
+    provider: "gemini",
+    baseUrl: GEMINI_BASE_URL,
+    model: GEMINI_DEFAULT_MODEL,
+    keepAlive: null,
+    cost: "metered",
+    keyPage: "https://aistudio.google.com/apikey",
+    usagePage: "https://aistudio.google.com/usage",
+    rechargePage: "https://aistudio.google.com/apikey",
+    nameKey: "settings.ai.presetName.gemini",
+    descriptionKey: "settings.ai.presetDesc.gemini",
   },
   {
     provider: "ollama",

@@ -16,7 +16,7 @@ import { platform } from "../../services/platform";
 import { cleanApiKey, cleanText } from "../../utils/cleanInput";
 
 /** 接入服务's list, in this order: the everyday ones, the local ones, then anything else (maple 12-07). */
-const CONNECT_ORDER: NewServiceKind[] = ["deepseek", "openai", "anthropic", "ollama", "lmstudio", "custom"];
+const CONNECT_ORDER: NewServiceKind[] = ["deepseek", "openai", "anthropic", "gemini", "ollama", "lmstudio", "custom"];
 
 export type ConnectStep = "kind" | "key" | "models";
 

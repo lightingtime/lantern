@@ -115,6 +115,8 @@ test("pure reasoning models NEVER render a fake Off button and recommend Low", (
     ["openai", "o4-mini", ["low", "medium", "high", "default"]],
     ["openai", "gpt-5", ["low", "medium", "high", "default"]],
     ["custom", "gemini-2.5-pro", ["low", "medium", "high", "default"]],
+    ["gemini", "gemini-3.8-flash", ["low", "medium", "high", "default"]],
+    ["gemini", "gemini-4-hydrogen", ["low", "medium", "high", "default"]],
     ["custom", "x-ai/grok-3-mini", ["low", "high", "default"]],
   ] as const) {
     const hints = inferOfflineEffortHints(provider, null, model);

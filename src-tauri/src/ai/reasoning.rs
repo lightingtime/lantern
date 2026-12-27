@@ -291,7 +291,8 @@ pub fn classify_model_offline(
         if norm.starts_with("gemini-2.5-flash")
             || norm.starts_with("gemini-3-flash")
             || norm.starts_with("gemini-3.0-flash")
-            || norm.starts_with("gemini-3.5-flash")
+            || norm.starts_with("gemini-3.5-flash-0")
+            || norm == "gemini-3.5-flash"
         {
             return OfflineCapability {
                 category: ReasoningCategory::Hybrid,
@@ -302,7 +303,12 @@ pub fn classify_model_offline(
         if norm.starts_with("gemini-2.5-pro")
             || norm.starts_with("gemini-3-pro")
             || norm.starts_with("gemini-3.0-pro")
-            || norm.starts_with("gemini-3.5-pro")
+            || norm.starts_with("gemini-3.1-")
+            || norm.starts_with("gemini-3.5-")
+            || norm.starts_with("gemini-3.6-")
+            || norm.starts_with("gemini-3.7-")
+            || norm.starts_with("gemini-3.8-")
+            || norm.starts_with("gemini-4-")
         {
             return OfflineCapability {
                 category: ReasoningCategory::PureReasoning,
@@ -1126,6 +1132,8 @@ mod tests {
             ("openai", "gpt-5", vec!["low", "medium", "high"]),
             ("openai", "openai/gpt-5-mini", vec!["low", "medium", "high"]),
             ("custom", "gemini-2.5-pro", vec!["low", "medium", "high"]),
+            ("gemini", "gemini-3.8-flash", vec!["low", "medium", "high"]),
+            ("gemini", "gemini-4-hydrogen", vec!["low", "medium", "high"]),
             ("custom", "x-ai/grok-3-mini", vec!["low", "high"]),
         ] {
             let cap = classify_model_offline(provider, None, model);

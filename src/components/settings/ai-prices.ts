@@ -72,6 +72,20 @@ export const KNOWN_MODELS: readonly KnownModel[] = [
     source: "https://api-docs.deepseek.com/quick_start/pricing",
     checked: "2026-12-05",
   },
+  {
+    id: "gemini-3.8-flash",
+    name: "Gemini 3.8 Flash",
+    price: { input: 0.75, cachedInput: 0.075, output: 3.75 },
+    source: "https://ai.google.dev/gemini-api/docs/pricing",
+    checked: "2026-12-27",
+  },
+  {
+    id: "gemini-4-hydrogen",
+    name: "Gemini 4 Hydrogen",
+    price: { input: 1.5, cachedInput: 0.075, output: 7.5 },
+    source: "https://ai.google.dev/gemini-api/docs/pricing",
+    checked: "2026-12-27",
+  },
 ];
 
 /** Yuan per US dollar for the rough sums; the interface says 「粗估」 beside every one. */
@@ -152,6 +166,7 @@ export function formatYuan(yuan: number): string {
  */
 export function commonModelsFor(provider: string): string[] {
   if (provider === "deepseek") return ["deepseek-flash", "deepseek-v4-pro"];
+  if (provider === "gemini") return ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-2.5-flash"];
   if (provider === "custom" || provider === "openai") return ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"];
   return [];
 }

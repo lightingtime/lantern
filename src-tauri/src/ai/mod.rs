@@ -376,11 +376,13 @@ fn ends_with_version_segment(base: &str) -> bool {
     let Some((_, path)) = after_scheme.split_once('/') else {
         return false;
     };
-    path.rsplit('/').next().is_some_and(|segment| {
-        segment
-            .strip_prefix('v')
-            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-    })
+    let last = path.rsplit('/').next().unwrap_or("");
+    if last.eq_ignore_ascii_case("openai") {
+        // Google Gemini's OpenAI-compatible base URL ends in `/v1beta/openai`.
+        return true;
+    }
+    last.strip_prefix('v')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn retry_after_seconds(value: &str) -> Option<i64> {
@@ -932,6 +934,14 @@ mod tests {
         assert_eq!(
             compat_endpoint("https://host.example/v1beta", "models"),
             "https://host.example/v1beta/v1/models"
+        );
+        assert_eq!(
+            compat_endpoint("https://generativelanguage.googleapis.com/v1beta/openai", "chat/completions"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            compat_endpoint("https://generativelanguage.googleapis.com/v1beta/openai/", "models"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/models"
         );
     }
 

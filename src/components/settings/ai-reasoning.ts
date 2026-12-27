@@ -193,7 +193,8 @@ export function classifyModelOffline(
       norm.startsWith("gemini-2.5-flash")
       || norm.startsWith("gemini-3-flash")
       || norm.startsWith("gemini-3.0-flash")
-      || norm.startsWith("gemini-3.5-flash")
+      || norm.startsWith("gemini-3.5-flash-0")
+      || norm === "gemini-3.5-flash"
     ) {
       return { category: "hybrid", supported: true, options: ["none", "low", "medium", "high"] };
     }
@@ -201,7 +202,12 @@ export function classifyModelOffline(
       norm.startsWith("gemini-2.5-pro")
       || norm.startsWith("gemini-3-pro")
       || norm.startsWith("gemini-3.0-pro")
-      || norm.startsWith("gemini-3.5-pro")
+      || norm.startsWith("gemini-3.1-")
+      || norm.startsWith("gemini-3.5-")
+      || norm.startsWith("gemini-3.6-")
+      || norm.startsWith("gemini-3.7-")
+      || norm.startsWith("gemini-3.8-")
+      || norm.startsWith("gemini-4-")
     ) {
       return { category: "pure_reasoning", supported: true, options: ["low", "medium", "high"] };
     }

@@ -14,6 +14,7 @@
  * - OpenAI and DeepSeek: `sk-` (OpenAI's project and service-account keys
  *   carry more after it, `sk-proj-`, `sk-svcacct-`). The two cannot be told
  *   apart by their keys, so neither is flagged as the other.
+ * - Google Gemini: Google AI Studio API keys start with `AIza`.
  * Custom (OpenAI-compatible) services and local model servers: a relay issues
  * keys in any shape, so nothing is checked.
  */
@@ -34,7 +35,7 @@ export interface KeyFormatCheck {
   looksLike?: "anthropic" | "openai";
 }
 
-const CHECKED = new Set(["anthropic", "openai", "deepseek"]);
+const CHECKED = new Set(["anthropic", "openai", "deepseek", "gemini"]);
 
 export function keyFormatCheck(provider: string, key: string): KeyFormatCheck | null {
   const value = key.trim();
@@ -45,6 +46,12 @@ export function keyFormatCheck(provider: string, key: string): KeyFormatCheck | 
     if (value.startsWith("sk-ant-oat")) return { problem: "loginToken" };
     if (value.startsWith("sk-ant-admin")) return { problem: "adminKey" };
     if (anthropicShaped) return null;
+    if (value.startsWith("sk-")) return { problem: "otherService", looksLike: "openai" };
+    return { problem: "unexpected" };
+  }
+  if (provider === "gemini") {
+    if (value.startsWith("AIza")) return null;
+    if (anthropicShaped) return { problem: "otherService", looksLike: "anthropic" };
     if (value.startsWith("sk-")) return { problem: "otherService", looksLike: "openai" };
     return { problem: "unexpected" };
   }

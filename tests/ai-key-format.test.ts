@@ -23,6 +23,13 @@ test("OpenAI and DeepSeek take sk- keys but not Anthropic's; relays are never ch
   assert.equal(keyFormatCheck("anthropic", "sk-a"), null);
 });
 
+test("Google Gemini takes AIza keys and flags other services", () => {
+  assert.equal(keyFormatCheck("gemini", "AIzaSyAbCdEfGhIjKlMnOpQr"), null);
+  assert.deepEqual(keyFormatCheck("gemini", "sk-ant-api03-abcdefgh"), { problem: "otherService", looksLike: "anthropic" });
+  assert.deepEqual(keyFormatCheck("gemini", "sk-proj-abcdefgh"), { problem: "otherService", looksLike: "openai" });
+  assert.deepEqual(keyFormatCheck("gemini", "bad-key-123456"), { problem: "unexpected" });
+});
+
 test("a settings check's request failure says which part was refused", () => {
   const service: AiServiceFailure = {
     profileId: "p", label: "Anthropic", provider: "anthropic", model: "claude-x",

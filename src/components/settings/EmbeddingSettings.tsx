@@ -99,7 +99,7 @@ export function compatEmbeddingEndpoint(baseUrl: string): string {
       return `${base.slice(0, -suffix.length)}/embeddings`;
     }
   }
-  if (/\/v\d+$/i.test(base)) {
+  if (/\/v\d+$/i.test(base) || /\/openai$/i.test(base)) {
     return `${base}/embeddings`;
   }
   return `${base}/v1/embeddings`;
