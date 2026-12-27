@@ -24,9 +24,10 @@ Use `.github/workflows/fork-windows-build.yml` on `lightingtime/lantern` to comp
    Remove-Item -Force -ErrorAction SilentlyContinue dist\installer\*.exe
    & "C:\Users\Daoxian\.gemini\config\plugins\github\skills\github\scripts\gh.cmd" run download <run-id> -R lightingtime/lantern -n lantern-windows-nsis -D dist\installer
    ```
-5. Run silent install (with `BypassSandbox: true`, after ensuring `lantern.exe` is closed) and verify the installed binary timestamp:
+5. Run silent install (with `BypassSandbox: true`, after ensuring `lantern.exe` is closed), verify the installed binary timestamp, and silently delete the downloaded installer:
    ```powershell
    Start-Process -FilePath "d:\Projects\EnglishBookReader\dist\installer\Lantern_<version>_x64-setup.exe" -ArgumentList "/S" -Wait
    Get-Item "$env:LOCALAPPDATA\Lantern\lantern.exe" | Select-Object FullName, Length, LastWriteTime
+   Remove-Item -Force -Recurse -ErrorAction SilentlyContinue dist\installer
    ```
-6. Report the downloaded `.exe` path, installed binary verification, and run URL to the user.
+6. Report the installed binary verification and run URL to the user.

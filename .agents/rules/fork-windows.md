@@ -16,4 +16,4 @@
 ## 3. Fork 推送与 Windows 安装包构建
 - **远程仓库**：`origin` 为 `lightingtime/lantern`，`upstream` 为 `OA-Creation/lantern`。同步上游时优先保留 Fork 定制提交（如 `fork-windows-build.yml`、MiMo TTS、Google Gemini 等），不直接改写上游 `AGENTS.md` / `CLAUDE.md` 主体结构以降低合并冲突。
 - **发布到个人仓库**：可直接推送到 `origin main`（或功能分支后合并），无需走上游 `OA-Creation/lantern` 的 `ccr/auto_merge` 合并队列。
-- **构建与下载安装包**：见 `.agents/skills/fork-build/SKILL.md` — 触发 `fork-windows-build.yml`，等待完成并下载 `lantern-windows-nsis` 产物到本地，然后执行静默安装（`Lantern_*_x64-setup.exe /S`）并校验 `%LOCALAPPDATA%\Lantern\lantern.exe` 的时间与大小已更新。
+- **构建与下载安装包**：见 `.agents/skills/fork-build/SKILL.md` — 触发 `fork-windows-build.yml`，等待完成并下载 `lantern-windows-nsis` 产物到本地，执行静默安装（`Lantern_*_x64-setup.exe /S`）并校验 `%LOCALAPPDATA%\Lantern\lantern.exe` 的时间与大小已更新后，静默删除下载的安装包文件。
