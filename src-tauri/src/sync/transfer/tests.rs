@@ -376,8 +376,13 @@ fn export_file_carries_manifest_snapshot_books_covers_and_fonts() {
     let (manifest, _) = read_back(&file);
     assert_eq!(manifest.format, FORMAT);
     assert_eq!(manifest.device, W);
-    assert_eq!(manifest.v, compat::SNAPSHOT_BASELINE);
-    assert_eq!(manifest.min_reader, compat::SNAPSHOT_BASELINE);
+    // Books ask for a repair reader once the switch is on.
+    let v = if crate::sync::SYNC_REPAIR_ENABLED {
+        15
+    } else {
+        compat::SNAPSHOT_BASELINE
+    };
+    assert_eq!((manifest.v, manifest.min_reader), (v, v));
     assert_eq!(manifest.writer_v, compat::READER_SNAPSHOT_VERSION);
     assert_eq!(manifest.counts.books, 1);
     assert_eq!(manifest.counts.highlights, 1);
@@ -1088,10 +1093,11 @@ fn duplicate_books_are_counted_by_source_hash() {
     let w = world();
     let a = standalone(A, w.dir("a"));
     let win = standalone(W, w.dir("w"));
-    a.write(1_000, book("mine", Some("same-file")));
-    win.write(1_100, book("theirs", Some("same-file")));
-    win.write(1_101, book("other", Some("other-file")));
-    win.write(1_102, book("mine", Some("same-file")));
+    let (same, other) = ("ab".repeat(32), "cd".repeat(32));
+    a.write(1_000, book("mine", Some(&same)));
+    win.write(1_100, book("theirs", Some(&same)));
+    win.write(1_101, book("other", Some(&other)));
+    win.write(1_102, book("mine", Some(&same)));
     let preview = inspect(&a.target(), &win.export_to(&w.dir("out"), false)).unwrap();
     assert_eq!(preview.new_books, 2);
     assert_eq!(preview.duplicate_books, 1);
@@ -1463,11 +1469,12 @@ fn repair_estimate_copies_merge_inputs_without_private_recovery_state() {
              VALUES ('blank','gone',10,'peer');
          INSERT INTO vocab_field_clocks VALUES ('v','review',20,'peer','explicit');
          INSERT INTO vocab_review_shadow VALUES ('v','{}',20,'peer','explicit');
-         INSERT INTO _sync_repair (id,publish_pending) VALUES (1,1);
+         INSERT OR REPLACE INTO _sync_repair (id,publish_pending) VALUES (1,1);
          INSERT INTO _sync_repair_conflicts VALUES ('book','a1','a1','private');",
         )
         .unwrap();
-    assert_eq!(a.state(), before);
+    // Only a repair build publishes any of these rows.
+    assert_eq!(a.state() == before, !crate::sync::SYNC_REPAIR_ENABLED);
     let mut copy = Connection::open_in_memory().unwrap();
     crate::db::register_unicode_lower(&copy).unwrap();
     Db::run_migrations_on_scratch(&copy).unwrap();
@@ -1514,6 +1521,14 @@ fn fix4_archive_import_does_not_relay_vocab_clocks_when_disabled() {
     });
     let file = w.dir("out").join("unknown.lantern");
     craft(&file, &manifest, &serde_json::to_vec(&raw).unwrap(), &[]);
+    if crate::sync::SYNC_REPAIR_ENABLED {
+        // A repair build refuses broken clocks before anything is shared.
+        let refused = blocked(reader.import(&file));
+        assert_eq!(refused, "SYNC_VOCAB_CLOCKS_INVALID");
+        assert!(!import_snapshot_path(&shared, &import_peer_id(A, W)).exists());
+        assert!(!reader.has("vocab_words", "v000000"));
+        return;
+    }
     assert!(reader.import(&file).unwrap().shared);
     let peer = import_snapshot_path(&shared, &import_peer_id(A, W));
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(peer).unwrap()).unwrap();
@@ -1524,4 +1539,34 @@ fn fix4_archive_import_does_not_relay_vocab_clocks_when_disabled() {
             .get("field_clocks")
             .is_none());
     }
+}
+
+#[test]
+fn an_archive_from_before_repair_reaches_the_rest_of_the_group() {
+    let w = world();
+    let shared = w.dir("shared");
+    let a = synced(A, &shared, w.dir("a"));
+    let a2 = synced(A2, &shared, w.dir("a2"));
+    let old = standalone(W, w.dir("old"));
+    fill_words(&old, "v", 2);
+    let (manifest, bytes) = read_back(&old.export_to(&w.dir("out"), false));
+    // The file as a build from before repair wrote it: 14, and no clocks.
+    let mut raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    raw["v"] = serde_json::json!(14);
+    raw["writer_v"] = serde_json::json!(14);
+    raw.as_object_mut().unwrap().remove("sections");
+    for word in raw["state"]["vocab_words"].as_object_mut().unwrap().values_mut() {
+        word.as_object_mut().unwrap().remove("field_clocks");
+    }
+    let file = w.dir("out").join("before-repair.lantern");
+    craft(&file, &manifest, &serde_json::to_vec(&raw).unwrap(), &[]);
+
+    assert!(a.import(&file).unwrap().shared);
+    a2.tick();
+    for dev in [&a, &a2] {
+        assert!(dev.has("books", "vbook"));
+        assert!(dev.has("vocab_words", "v000000"));
+        assert!(dev.has("vocab_words", "v000001"));
+    }
+    assert_eq!(a.state(), a2.state());
 }

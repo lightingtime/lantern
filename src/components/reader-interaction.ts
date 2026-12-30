@@ -27,9 +27,90 @@ export interface SelectionSentenceContext {
   previousSentence?: string;
   /** The sentence immediately after the containing sentence, when present. */
   nextSentence?: string;
+  /** Only when the passage has the selection more than once: the words around
+   *  the one the reader selected, with it between ⟦ and ⟧. */
+  occurrence?: string;
 }
 
-export interface ReaderInteraction {
+const wrapperIds = new WeakMap<Element, number>();
+let nextWrapperId = 0;
+
+export interface WeaveReplacement {
+  /** Non-enumerable, live selection identity. Never serialized into chat history. */
+  position?: string;
+  english: string;
+  original: string;
+  kind: "word" | "sentence";
+  selected: string;
+}
+
+export interface WeaveContext {
+  weaveQuote?: string;
+  weaveReplacements?: WeaveReplacement[];
+}
+
+/** A place that shows text the AI or the reader wrote. The element holding that
+ *  text carries `data-ai-surface="<name>"`, which is how a selection knows it is
+ *  not in the book. A place that names nothing here is taken for the book's own
+ *  words, so every surface with a selection menu over other text has to say so. What the
+ *  text is about goes in `data-ai-about` on the same element, when the words
+ *  alone would leave the assistant guessing. Book text inside a marked
+ *  element is marked `"book"`, and a label beside it is `select-none`. */
+export const AI_SURFACES = ["answer", "lookup_card", "explanation", "translation", "person_card", "reader_note", "reader_question"] as const;
+export type AiSurface = typeof AI_SURFACES[number];
+
+/** The surfaces that hold the reader's own words rather than the AI's. */
+export const READER_SURFACES: readonly AiSurface[] = ["reader_note", "reader_question"];
+
+export function parseAiSurface(value: unknown): AiSurface | undefined {
+  return AI_SURFACES.find((surface) => surface === value);
+}
+
+const MAX_ABOUT_CHARS = 600;
+
+const BOOK_TEXT_OR_LABEL = '[data-ai-surface="book"], .select-none';
+const MIXED_WORDS = "a selection that also holds the reader's own words";
+
+/** What AI text is about, on one line and short enough to travel with a quote. */
+export function aiAboutText(value: string | null | undefined): string | undefined {
+  return value?.replace(/\s+/g, " ").trim().slice(0, MAX_ABOUT_CHARS) || undefined;
+}
+
+/** The words picked from passages of the book that a card lists, when nothing
+ *  but their labels was picked along with them. */
+function listedPassages(range: Range): string | undefined {
+  const contents = range.cloneContents();
+  const passages = [...contents.querySelectorAll('[data-ai-surface="book"]')];
+  if (!passages.length || textWithout(contents, BOOK_TEXT_OR_LABEL).trim()) return undefined;
+  return passages.map((part) => part.textContent?.trim()).filter(Boolean).join("\n") || undefined;
+}
+
+function aiOriginOfRange(range: Range): Pick<ReaderInteraction, "aiSurface" | "aiAbout"> {
+  const originOf = (element: Element | null | undefined) => {
+    const aiSurface = parseAiSurface(element?.getAttribute("data-ai-surface"));
+    if (!aiSurface) return undefined;
+    const aiAbout = aiAboutText(element?.getAttribute("data-ai-about"));
+    return aiAbout ? { aiSurface, aiAbout } : { aiSurface };
+  };
+  const isReaders = (origin: { aiSurface: AiSurface }) => READER_SURFACES.includes(origin.aiSurface);
+  const node = range.commonAncestorContainer;
+  const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
+  const around = originOf(element?.closest?.("[data-ai-surface]"));
+  if (around && isReaders(around)) return around;
+  if (listedPassages(range)) return {};
+  // A drag across several bubbles holds AI words when any of them is marked,
+  // even one in the middle. An end that only touches the next bubble holds none.
+  const inside = [...range.cloneContents().querySelectorAll("[data-ai-surface]")]
+    .flatMap((part) => part.textContent?.trim() ? originOf(part) ?? [] : []);
+  // The AI's words are never passed off as the reader's, and where the reader's
+  // are among them the quote says so.
+  const written = around ?? inside.find((origin) => !isReaders(origin));
+  if (!written) return inside[0] ?? {};
+  if (!inside.some(isReaders)) return written;
+  return { ...written, aiAbout: aiAboutText([MIXED_WORDS, written.aiAbout].filter(Boolean).join("; ")) };
+}
+
+export interface ReaderInteraction extends WeaveContext {
   trigger: "word-menu" | "word-quick-lookup" | "selection-menu";
   kind: InteractionKind;
   text: string;
@@ -38,17 +119,17 @@ export interface ReaderInteraction {
   /** Sentence-level context around the selection, derived from the live Range
    *  when available so repeated words in one paragraph pick the exact sentence. */
   sentenceContext?: SelectionSentenceContext;
+  /** Set when the words were selected in text the AI wrote, not in the book. */
+  aiSurface?: AiSurface;
+  /** With `aiSurface`: the book text or the word that writing is about. */
+  aiAbout?: string;
+  /** Set when the words were selected in a footnote: its marker, or "" when it has none. */
+  footnote?: string;
   location: string;
   anchorRect: SerializableRect;
   source: "foliate" | "text";
   format: "epub" | "pdf" | "text";
   locale?: string;
-  /**
-   * The original Chinese behind a swapped (中文替换) English word or sentence
-   * the interaction touches. The page shows the English, so `text` and
-   * `context` are English; this is what the AI compares against.
-   */
-  weaveQuote?: string;
 }
 
 /** A real text selection owns the click that created it. Annotation overlays
@@ -178,11 +259,40 @@ function elementOf(node: Node | null): Element | null {
   return element && typeof element.closest === "function" ? element : null;
 }
 
-/** Whether `range` can touch a swap at all — the common case, a book with none, stays on `toString()`. */
-function rangeTouchesWeave(range: Range): boolean {
-  const ancestor = elementOf(range.commonAncestorContainer);
-  if (!ancestor || typeof ancestor.querySelector !== "function") return false;
-  return Boolean(ancestor.closest(WEAVE_WRAPPER_SELECTOR) || ancestor.querySelector(WEAVE_WRAPPER_SELECTOR));
+function afterSubtree(node: Node, root: Node): Node | null {
+  for (let current: Node | null = node; current && current !== root; current = current.parentNode) {
+    if (current.nextSibling) return current.nextSibling;
+  }
+  return null;
+}
+
+/** Walk only the selected interval, even when its common ancestor is the chapter. */
+function* weaveWrappers(range: Range): Generator<Element> {
+  const root = range.commonAncestorContainer;
+  const ancestor = elementOf(root);
+  if (!ancestor) return;
+  const inside = ancestor.closest(WEAVE_WRAPPER_SELECTOR);
+  if (inside) {
+    yield inside;
+    return;
+  }
+  if (!root.ownerDocument) {
+    // Detached DOM adapters without a traversable node tree.
+    yield* ancestor.querySelectorAll?.(WEAVE_WRAPPER_SELECTOR) ?? [];
+    return;
+  }
+  if (root.nodeType === Node.TEXT_NODE) return;
+  const start = range.startContainer;
+  let node: Node | null = elementOf(start)?.closest(WEAVE_WRAPPER_SELECTOR)
+    ?? (start.nodeType === Node.TEXT_NODE ? start : start.childNodes[range.startOffset] ?? afterSubtree(start, root));
+  while (node && range.intersectsNode(node)) {
+    if (node.nodeType === Node.ELEMENT_NODE && (node as Element).matches(WEAVE_WRAPPER_SELECTOR)) {
+      yield node as Element;
+      node = afterSubtree(node, root);
+    } else {
+      node = node.firstChild ?? afterSubtree(node, root);
+    }
+  }
 }
 
 /** Text of `node` with the parts matching `drop` left out. */
@@ -195,7 +305,7 @@ function textWithout(node: Node, drop: string): string {
 }
 
 function rangeTextWithout(range: Range, drop: string): string {
-  if (!rangeTouchesWeave(range)) return range.toString();
+  if (weaveWrappers(range).next().done) return range.toString();
   // A range wholly inside the dropped part clones to a bare text node with no
   // element left to recognise it by.
   if (elementOf(range.commonAncestorContainer)?.closest(drop)) return "";
@@ -269,18 +379,44 @@ function lastTextNode(node: Node): Text | null {
   return null;
 }
 
-/** The original Chinese of every swap `range` touches, in page order. */
-export function weaveQuoteOfRange(range: Range): string | undefined {
-  if (!rangeTouchesWeave(range)) return undefined;
-  const ancestor = elementOf(range.commonAncestorContainer);
-  const inside = ancestor?.closest(WEAVE_WRAPPER_SELECTOR);
-  const wrappers = inside
-    ? [inside]
-    : Array.from(ancestor?.querySelectorAll(WEAVE_WRAPPER_SELECTOR) ?? []).filter((wrapper) => range.intersectsNode(wrapper));
-  const quotes = wrappers
-    .map((wrapper) => wrapper.querySelector(WEAVE_HIDDEN_SELECTOR)?.textContent?.trim() ?? "")
-    .filter(Boolean);
-  return quotes.length > 0 ? quotes.join(" / ") : undefined;
+/** Clip only the English layer to the selection. A CFI snaps to the whole
+ * Chinese anchor, so it cannot tell which word in a sentence was tapped. */
+export function weaveContextOfRange(range: Range): WeaveContext {
+  if (range.collapsed) return {};
+  const weaveReplacements: WeaveReplacement[] = [];
+  let clip: Range | undefined;
+  for (const wrapper of weaveWrappers(range)) {
+    const en = wrapper.querySelector(WEAVE_EN_SELECTOR);
+    const english = en?.textContent?.trim();
+    const original = wrapper.querySelector(WEAVE_HIDDEN_SELECTOR)?.textContent?.trim();
+    if (!en || !english || !original || !range.intersectsNode(en)) continue;
+    clip ??= range.cloneRange();
+    clip.selectNodeContents(en);
+    const startsInside = en.contains(range.startContainer);
+    if (startsInside) clip.setStart(range.startContainer, range.startOffset);
+    if (en.contains(range.endContainer)) clip.setEnd(range.endContainer, range.endOffset);
+    const part = clip.toString();
+    const selected = part.trim();
+    if (!selected) continue;
+    const id = wrapperIds.get(wrapper) ?? ++nextWrapperId;
+    wrapperIds.set(wrapper, id);
+    // English can contain nested vocabulary marks, so use text offsets.
+    let end = part.length;
+    if (startsInside) {
+      clip.setStart(en, 0);
+      end = clip.toString().length;
+    }
+    const replacement: WeaveReplacement = {
+      english, original, selected,
+      kind: wrapper.hasAttribute("data-weave-sentence") ? "sentence" : "word",
+    };
+    Object.defineProperty(replacement, "position", { value: `${id}:${end - part.length}:${end}` });
+    weaveReplacements.push(replacement);
+  }
+  return weaveReplacements.length ? {
+    weaveQuote: weaveReplacements.map((item) => item.original).join(" / "),
+    weaveReplacements,
+  } : {};
 }
 
 /** The language of the text `range` starts in: a swap's English says `en`. */
@@ -723,22 +859,24 @@ export function detachedInteraction(
   locale?: string,
 ): ReaderInteraction | null {
   if (!range || !root || !root.contains(range.commonAncestorContainer)) return null;
-  const text = visibleTextOfRange(range).trim();
+  const passages = listedPassages(range);
+  const text = passages ?? visibleTextOfRange(range).trim();
   const normalizedText = normalizeInteractionText(text);
   if (!text || !normalizedText) return null;
-  const context = contextForRange(range, text);
+  const context = passages ?? contextForRange(range, text);
   return {
     trigger,
     kind: classifySelection(text, locale),
     text,
     normalizedText,
     context,
-    sentenceContext: sentenceContextForRange(range, context, locale),
+    sentenceContext: passages ? undefined : sentenceContextForRange(range, context, locale),
     location: "",
     anchorRect: viewportRectForRange(range),
     source: "text",
     format: "text",
     locale,
+    ...aiOriginOfRange(range),
   };
 }
 
@@ -757,12 +895,21 @@ export function withInheritedContext(
 ): ReaderInteraction {
   const passage = origin?.context?.trim();
   if (!passage) return interaction;
-  if (!passage.toLocaleLowerCase().includes(interaction.text.toLocaleLowerCase())) {
-    return interaction;
+  // The reader's own words stay theirs, whatever they share with the book's.
+  const readers = interaction.aiSurface && READER_SURFACES.includes(interaction.aiSurface);
+  if (readers || !passage.toLocaleLowerCase().includes(interaction.text.toLocaleLowerCase())) {
+    if (!interaction.aiSurface) return interaction;
+    // The card's own wording: say which word, in which sentence, it explains.
+    const about = origin?.text === passage ? passage : `${origin?.text} (in: ${passage})`;
+    return { ...interaction, aiAbout: aiAboutText([interaction.aiAbout, about].filter(Boolean).join("; ")) };
   }
   const locale = origin?.locale ?? interaction.locale;
+  // It is about the parent's sentence now, so it is whatever that one was: the
+  // book's own, or an answer the parent card was itself opened from.
   return {
     ...interaction,
+    aiSurface: origin?.aiSurface,
+    aiAbout: origin?.aiAbout,
     context: passage,
     sentenceContext: extractSentenceContext(interaction.text, passage, locale),
   };
@@ -885,19 +1032,66 @@ export function expandRangeToWordBoundaries(range: Range, locale?: string): Rang
   return expanded;
 }
 
-export function contextForRange(range: Range, fallback: string): string {
-  let node: Node | null = range.commonAncestorContainer;
-  if (node.nodeType !== Node.ELEMENT_NODE) node = node.parentElement;
-  while (node && node.nodeType === Node.ELEMENT_NODE && !isBlockElement(node as Element)) {
-    node = node.parentNode;
+const MAX_CONTEXT_CHARS = 800;
+
+function blockAround(node: Node | null): Element | null {
+  let current = node;
+  while (current && !(current.nodeType === Node.ELEMENT_NODE && isBlockElement(current as Element))) {
+    current = current.parentNode;
   }
-  const context = (node ? visibleTextOfElement(node as Element) : "").trim() || fallback.trim();
-  if (context.length <= 800) return context;
+  return current as Element | null;
+}
+
+interface SelectionPassage {
+  /** The visible text of the selection's block, trimmed. */
+  text: string;
+  /** Where the selection starts in `text`; null when that cannot be told. */
+  at: number | null;
+}
+
+function passageOfRange(range: Range, selected: string): SelectionPassage {
+  const block = blockAround(range.commonAncestorContainer);
+  const whole = block ? visibleTextOfElement(block) : "";
+  const text = whole.trim();
+  if (!block || !selected || text.length <= selected.length) return { text, at: null };
+  try {
+    const before = range.cloneRange();
+    before.setStart(block, 0);
+    before.setEnd(range.startContainer, range.startOffset);
+    const indent = whole.length - whole.trimStart().length;
+    const at = text.indexOf(selected, Math.max(0, visibleTextOfRange(before).length - indent));
+    return { text, at: at < 0 ? null : at };
+  } catch {
+    return { text, at: null };
+  }
+}
+
+export function contextForRange(range: Range, fallback: string): string {
   const selected = visibleTextOfRange(range).trim();
-  const selectedIndex = context.indexOf(selected);
-  if (selectedIndex < 0) return context.slice(0, 800);
-  const start = Math.max(0, selectedIndex - 300);
-  return context.slice(start, Math.min(context.length, start + 800));
+  const { text, at } = passageOfRange(range, selected);
+  const context = text || fallback.trim();
+  if (context.length <= MAX_CONTEXT_CHARS) return context;
+  // The selection's own place: its words may also stand earlier in the block.
+  const start = Math.max(0, (at ?? context.indexOf(selected)) - 300);
+  return context.slice(start, start + MAX_CONTEXT_CHARS);
+}
+
+const OCCURRENCE_SIDE_CHARS = 80;
+
+/** `SelectionSentenceContext.occurrence` of a live selection. */
+function occurrenceOfRange(range: Range, selected: string, locale?: string): string | undefined {
+  const { text, at } = passageOfRange(range, selected);
+  // Counted in the whole block, also where `contextForRange` cuts the others
+  // off: a card saved for one place must not be taken for another.
+  // The plain search first: comparing letter by letter is slow in a long block.
+  const plain = selected.toLowerCase();
+  const lower = text.toLowerCase();
+  if (at === null || lower.indexOf(plain) === lower.lastIndexOf(plain)) return undefined;
+  if (textMatchOffsets(text, selected, locale).length < 2) return undefined;
+  const end = at + selected.length;
+  return collapseSpaces(
+    `${text.slice(Math.max(0, at - OCCURRENCE_SIDE_CHARS), at)}⟦${selected}⟧${text.slice(end, end + OCCURRENCE_SIDE_CHARS)}`,
+  );
 }
 
 const MAX_CONTEXT_SENTENCE_CHARS = 600;
@@ -1038,6 +1232,17 @@ export function sentenceContextForRange(
 ): SelectionSentenceContext | undefined {
   const selected = visibleTextOfRange(range).trim();
   if (!selected) return undefined;
+  const sentences = sentencesAroundRange(range, selected, fallback, locale);
+  const occurrence = occurrenceOfRange(range, selected, locale);
+  return occurrence ? { ...sentences, occurrence } : sentences;
+}
+
+function sentencesAroundRange(
+  range: Range,
+  selected: string,
+  fallback?: string,
+  locale?: string,
+): SelectionSentenceContext | undefined {
   try {
     const root = closestTextRunRoot(range.commonAncestorContainer);
     if (root && root.ownerDocument && typeof root.ownerDocument.createTreeWalker === "function") {

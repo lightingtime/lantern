@@ -60,6 +60,10 @@ pub enum AutoAnalysisTrigger {
     /// see `ai::grounding::summarize`, the one job that uses this today. A
     /// book nobody discusses is never summarised.
     DiscussionStarted,
+    /// Once per book, the first time the reader opens the card of a person in
+    /// it — see `ai::grounding::relations`. A book nobody asks about the
+    /// people of costs nothing.
+    PersonCardOpened,
 }
 
 /// Whether a job makes the app work better, or makes it fit this reader
@@ -207,6 +211,14 @@ pub const JOBS: &[AutoAnalysisJob] = &[
         layer: AutoAnalysisLayer::Feature,
         default_enabled: true,
     },
+    AutoAnalysisJob {
+        // Its switch also holds for a book prepared by hand, as the passage
+        // locators' does: it reads the whole text with a thinking model.
+        id: crate::ai::grounding::relations::collect::JOB_ID,
+        trigger: AutoAnalysisTrigger::PersonCardOpened,
+        layer: AutoAnalysisLayer::Feature,
+        default_enabled: true,
+    },
 ];
 
 /// The switch `book_summary` had before it joined this registry. A reader
@@ -220,6 +232,11 @@ const LEGACY_SUMMARIES_AUTO_KEY: &str = "ai_summaries_auto";
 /// this feature on purpose, few enough that the offer still lands while the
 /// last run is fresh.
 const MANUAL_RUNS_BEFORE_RECOMMENDING: i64 = 4;
+
+/// Jobs no screen uses yet, so the reader is not offered a switch that does
+/// nothing (maple, 2026-12-24). They stay in `JOBS`; when one gets its screen,
+/// take it out of here and say what it sends in docs/privacy.md.
+const UNLISTED: &[&str] = &[crate::commands::review_pile_ai::JOB_ID];
 
 fn job(id: &str) -> AppResult<&'static AutoAnalysisJob> {
     JOBS.iter()
@@ -429,6 +446,15 @@ fn console_inner(db: &Db, since_ms: i64) -> AppResult<AutoAnalysisConsole> {
     })
 }
 
+/// What the reader sees: the console without the jobs in `UNLISTED`.
+fn listed_console(db: &Db, since_ms: i64) -> AppResult<AutoAnalysisConsole> {
+    let mut console = console_inner(db, since_ms)?;
+    console
+        .jobs
+        .retain(|view| !UNLISTED.contains(&view.id.as_str()));
+    Ok(console)
+}
+
 fn view_of(db: &Db, job_id: &str) -> AppResult<AutoAnalysisJobView> {
     let job = job(job_id)?;
     console_inner(db, 0)?
@@ -442,7 +468,7 @@ fn view_of(db: &Db, job_id: &str) -> AppResult<AutoAnalysisJobView> {
 /// `since_ms`.
 #[tauri::command]
 pub fn auto_analysis_console(since_ms: i64, db: State<'_, Db>) -> AppResult<AutoAnalysisConsole> {
-    console_inner(&db, since_ms)
+    listed_console(&db, since_ms)
 }
 
 pub(crate) fn set_enabled_inner(
@@ -452,10 +478,11 @@ pub(crate) fn set_enabled_inner(
 ) -> AppResult<AutoAnalysisJobView> {
     let job = job(job_id)?;
     {
-        let conn = db
+        let mut conn = db
             .conn
             .lock()
             .map_err(|error| AppError::Other(error.to_string()))?;
+        let conn = conn.transaction()?;
         write_setting(
             &conn,
             &enabled_key(job.id),
@@ -476,7 +503,10 @@ pub(crate) fn set_enabled_inner(
             // must not erase the fact that it was tried. This is the "used
             // it and liked it" side of the used/never-opened distinction.
             write_setting(&conn, &ever_enabled_key(job.id), "true")?;
+        } else if job.id == crate::commands::shelf_auto_status::RELATIONS_JOB {
+            crate::commands::shelf_auto_status::take_back_relations(&conn)?;
         }
+        conn.commit()?;
     }
     view_of(db, job.id)
 }
@@ -520,16 +550,22 @@ pub(crate) fn set_enabled_for_test(db: &Db, job_id: &str, enabled: bool) {
 /// Turning a job *on* also clears its dismissal: the reader answering the
 /// upgrade prompt with "yes" should not leave behind a stored "no" that
 /// suppresses the prompt forever if they later switch it off again.
+// Stays on the main thread: the frontend sends these toggles without
+// awaiting, and off-thread writes could land out of order.
 #[tauri::command]
 pub fn set_auto_analysis_enabled<R: tauri::Runtime>(
     job_id: String,
     enabled: bool,
-    _app: tauri::AppHandle<R>,
+    app: tauri::AppHandle<R>,
     db: State<'_, Db>,
 ) -> AppResult<AutoAnalysisJobView> {
     // Importing or toggling switches never queues the whole library for remote
     // LLM calls (S9); readers explicitly ask for a book via 「整理整本书」.
-    set_enabled_inner(&db, &job_id, enabled)
+    let view = set_enabled_inner(&db, &job_id, enabled)?;
+    if job_id == crate::commands::shelf_auto_status::RELATIONS_JOB {
+        crate::commands::shelf_auto_status::emit_whole_books(&app, &db);
+    }
+    Ok(view)
 }
 
 /// Flip every job's switch at once: the checklist's 「全部关闭」, and the
@@ -538,22 +574,30 @@ pub fn set_auto_analysis_enabled<R: tauri::Runtime>(
 /// new reader starts with the whole list on and turns off what they do not
 /// want, on the screen that lists it). An existing reader's switches are
 /// never touched by an upgrade; only this explicit call changes them all.
+// Stays on the main thread: the frontend sends these toggles without
+// awaiting, and off-thread writes could land out of order.
 #[tauri::command]
 pub fn set_all_auto_analysis_enabled<R: tauri::Runtime>(
     enabled: bool,
-    _app: tauri::AppHandle<R>,
+    app: tauri::AppHandle<R>,
     db: State<'_, Db>,
 ) -> AppResult<AutoAnalysisConsole> {
     // Same S9 rule: toggling all switches never launches whole-library remote
     // LLM jobs in the background.
-    set_all_enabled_inner(&db, enabled)
+    let console = set_all_enabled_inner(&db, enabled)?;
+    crate::commands::shelf_auto_status::emit_whole_books(&app, &db);
+    Ok(console)
 }
 
 pub(crate) fn set_all_enabled_inner(db: &Db, enabled: bool) -> AppResult<AutoAnalysisConsole> {
     for job in JOBS {
+        // Nobody is asked about an unlisted job, so "all on" is not a yes to it.
+        if enabled && UNLISTED.contains(&job.id) {
+            continue;
+        }
         set_enabled_inner(db, job.id, enabled)?;
     }
-    console_inner(db, 0)
+    listed_console(db, 0)
 }
 
 /// Count one by-hand run of an analysis, and say whether its page should now
@@ -562,7 +606,7 @@ pub(crate) fn set_all_enabled_inner(db: &Db, enabled: bool) -> AppResult<AutoAna
 /// The count is the whole basis of the offer, so it is kept even while the
 /// job is enabled — a reader who turns automatic analysis off later should
 /// not have their history reset to zero and be re-asked from scratch.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn note_manual_analysis_run(
     job_id: String,
     db: State<'_, Db>,
@@ -575,7 +619,7 @@ pub fn note_manual_analysis_run(
 /// One refusal is permanent for that job. The prompt exists to catch someone
 /// who has clearly found the feature useful; asking a second time after a no
 /// is the nagging the whole product is built to avoid.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn dismiss_auto_analysis_recommendation(
     job_id: String,
     db: State<'_, Db>,
@@ -657,16 +701,30 @@ mod tests {
     }
 
     #[test]
-    fn all_on_turns_on_every_job_including_the_ones_that_ship_off() {
+    fn all_on_turns_on_every_listed_job_and_no_other() {
         let (_dir, db) = setup();
-        assert!(!is_enabled(
-            &db.reader(),
-            crate::commands::review_pile_ai::JOB_ID
-        ));
+        set_all_enabled_inner(&db, false).unwrap();
         let console = set_all_enabled_inner(&db, true).unwrap();
         assert!(console.jobs.iter().all(|job| job.enabled));
-        assert_eq!(console.jobs.len(), JOBS.len());
-        assert!(JOBS.iter().all(|job| is_enabled(&db.reader(), job.id)));
+        assert_eq!(console.jobs.len(), JOBS.len() - UNLISTED.len());
+        for job in JOBS {
+            assert_eq!(
+                is_enabled(&db.reader(), job.id),
+                !UNLISTED.contains(&job.id)
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_without_a_screen_is_not_listed_but_all_off_still_turns_it_off() {
+        let (_dir, db) = setup();
+        let hidden = crate::commands::review_pile_ai::JOB_ID;
+        set_enabled_inner(&db, hidden, true).unwrap();
+        let console = listed_console(&db, 0).unwrap();
+        assert!(console.jobs.iter().all(|job| job.id != hidden));
+        let console = set_all_enabled_inner(&db, false).unwrap();
+        assert!(console.jobs.iter().all(|job| job.id != hidden));
+        assert!(!is_enabled(&db.reader(), hidden));
     }
 
     #[test]

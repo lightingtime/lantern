@@ -23,6 +23,10 @@ HOME_RE='Import|Search|导入|搜索|书架|Library'
 # The tab bar's search button, labelled by nav.search.
 SEARCH_EN=$(node -p 'require("./src/i18n/en.json")["nav.search"]' 2>/dev/null || echo "Search and commands")
 SEARCH_ZH=$(node -p 'require("./src/i18n/zh.json")["nav.search"]' 2>/dev/null || echo "搜索与命令")
+# What the shelf says while it loads (home.loading). Read from the app's own
+# text: a copy here went stale when the wording changed, and nothing noticed.
+LOADING_EN=$(node -p 'require("./src/i18n/en.json")["home.loading"]' 2>/dev/null || echo "Opening…")
+LOADING_ZH=$(node -p 'require("./src/i18n/zh.json")["home.loading"]' 2>/dev/null || echo "正在打开…")
 
 say() { echo "android-launch: $*"; }
 # A fresh accessibility dump in ui.xml, or failure: uiautomator often cannot
@@ -99,11 +103,11 @@ for i in $(seq 1 30); do
     sleep 2
     continue
   fi
-  # Home counts once the shelf has loaded: while it still says Loading…, the
+  # Home counts once the shelf has loaded: while it still says so, the
   # first-run guide may yet open over it, and a back press then lands on a
   # page that is still changing (seen once: the press read as answered).
   if grep -qE "(text|content-desc)=\"[^\"]*($HOME_RE)" "$OUT/ui.xml" &&
-    ! grep -qE 'text="(Loading\.\.\.|加载中\.\.\.)"' "$OUT/ui.xml"; then
+    ! grep -qF -e "text=\"$LOADING_EN\"" -e "text=\"$LOADING_ZH\"" "$OUT/ui.xml"; then
     found="$((i * 3))"
     break
   fi

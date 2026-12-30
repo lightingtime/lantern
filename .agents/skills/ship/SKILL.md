@@ -1,11 +1,11 @@
 ---
 name: ship
-description: Commit, create PR, wait for the fast checks, and hand it to the merge queue
+description: Commit, create PR, and hand it to the merge queue with auto-merge
 ---
 
 # Ship
 
-Commit current changes, open a PR, wait for its fast checks, then let the merge queue squash-merge it.
+Commit current changes, open a PR, enable auto-merge, and let the merge queue squash-merge it once the fast checks pass.
 
 ## Steps
 
@@ -17,8 +17,10 @@ Commit current changes, open a PR, wait for its fast checks, then let the merge 
 
 4. Create a PR with `gh pr create` — short title, summary bullets, test plan.
 
-5. Wait for the PR's checks: `gh pr checks <pr-number> --watch` (on the PR: `CI ok` and the fast Linux checks; `Queue ok` passes at once there).
+5. The review happens before the push: the diff has already been reviewed by someone other than its author and the must-fix items are fixed (`CLAUDE.md` § Working rules; high-risk changes get a separate high-effort review).
 
-6. Hand it to the merge queue: `gh pr merge <pr-number> --squash --auto` (from a Claude cloud session: `gh api -X PUT repos/OA-Creation/lantern/pulls/<pr-number>/ccr/auto_merge -f merge_method=squash`). The queue runs the slow checks once on main + this PR and merges; a red queue run removes the PR from the queue, so fix it and enable auto-merge again.
+6. Don't poll the checks. Subscribe to the PR's events, enable auto-merge (it waits for `CI ok` and the fast Linux checks) and end the turn.
+
+7. Hand it to the merge queue: `gh pr merge <pr-number> --squash --auto` (from a Claude cloud session: `gh api -X PUT repos/OA-Creation/lantern/pulls/<pr-number>/ccr/auto_merge -f merge_method=squash`). The queue runs the slow checks once on main + this PR and merges; a red queue run removes the PR from the queue, so fix it and enable auto-merge again.
 
 If any step fails, stop and report the error.

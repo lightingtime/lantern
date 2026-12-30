@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  chapterLookups,
   greetingFor,
   lastReadOf,
   lastSevenDays,
-  latestChapterWords,
   localDateKey,
   minutesLeft,
   secondsPerDay,
@@ -82,34 +82,28 @@ test("lastReadOf buckets by local calendar day", () => {
 
 const lookup = (lookup_text: string, chapter: string | null, last_looked_up_at: number) => ({ lookup_text, chapter, last_looked_up_at });
 
-test("latestChapterWords picks the newest lookup's chapter", () => {
-  const result = latestChapterWords([
-    lookup("ephemeral", "Chapter 1", 1),
+test("chapterLookups keeps the words of the chapter asked for, newest first", () => {
+  const records = [
+    lookup("ephemeral", "Chapter 1", 9),
     lookup("languid", "Chapter 3", 5),
-    lookup("verdant", "Chapter 3", 4),
-    lookup("gossamer", "Chapter 2", 3),
-  ]);
-  assert.deepEqual(result, { chapter: "Chapter 3", words: ["languid", "verdant"], total: 2 });
+    lookup("verdant", "Chapter 3", 6),
+  ];
+  assert.deepEqual(chapterLookups(records, "Chapter 3"), ["verdant", "languid"]);
+  assert.deepEqual(chapterLookups(records, "Chapter 4"), [], "a chapter with no lookups borrows none");
 });
 
-test("latestChapterWords skips chapterless lookups and dedupes words case-insensitively", () => {
-  const result = latestChapterWords([
+test("chapterLookups skips chapterless lookups and dedupes words case-insensitively", () => {
+  const words = chapterLookups([
     lookup("Gossamer", "  The Garden ", 10),
     lookup("stray", null, 20),
     lookup("gossamer", "The Garden", 8),
     lookup("  ", "The Garden", 7),
     lookup("verdant", "The Garden", 6),
-  ]);
-  assert.deepEqual(result, { chapter: "The Garden", words: ["Gossamer", "verdant"], total: 2 });
+  ], "The Garden");
+  assert.deepEqual(words, ["Gossamer", "verdant"]);
 });
 
-test("latestChapterWords caps the list but reports the full count", () => {
+test("chapterLookups caps the list", () => {
   const records = ["a", "b", "c", "d", "e", "f"].map((w, i) => lookup(w, "Ch", 100 - i));
-  const result = latestChapterWords(records, 4);
-  assert.deepEqual(result, { chapter: "Ch", words: ["a", "b", "c", "d"], total: 6 });
-});
-
-test("latestChapterWords returns null with no chapter anywhere", () => {
-  assert.equal(latestChapterWords([]), null);
-  assert.equal(latestChapterWords([lookup("x", null, 1), lookup("y", "  ", 2)]), null);
+  assert.deepEqual(chapterLookups(records, "Ch", 4), ["a", "b", "c", "d"]);
 });

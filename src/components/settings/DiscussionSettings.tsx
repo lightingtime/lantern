@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import { ChevronDown } from "../icons.ts";
 import Toggle from "../ui/Toggle";
 import Row from "./SettingsRow";
+import { PEOPLE_GRAPH_KEY } from "../people-graph/saved-relations";
 import { useSettings } from "../../hooks/useSettings";
 
 /**
@@ -13,8 +14,9 @@ import { useSettings } from "../../hooks/useSettings";
  */
 export default function DiscussionSettings() {
   const { t } = useTranslation();
-  const { settings, save } = useSettings();
+  const { settings, loaded, save } = useSettings();
   const toggle = (key: string) => (enabled: boolean) => void save(key, enabled ? "true" : "false");
+  if (!loaded) return null;
 
   return (
     <div className="pb-6 pt-2">
@@ -37,6 +39,17 @@ export default function DiscussionSettings() {
             checked={settings.ai_spoiler_guard !== "false"}
             onChange={toggle("ai_spoiler_guard")}
             label={t("settings.ai.spoilerGuard")}
+          />
+        )}
+      />
+      <Row
+        title={t("settings.ai.peopleGraph")}
+        hint={t("settings.ai.peopleGraphHint")}
+        control={(
+          <Toggle
+            checked={settings[PEOPLE_GRAPH_KEY] !== "false"}
+            onChange={toggle(PEOPLE_GRAPH_KEY)}
+            label={t("settings.ai.peopleGraph")}
           />
         )}
       />

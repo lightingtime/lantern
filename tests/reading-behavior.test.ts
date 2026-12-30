@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
+  chapterOfLocation,
   normalizeWord,
   ScreenExposureTracker,
   tokenizeVisibleText,
@@ -261,4 +263,16 @@ test("tokenizeVisibleText preserves pure-English behavior and does not truncate 
   const dense = tokenizeVisibleText(`${manyWords} 一二三四五六七八一二三四五六七八`);
   assert.equal(dense.contentWords.length, 800);
   assert.equal(dense.rawTokenCount, 810 + Math.round(16 / 1.6));
+});
+
+test("a screen takes its chapter from the relocate that produced it", async () => {
+  assert.equal(chapterOfLocation({ tocItem: { label: " II. The Ball " } }), "II. The Ball");
+  assert.equal(chapterOfLocation({ tocItem: { label: "  " } }), null);
+  assert.equal(chapterOfLocation({ tocItem: null }), null);
+  assert.equal(chapterOfLocation(undefined), null);
+
+  // Two headings can share one section, so the current chapter React holds
+  // while the event runs would name the previous one.
+  const hook = await readFile(new URL("../src/pages/reader/useReadingBehaviorTracking.ts", import.meta.url), "utf8");
+  assert.match(hook, /chapter: chapterOfLocation\(location\)/);
 });

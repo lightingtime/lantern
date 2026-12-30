@@ -35,6 +35,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Queue rules, with stand-in workers
         run: bash scripts/mac-runner/test-guard.sh
+      - name: Who goes first among local turns
+        run: bash scripts/mac-runner/test-turn-order.sh
       - name: This job's own place on the Mac
         run: bash scripts/mac-runner/check-place.sh build
 

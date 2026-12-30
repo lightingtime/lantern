@@ -9,6 +9,8 @@ import { AliasDisclosureLine, AliasResolutionFooter } from "./AliasDisclosure";
 import AiMarkdown from "./ai-markdown/AiMarkdown";
 import CitationChip from "./ai-markdown/CitationChip";
 import QuoteChip from "./ai-markdown/QuoteChip";
+import { quoteLabel } from "./quote-label";
+import ReadingTrailChip from "./ReadingTrailChip";
 import { citedSourcesInContent, quotedSourcesInContent } from "./citation-markers";
 
 // Answers fill the column they are given — a percentage cap only strands
@@ -214,7 +216,7 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
   const quotes = msg.contexts?.length
     ? msg.contexts
     : msg.context
-      ? [{ text: msg.context, kind: msg.contextKind, cfi: msg.contextCfi }]
+      ? [{ text: msg.context, kind: msg.contextKind, cfi: msg.contextCfi, surface: undefined }]
       : [];
 
   if (msg.role === "assistant") {
@@ -266,7 +268,7 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
     };
 
     return (
-      <div ref={bubbleRef} className={`group bg-bg-surface rounded-xl px-[13px] py-[13px] ${ANSWER_WIDTH}`}>
+      <div ref={bubbleRef} data-ai-surface="answer" className={`group bg-bg-surface rounded-xl px-[13px] py-[13px] ${ANSWER_WIDTH}`}>
         {showReasoning && (
           <div className={msg.content ? "mb-2" : ""}>
             <button
@@ -493,9 +495,9 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
           >
             {/* Without the label a quoted answer reads as book text, which is
                 exactly the confusion the separate context kind exists to avoid. */}
-            {quote.kind === "reply" && (
+            {quoteLabel(t, quote) && (
               <p className="text-caption font-medium text-text-muted">
-                {t("aiPanel.quoteChip.replyLabel")}
+                {quoteLabel(t, quote)}
               </p>
             )}
             <p className="text-caption italic text-text-muted line-clamp-2">
@@ -503,8 +505,9 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
             </p>
           </button>
         ))}
+        {msg.trail && <ReadingTrailChip places={msg.trail} />}
         <div className="bg-bg-input rounded-xl px-[13px] py-[13px]">
-          <p className="text-callout text-text-primary leading-5 tracking-[-0.15px]">
+          <p data-ai-surface="reader_question" className="text-callout text-text-primary leading-5 tracking-[-0.15px]">
             {msg.content}
           </p>
         </div>

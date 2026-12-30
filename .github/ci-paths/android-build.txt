@@ -4,6 +4,7 @@
 scripts/android-launch-check.sh
 scripts/android-manifest-check.sh
 scripts/android-import-check.sh
+scripts/check-release-app.sh
 src-tauri/src/commands/books/import.rs
 src-tauri/gen/android/**
 src-tauri/src/platform/**

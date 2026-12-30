@@ -7,17 +7,20 @@
 //! does on the next launch — before any database, device id or secrets store
 //! is opened — is empty the local data directory.
 //!
-//! Scope is the local app-data directory and nothing else. When sync is on,
+//! Scope is the local app-data directory and nothing else. With iCloud sync,
 //! books and covers live in the iCloud container, which is outside that
-//! directory and is never touched here; the recorded sync folder is also
-//! skipped explicitly in case it was ever configured inside the local
-//! directory. Symlinks are unlinked, never followed.
+//! directory and is never touched here. With a cloud drive alone they live in
+//! our own `cloud-sync` folder inside it, which goes with the rest: it is this
+//! device's copy, and the transfer never deletes from the drive because a
+//! file is missing here. Any other recorded sync folder inside the local
+//! directory is skipped. Symlinks are unlinked, never followed.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
+use crate::sync::migration;
 
 const MARKER_FILE: &str = ".reset_pending";
 
@@ -65,8 +68,10 @@ pub fn request(local_dir: &Path) -> AppResult<()> {
 /// The databases go first, and nothing else is touched unless every one of
 /// them went: a database still held open (by the previous process during a
 /// relaunch, or by an MCP client, on Windows) leaves the library whole
-/// rather than half-deleted. The marker is removed last, and only if every
-/// entry went, so a failure is retried rather than forgotten.
+/// rather than half-deleted. The marker is removed only once every entry
+/// went, so a failure is retried rather than forgotten. `.sync_setting` goes
+/// after the marker: as long as a retry can happen, it can still read which
+/// folder to skip.
 pub fn apply_pending(local_dir: &Path) -> AppResult<bool> {
     apply_pending_with(local_dir, remove_entry)
 }
@@ -114,8 +119,16 @@ fn apply_pending_with(
     }
     check_dir_name(local_dir)?;
 
-    // Read before `.sync_setting` itself is deleted.
-    let protected = crate::sync::migration::recorded_data_dir(local_dir);
+    let sync_settings = migration::sync_settings_path(local_dir);
+    // There but unreadable is not "no folder to skip": try again later.
+    if let Err(error) = fs::read(&sync_settings) {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error.into());
+        }
+    }
+    let protected = migration::recorded_data_dir(local_dir).filter(|shared| {
+        !(migration::is_webdav(local_dir) && *shared == migration::webdav_data_dir(local_dir))
+    });
 
     let mut databases = Vec::new();
     let mut rest = Vec::new();
@@ -138,7 +151,7 @@ fn apply_pending_with(
         }
         if name.to_str().is_some_and(is_database) {
             databases.push(path);
-        } else {
+        } else if path != sync_settings {
             rest.push(path);
         }
     }
@@ -157,14 +170,24 @@ fn apply_pending_with(
             )));
         }
     }
-    fs::remove_file(marker_path(local_dir))?;
+    remove(&marker_path(local_dir))?;
+    // With the library gone and sync off, one left behind is harmless.
+    if let Err(error) = remove(&sync_settings) {
+        if error.kind() != io::ErrorKind::NotFound {
+            log::warn!("reset: failed to remove {}: {error}", sync_settings.display());
+        }
+    }
     Ok(true)
 }
 
 fn remove_entry(path: &Path) -> io::Result<()> {
     // `symlink_metadata` so a link is removed as a link, never followed.
     let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() {
+    if meta.is_symlink() {
+        // Windows removes a link to a directory (a junction, too) only as a
+        // directory. Either call takes the link, not what it points to.
+        fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+    } else if meta.is_dir() {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
@@ -296,6 +319,99 @@ mod tests {
         assert_eq!(names(&dir), vec!["logs".to_string(), "shared".to_string()]);
     }
 
+    /// The folder of a device that syncs through a cloud drive alone, as
+    /// turning that on leaves it.
+    fn join_drive(dir: &Path) -> PathBuf {
+        let shared = migration::set_webdav_dir(dir).unwrap();
+        migration::set_sync_enabled(dir, true).unwrap();
+        for file in ["books/a.epub", "covers/a.jpg", "logs/dev.jsonl", "devices/dev.json"] {
+            let path = shared.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+        shared
+    }
+
+    #[test]
+    fn the_cloud_drive_folder_goes_with_the_rest() {
+        for enabled in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = data_dir(tmp.path());
+            populate(&dir);
+            join_drive(&dir);
+            // The reset command turns sync off before the wipe.
+            migration::set_sync_enabled(&dir, enabled).unwrap();
+            request(&dir).unwrap();
+            assert!(apply_pending(&dir).unwrap());
+            assert_eq!(names(&dir), vec!["logs".to_string()]);
+        }
+    }
+
+    #[test]
+    fn a_chosen_folder_is_kept_even_beside_or_under_our_own_name() {
+        // Recorded as another channel's folder, or somewhere other than the
+        // fixed place: not ours to delete.
+        for (rel, method) in [
+            ("cloud-sync", None),
+            ("cloud-sync/mine", Some("webdav")),
+            ("shared", Some("webdav")),
+            ("shared/cloud-sync", Some("webdav")),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = data_dir(tmp.path());
+            populate(&dir);
+            let shared = dir.join(rel);
+            fs::create_dir_all(&shared).unwrap();
+            fs::write(shared.join("a.epub"), b"book").unwrap();
+            let marker = serde_json::json!({ "enabled": true, "data_dir": shared, "method": method });
+            fs::write(migration::sync_settings_path(&dir), marker.to_string()).unwrap();
+            request(&dir).unwrap();
+            assert!(apply_pending(&dir).unwrap());
+            assert_eq!(fs::read(shared.join("a.epub")).unwrap(), b"book", "{rel}");
+        }
+    }
+
+    #[test]
+    fn a_retry_still_knows_the_chosen_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = data_dir(tmp.path());
+        populate(&dir);
+        let shared = dir.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("a.epub"), b"book").unwrap();
+        migration::write_sync_settings(&dir, Some(&shared)).unwrap();
+        request(&dir).unwrap();
+        // An entry fails, then the marker itself, after everything else went.
+        for held_open in [dir.join("books"), marker_path(&dir)] {
+            let result = apply_pending_with(&dir, |path| {
+                if path == held_open {
+                    Err(io::Error::other("in use"))
+                } else {
+                    remove_entry(path)
+                }
+            });
+            assert!(result.is_err());
+            assert!(is_pending(&dir));
+            assert!(shared.join("a.epub").exists());
+        }
+        assert!(apply_pending(&dir).unwrap());
+        assert_eq!(fs::read(shared.join("a.epub")).unwrap(), b"book");
+        assert_eq!(names(&dir), vec!["logs".to_string(), "shared".to_string()]);
+    }
+
+    #[test]
+    fn unreadable_sync_settings_stop_the_wipe_before_it_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = data_dir(tmp.path());
+        populate(&dir);
+        // A directory in its place: there, but reading it fails.
+        fs::create_dir_all(migration::sync_settings_path(&dir)).unwrap();
+        request(&dir).unwrap();
+        let before = names(&dir);
+        assert!(apply_pending(&dir).is_err());
+        assert_eq!(names(&dir), before);
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinks_are_unlinked_not_followed() {
@@ -310,6 +426,21 @@ mod tests {
         assert!(apply_pending(&dir).unwrap());
         assert!(fs::symlink_metadata(dir.join("link-dir")).is_err());
         assert!(fs::symlink_metadata(dir.join("link-file")).is_err());
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+
+        // Inside the cloud-drive folder, and in its place.
+        let shared = join_drive(&dir);
+        std::os::unix::fs::symlink(&outside, shared.join("books/link")).unwrap();
+        request(&dir).unwrap();
+        assert!(apply_pending(&dir).unwrap());
+        assert!(names(&dir).is_empty());
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+
+        std::os::unix::fs::symlink(&outside, migration::webdav_data_dir(&dir)).unwrap();
+        migration::set_webdav_dir(&dir).unwrap();
+        request(&dir).unwrap();
+        assert!(apply_pending(&dir).unwrap());
+        assert!(names(&dir).is_empty());
         assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
     }
 

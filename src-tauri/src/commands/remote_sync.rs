@@ -23,6 +23,7 @@
 //!   [`PASSWORD_KEY`]; never in `lantern.db`, the sync folder or a log;
 //! - the transfer record: `<local>/remote-sync-state.json`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -34,12 +35,14 @@ use uuid::Uuid;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
+use crate::sync::ai_notes;
 use crate::sync::device::DeviceIdentity;
 use crate::sync::migration;
 use crate::sync::remote::relay;
 use crate::sync::remote::runner::{self, RemoteStatus, RemoteSyncHandle, RunnerConfig};
 use crate::sync::remote::store::{Expect, RemoteError, RemoteStore};
 use crate::sync::remote::transfer::{PassReport, RelayConfig, Transfer, TransferConfig};
+use crate::sync::remote::waiting;
 use crate::sync::remote::webdav::{WebDavConfig, WebDavStore};
 use crate::sync::transfer;
 use crate::sync::writer::SyncWriter;
@@ -93,6 +96,21 @@ pub fn drive_mode(local_dir: &Path) -> Option<DriveMode> {
     }
 }
 
+/// Which copies a reset leaves behind, for its dialog: `"icloud"`,
+/// `"webdav"`, `"both"`, or `None` with sync off.
+pub(crate) fn sync_channels(local_dir: &Path) -> Option<&'static str> {
+    if !migration::is_sync_enabled(local_dir) {
+        return None;
+    }
+    Some(if migration::is_webdav(local_dir) {
+        migration::METHOD_WEBDAV
+    } else if drive_mode(local_dir) == Some(DriveMode::AlongsideIcloud) {
+        "both"
+    } else {
+        "icloud"
+    })
+}
+
 /// The folder the transfer carries: the cloud-drive folder, or the iCloud
 /// folder when relaying.
 fn transfer_dir(local_dir: &Path) -> Option<PathBuf> {
@@ -144,6 +162,21 @@ impl RemoteSyncState {
     /// without holding this lock.
     pub fn client(&self) -> Option<runner::RemoteSyncClient> {
         self.with(RemoteSyncHandle::clone_sender)
+    }
+
+    /// Keep `handle` as the running transfer, unless `still_on` says sync was
+    /// turned off meanwhile: asked under the lock [`Self::take`] needs, so a
+    /// reset either finds the handle or keeps it from being kept.
+    fn install(&self, handle: RemoteSyncHandle, still_on: impl FnOnce() -> bool) -> bool {
+        let mut current = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if !still_on() {
+            handle.abort();
+            return false;
+        }
+        if let Some(old) = current.replace(handle) {
+            old.stop();
+        }
+        true
     }
 
     fn take(&self) -> Option<RemoteSyncHandle> {
@@ -215,6 +248,92 @@ async fn check_account(config: WebDavConfig) -> AppResult<()> {
     Ok(())
 }
 
+fn transfer_config(
+    local_dir: &Path,
+    account: &RemoteAccount,
+    device_uuid: Uuid,
+    mode: DriveMode,
+    data_dir: PathBuf,
+    upload_books: bool,
+) -> TransferConfig {
+    TransferConfig {
+        device_uuid,
+        data_dir,
+        state_path: state_path(local_dir),
+        account: webdav_config(account, "", &device_uuid.to_string()).account_key(),
+        // A phone keeps books on the drive until one is opened
+        // ([`fetch_book_for_reader`]); a desktop brings every book down. A
+        // relay brings them all down too: the other side needs them.
+        download_books: !(on_phone() && mode == DriveMode::Alone),
+        // Wiring convention (package 10): no book uploads on a metered
+        // connection unless the reader allowed it. Kept current by
+        // [`apply_network`].
+        upload_books,
+        // Wiring convention (package 12): an export imported here is
+        // published as `logs/<derived id>.snapshot.json`, written only by
+        // this device, so it goes up like this device's own files. Read
+        // each time: an import made while the transfer runs counts at once.
+        also_owned: Some(transfer::imports_owned_by(local_dir)),
+        relay: (mode == DriveMode::AlongsideIcloud).then(|| RelayConfig {
+            name: crate::sync::peers::device_name(),
+            platform: crate::sync::peers::current_platform().to_string(),
+        }),
+        ai_notes: ai_notes::ENABLED,
+    }
+}
+
+/// What a reset would delete for good, for its dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Unsent {
+    /// Whether it could be told. When not, the rest says nothing.
+    pub known: bool,
+    pub books: usize,
+    /// Anything besides books: notes, words, progress, covers, fonts.
+    pub changes: bool,
+}
+
+/// What has not reached the drive, on a device that syncs through it alone;
+/// `None` on any other. As of the last pass: what happened on the drive since
+/// is not known here.
+pub(crate) fn unsent_before_reset(local_dir: &Path, device: &str, db: &Db) -> Option<Unsent> {
+    if sync_channels(local_dir) != Some(migration::METHOD_WEBDAV) {
+        return None;
+    }
+    Some(try_unsent(local_dir, device, db).unwrap_or_else(|e| {
+        log::warn!("reset: cannot tell what is waiting for the drive: {e}");
+        Unsent { known: false, books: 0, changes: false }
+    }))
+}
+
+fn try_unsent(local_dir: &Path, device: &str, db: &Db) -> AppResult<Unsent> {
+    let account = read_account(local_dir).ok_or_else(|| AppError::Other("no account".into()))?;
+    let device_uuid = Uuid::parse_str(device).map_err(|e| AppError::Other(e.to_string()))?;
+    let data_dir = migration::webdav_data_dir(local_dir);
+    let config = transfer_config(local_dir, &account, device_uuid, DriveMode::Alone, data_dir, true);
+    // Before the folder: an event goes into the log first and leaves this
+    // table after, so it is seen in one or the other.
+    let unpublished: bool =
+        db.reader().query_row("SELECT EXISTS(SELECT 1 FROM _pending_publish)", [], |row| row.get(0))?;
+    let waiting = waiting::waiting(&config, local_dir)?;
+    // By book: its files (source, converted copy, OCR copies) count once,
+    // and files of deleted books do not count.
+    let books: BTreeSet<String> = db
+        .reader()
+        .prepare(
+            "SELECT id, file_path FROM books
+             UNION ALL SELECT id, source_file_path FROM books WHERE source_file_path IS NOT NULL
+             UNION ALL SELECT book_id, relative_path FROM book_assets",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<(String, String)>, _>>()?
+        .into_iter()
+        .filter(|(_, rel)| waiting.book_files.contains(rel))
+        .map(|(book, _)| book)
+        .collect();
+    let (books, changes) = (books.len(), waiting.changes || unpublished);
+    Ok(Unsent { known: books > 0 || changes || !waiting.in_doubt, books, changes })
+}
+
 /// Start the transfer for the recorded account. Called after sign-in and at
 /// launch once the engine is up. Does nothing when no account or password is
 /// stored. `take_over`: the device just switched channel, so its own files
@@ -236,29 +355,7 @@ pub fn start(app: &AppHandle, take_over: bool) -> AppResult<()> {
     };
     let store = WebDavStore::new(webdav_config(&account, &password, &device)).map_err(|e| error_code(&e))?;
     let device_uuid = Uuid::parse_str(&device).map_err(|e| AppError::Other(e.to_string()))?;
-    let config = TransferConfig {
-        device_uuid,
-        data_dir,
-        state_path: state_path(&local_dir),
-        account: webdav_config(&account, "", &device).account_key(),
-        // A phone keeps books on the drive until one is opened
-        // ([`fetch_book_for_reader`]); a desktop brings every book down. A
-        // relay brings them all down too: the other side needs them.
-        download_books: !(on_phone() && mode == DriveMode::Alone),
-        // Wiring convention (package 10): no book uploads on a metered
-        // connection unless the reader allowed it. Kept current by
-        // [`apply_network`].
-        upload_books: upload_books_now(app),
-        // Wiring convention (package 12): an export imported here is
-        // published as `logs/<derived id>.snapshot.json`, written only by
-        // this device, so it goes up like this device's own files. Read
-        // each time: an import made while the transfer runs counts at once.
-        also_owned: Some(transfer::imports_owned_by(&local_dir)),
-        relay: (mode == DriveMode::AlongsideIcloud).then(|| RelayConfig {
-            name: crate::sync::peers::device_name(),
-            platform: crate::sync::peers::current_platform().to_string(),
-        }),
-    };
+    let config = transfer_config(&local_dir, &account, device_uuid, mode, data_dir, upload_books_now(app));
     let mut transfer = Transfer::new(store, config);
     if take_over {
         transfer.take_over_on_first_pass();
@@ -281,8 +378,9 @@ pub fn start(app: &AppHandle, take_over: bool) -> AppResult<()> {
         Some(after_pass),
     );
     let state = app.state::<RemoteSyncState>();
-    if let Some(old) = state.handle.lock().unwrap_or_else(|e| e.into_inner()).replace(handle) {
-        old.stop();
+    if !state.install(handle, || drive_mode(&local_dir).is_some()) {
+        log::info!("remote sync: sync went off before the transfer started");
+        return Ok(());
     }
     // Events the engine publishes go up after the runner's debounce.
     let hook_app = app.clone();
@@ -298,6 +396,17 @@ fn stop(app: &AppHandle) {
     app.state::<SyncWriter>().set_on_published(None);
     if let Some(handle) = app.state::<RemoteSyncState>().take() {
         handle.stop();
+    }
+}
+
+/// Stop the transfer for 重置全部数据, a pass under way included: left to
+/// finish, it could download files into the folder while the next launch
+/// empties it. Nothing is deleted on the drive. Called once sync is marked
+/// off, so a transfer about to start does not ([`RemoteSyncState::install`]).
+pub(crate) fn stop_for_reset(app: &AppHandle) {
+    app.state::<SyncWriter>().set_on_published(None);
+    if let Some(handle) = app.state::<RemoteSyncState>().take() {
+        handle.abort();
     }
 }
 
@@ -362,6 +471,13 @@ fn blob_in_use(db: &Db, rel: &str) -> AppResult<bool> {
         return Ok(true);
     }
     let conn = db.reader();
+    // A book's word notes go only with a record that the book was deleted.
+    if rel.starts_with(ai_notes::DIR) {
+        return match ai_notes::parse_path(rel) {
+            Some((book, _)) => Ok(!ai_notes::book_deleted(&conn, book)?),
+            None => Ok(true),
+        };
+    }
     let used: i64 = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM books WHERE file_path = ?1 OR source_file_path = ?1 OR cover_path = ?1)",
         [rel],
@@ -386,6 +502,15 @@ pub fn queue_deleted_blobs<R: tauri::Runtime>(app: &AppHandle<R>, rels: Vec<Stri
         return;
     }
     queue_remote_deletes(app, rels);
+}
+
+/// The same for notes files the sync folder lost on their own. A relay finds
+/// out by itself (`removed_here`), together with the book's files, so that the
+/// brake counts them in one go.
+pub fn queue_deleted_notes<R: tauri::Runtime>(app: &AppHandle<R>, rels: Vec<String>) {
+    if drive_mode(&app.state::<LocalDir>().0) == Some(DriveMode::Alone) {
+        queue_remote_deletes(app, rels);
+    }
 }
 
 fn queue_remote_deletes<R: tauri::Runtime>(app: &AppHandle<R>, rels: Vec<String>) {
@@ -545,6 +670,12 @@ pub enum DriveFetch {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Verified,
+    Failed,
+}
+
 /// Bring one book file down for the reader (package 10: books on demand).
 ///
 /// Several polls of the same book share one fetch. `watch`: the reader's
@@ -559,6 +690,22 @@ pub fn fetch_book_for_reader<R: tauri::Runtime>(
     rel: String,
     watch: Option<&str>,
 ) -> DriveFetch {
+    fetch_with(app, book_id, rel, watch, |state, rel| {
+        let client = state.with(RemoteSyncHandle::clone_sender)?;
+        Some(async move { client.fetch(&rel).await })
+    })
+}
+
+fn fetch_with<R: tauri::Runtime, F>(
+    app: &AppHandle<R>,
+    book_id: &str,
+    rel: String,
+    watch: Option<&str>,
+    transfer: impl FnOnce(&RemoteSyncState, String) -> Option<F>,
+) -> DriveFetch
+where
+    F: std::future::Future<Output = Result<bool, RemoteError>> + Send + 'static,
+{
     use crate::icloud::download::{event_name, BookDownloadProgress, DownloadPhase};
     let Some(state) = app.try_state::<RemoteSyncState>() else { return DriveFetch::Failed };
     let in_flight = state.fetching.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&rel);
@@ -603,14 +750,28 @@ pub fn fetch_book_for_reader<R: tauri::Runtime>(
     if !first {
         return DriveFetch::Fetching;
     }
-    let Some(client) = state.with(RemoteSyncHandle::clone_sender) else {
-        state.fetching.lock().unwrap_or_else(|e| e.into_inner()).remove(&rel);
+    let Some(download) = transfer(&state, rel.clone()) else {
+        state
+            .fetching
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rel);
         return DriveFetch::Failed;
     };
+    let keyed = crate::commands::books::Book::repair_enabled(app);
+    let observed = keyed
+        .then(|| {
+            let db = app.try_state::<Db>()?;
+            let conn = db.reader();
+            crate::sync::merge::book_source::load(&conn, book_id)
+                .ok()
+                .flatten()
+        })
+        .flatten();
     let app = app.clone();
     let book_id = book_id.to_string();
     tauri::async_runtime::spawn(async move {
-        let result = client.fetch(&rel).await;
+        let result = download.await;
         let failure = match &result {
             Ok(true) => None,
             Ok(false) => Some(FetchFailure::NotOnDrive),
@@ -621,6 +782,11 @@ pub fn fetch_book_for_reader<R: tauri::Runtime>(
                 Some(FetchFailure::Failed)
             }
         };
+        let mut delivery = if keyed {
+            Delivery::Failed
+        } else {
+            Delivery::Verified
+        };
         if failure.is_none() {
             // Landed after the book was deleted here (review L2): the
             // library no longer uses it, so it does not stay.
@@ -629,14 +795,38 @@ pub fn fetch_book_for_reader<R: tauri::Runtime>(
             {
                 if matches!(blob_in_use(&db, &rel), Ok(false)) {
                     let _ = fs::remove_file(dir.join(&rel));
-                    app.state::<RemoteSyncState>().with(|h| h.forget_removed(vec![rel.clone()]));
+                    app.state::<RemoteSyncState>()
+                        .with(|h| h.forget_removed(vec![rel.clone()]));
+                } else if let Some(seen) = observed {
+                    let handle = app.clone();
+                    let id = book_id.clone();
+                    let delivered = rel.clone();
+                    let repair = tauri::async_runtime::spawn_blocking(move || {
+                        crate::commands::books::Book::after_drive_delivery(
+                            &handle,
+                            &handle.state::<Db>(),
+                            &id,
+                            &delivered,
+                            seen,
+                        )
+                    })
+                    .await;
+                    if let Ok(Ok(outcome)) = repair {
+                        delivery = outcome;
+                    }
                 }
             }
         }
-        let error = failure.map(|f| match f {
-            FetchFailure::NotOnDrive => crate::icloud::download::ERROR_FILE_MISSING,
-            FetchFailure::Failed => crate::icloud::download::ERROR_DOWNLOAD_FAILED,
-        });
+        // Only transport failures enter the drive retry cooldown.
+        let error = failure
+            .map(|f| match f {
+                FetchFailure::NotOnDrive => crate::icloud::download::ERROR_FILE_MISSING,
+                FetchFailure::Failed => crate::icloud::download::ERROR_DOWNLOAD_FAILED,
+            })
+            .or_else(|| {
+                (delivery != Delivery::Verified)
+                    .then_some(crate::icloud::download::ERROR_FILE_UNREADABLE)
+            });
         let state = app.state::<RemoteSyncState>();
         if let Some(failure) = failure {
             state
@@ -1134,6 +1324,73 @@ pub async fn remove_peer(app: &AppHandle, device_uuid: &str, delete_unreadable: 
     crate::sync::peers::delete_peer(&migration::webdav_data_dir(&local_dir), device_uuid, &own)
 }
 
+
+#[cfg(test)]
+pub(crate) fn watched_delivery(
+    app: &AppHandle<tauri::test::MockRuntime>,
+    id: &str,
+    rel: &str,
+    write: impl FnOnce(PathBuf) + Send + 'static,
+) -> Vec<String> {
+    use tauri::Listener;
+    let dir = app.state::<Db>().data_dir().unwrap();
+    assert!(dir.starts_with(std::env::temp_dir()));
+    app.manage(RemoteSyncState::default());
+    let request = Uuid::new_v4().to_string();
+    let (send, recv) = std::sync::mpsc::channel();
+    app.listen(
+        crate::icloud::download::event_name(&request),
+        move |event| {
+            let value: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            send.send((
+                value["phase"].as_str().unwrap().to_owned(),
+                value["done"] == true,
+            ))
+            .unwrap();
+        },
+    );
+    assert_eq!(
+        fetch_with(app, id, rel.to_owned(), Some(&request), |_, path| {
+            Some(async move {
+                let file = dir.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                write(file);
+                Ok(true)
+            })
+        }),
+        DriveFetch::Fetching
+    );
+    let mut phases = Vec::new();
+    loop {
+        let (phase, done) = recv
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        phases.push(phase);
+        if done {
+            return phases;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn drive_db(root: &Path) -> Db {
+    assert!(root.starts_with(std::env::temp_dir()));
+    let data = migration::set_webdav_dir(root).unwrap();
+    migration::set_sync_enabled(root, true).unwrap();
+    write_account(
+        root,
+        &RemoteAccount {
+            provider: PROVIDER_NUTSTORE.into(),
+            server_url: "https://example.invalid".into(),
+            username: "fixture".into(),
+            move_overwrite_refused: false,
+            alongside_icloud: false,
+        },
+    )
+    .unwrap();
+    Db::init_split(root, &data).unwrap().0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1240,11 +1497,13 @@ mod tests {
             alongside_icloud,
         };
         assert_eq!(drive_mode(local.path()), None);
+        assert_eq!(sync_channels(local.path()), None);
         migration::set_webdav_dir(local.path()).unwrap();
         migration::set_sync_enabled(local.path(), true).unwrap();
         assert_eq!(drive_mode(local.path()), None, "no account");
         write_account(local.path(), &account(false)).unwrap();
         assert_eq!(drive_mode(local.path()), Some(DriveMode::Alone));
+        assert_eq!(sync_channels(local.path()), Some("webdav"));
         // An account saying "alongside iCloud" while the folder is the
         // drive's is a half-done switch: not running either way.
         write_account(local.path(), &account(true)).unwrap();
@@ -1253,8 +1512,210 @@ mod tests {
         migration::set_shared_dir(local.path(), icloud.path()).unwrap();
         migration::set_sync_enabled(local.path(), true).unwrap();
         assert_eq!(drive_mode(local.path()), Some(DriveMode::AlongsideIcloud));
+        assert_eq!(sync_channels(local.path()), Some("both"));
+        fs::remove_file(account_path(local.path())).unwrap();
+        assert_eq!(sync_channels(local.path()), Some("icloud"));
+        write_account(local.path(), &account(true)).unwrap();
         migration::set_sync_enabled(local.path(), false).unwrap();
         assert_eq!(drive_mode(local.path()), None, "sync off");
+        assert_eq!(sync_channels(local.path()), None);
+    }
+
+    /// A device on the drive alone, with an empty transfer record.
+    fn drive_device() -> (TempDir, Db, String) {
+        let local = TempDir::new().unwrap();
+        let db = drive_db(local.path());
+        let account = RemoteAccount {
+            provider: PROVIDER_NUTSTORE.into(),
+            server_url: NUTSTORE_URL.into(),
+            username: "u".into(),
+            move_overwrite_refused: false,
+            alongside_icloud: false,
+        };
+        write_account(local.path(), &account).unwrap();
+        migration::set_sync_enabled(local.path(), true).unwrap();
+        (local, db, uuid::Uuid::new_v4().to_string())
+    }
+
+    fn put(local: &Path, rel: &str) {
+        let path = migration::webdav_data_dir(local).join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"x").unwrap();
+    }
+
+    /// Record these files as in step with the drive.
+    fn sent(local: &Path, rels: &[&str]) {
+        use crate::sync::remote::state::{LocalStamp, StateFile, Synced};
+        let account = webdav_config(&read_account(local).unwrap(), "", "d").account_key();
+        let mut file = StateFile::load(&state_path(local), &account);
+        for rel in rels {
+            let stamp = LocalStamp::of(&migration::webdav_data_dir(local).join(rel)).unwrap();
+            file.state.synced.insert(rel.to_string(), Synced { remote: "r".into(), local: stamp, sent_sha256: None });
+        }
+        file.save().unwrap();
+    }
+
+    #[test]
+    fn a_reset_is_told_which_books_and_changes_are_not_on_the_drive() {
+        let (local, db, device) = drive_device();
+        let ask = || unsent_before_reset(local.path(), &device, &db);
+        let answer = |books, changes| Some(Unsent { known: true, books, changes });
+        let log = format!("logs/{device}.jsonl");
+        assert_eq!(ask(), answer(0, false));
+
+        insert_book(&db, "a", "books/a_11111111.epub", None);
+        insert_book(&db, "b", "books/b_22222222.epub", None);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET source_file_path = 'sources/b_22222222.mobi' WHERE id = 'b'", [])
+            .unwrap();
+        // The last one's book was deleted; the peer's log is the peer's.
+        let peer = format!("logs/{}.jsonl", uuid::Uuid::new_v4());
+        for rel in [
+            "books/a_11111111.epub",
+            "books/b_22222222.epub",
+            "sources/b_22222222.mobi",
+            "books/gone_33333333.epub",
+            peer.as_str(),
+        ] {
+            put(local.path(), rel);
+        }
+        assert_eq!(ask(), answer(2, false));
+        sent(local.path(), &["books/a_11111111.epub", "books/b_22222222.epub"]);
+        assert_eq!(ask(), answer(1, false), "b's source is still waiting");
+        sent(local.path(), &["sources/b_22222222.mobi"]);
+        assert_eq!(ask(), answer(0, false));
+
+        put(local.path(), &log);
+        assert_eq!(ask(), answer(0, true));
+        sent(local.path(), &[&log]);
+        assert_eq!(ask(), answer(0, false));
+        fs::write(migration::webdav_data_dir(local.path()).join(&log), b"xy").unwrap();
+        assert_eq!(ask(), answer(0, true), "the log grew since");
+        sent(local.path(), &[&log]);
+
+        // A scanned book's OCR copy is the book's, not a change.
+        let ocr = crate::commands::ocr::assets::expected_relative_path("a", "o");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_assets (id, book_id, relative_path, content_sha256, byte_size, source_sha256,
+                     pipeline, language_profile, page_count, created_at, updated_at, updated_by_device)
+                 VALUES ('o', 'a', ?1, 'h', 1, 's', 'ocrmypdf', 'eng', 1, 1, 1, 'd')",
+                [&ocr],
+            )
+            .unwrap();
+        put(local.path(), &ocr);
+        assert_eq!(ask(), answer(1, false));
+        sent(local.path(), &[&ocr]);
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO _pending_publish (id, ts, body_json, created_at) VALUES ('e', 1, '{}', 1)", [])
+            .unwrap();
+        assert_eq!(ask(), answer(0, true), "written, not in the log yet");
+    }
+
+    #[test]
+    fn an_unfinished_look_at_the_drive_is_not_called_sent() {
+        use crate::sync::remote::state::StateFile;
+        let (local, db, device) = drive_device();
+        let account = webdav_config(&read_account(local.path()).unwrap(), "", "d").account_key();
+        let mut file = StateFile::load(&state_path(local.path()), &account);
+        file.state.in_doubt = true;
+        file.save().unwrap();
+        // A deleted book's file does not turn it into an answer.
+        put(local.path(), "books/gone_33333333.epub");
+        assert!(!unsent_before_reset(local.path(), &device, &db).unwrap().known);
+        // Something certain does.
+        put(local.path(), &format!("logs/{device}.jsonl"));
+        assert_eq!(
+            unsent_before_reset(local.path(), &device, &db),
+            Some(Unsent { known: true, books: 0, changes: true })
+        );
+    }
+
+    #[test]
+    fn a_book_sync_never_moved_counts_as_waiting() {
+        let (local, db, device) = drive_device();
+        insert_book(&db, "a", "books/a_11111111.epub", None);
+        // Only on the drive: nothing here to lose.
+        assert_eq!(unsent_before_reset(local.path(), &device, &db).unwrap().books, 0);
+        fs::create_dir_all(local.path().join("books")).unwrap();
+        fs::write(local.path().join("books/a_11111111.epub"), b"x").unwrap();
+        let answer = |changes| Some(Unsent { known: true, books: 1, changes });
+        assert_eq!(unsent_before_reset(local.path(), &device, &db), answer(false));
+        // The same for a font.
+        fs::create_dir_all(local.path().join("imported-fonts")).unwrap();
+        fs::write(local.path().join(format!("imported-fonts/{}.ttf", "a".repeat(64))), b"x").unwrap();
+        assert_eq!(unsent_before_reset(local.path(), &device, &db), answer(true));
+    }
+
+    #[test]
+    fn what_cannot_be_told_is_not_called_sent() {
+        let known = |local: &Path, device: &str, db: &Db| unsent_before_reset(local, device, db).unwrap().known;
+        let (local, db, device) = drive_device();
+        assert!(known(local.path(), &device, &db));
+        // Kept by another version, damaged, unreadable.
+        fs::write(state_path(local.path()), br#"{"version":99,"account":"x"}"#).unwrap();
+        assert!(!known(local.path(), &device, &db));
+        fs::write(state_path(local.path()), b"{").unwrap();
+        assert!(!known(local.path(), &device, &db));
+        fs::remove_file(state_path(local.path())).unwrap();
+        fs::create_dir(state_path(local.path())).unwrap();
+        assert!(!known(local.path(), &device, &db));
+        fs::remove_dir(state_path(local.path())).unwrap();
+        // The sync folder is gone, then the account.
+        let data = migration::webdav_data_dir(local.path());
+        fs::remove_dir_all(&data).unwrap();
+        assert!(!known(local.path(), &device, &db));
+        fs::create_dir(&data).unwrap();
+        assert!(known(local.path(), &device, &db));
+        fs::remove_file(account_path(local.path())).unwrap();
+        assert!(!known(local.path(), &device, &db));
+    }
+
+    #[test]
+    fn only_a_device_on_the_drive_alone_is_asked() {
+        let (local, db, device) = drive_device();
+        migration::set_sync_enabled(local.path(), false).unwrap();
+        assert_eq!(unsent_before_reset(local.path(), &device, &db), None);
+        let icloud = TempDir::new().unwrap();
+        migration::set_shared_dir(local.path(), icloud.path()).unwrap();
+        migration::set_sync_enabled(local.path(), true).unwrap();
+        assert_eq!(unsent_before_reset(local.path(), &device, &db), None);
+    }
+
+    #[tokio::test]
+    async fn a_transfer_starting_during_a_reset_is_not_kept() {
+        let transfer = || {
+            let local = TempDir::new().unwrap();
+            let config = WebDavConfig::new("https://127.0.0.1:9/", "u", "p");
+            let account = config.account_key();
+            let transfer = Transfer::new(
+                WebDavStore::new(config).unwrap(),
+                TransferConfig {
+                    device_uuid: uuid::Uuid::new_v4(),
+                    data_dir: local.path().join("cloud-sync"),
+                    state_path: state_path(local.path()),
+                    account,
+                    download_books: false,
+                    upload_books: false,
+                    also_owned: None,
+                    relay: None,
+                    ai_notes: false,
+                },
+            );
+            runner::spawn(&tokio::runtime::Handle::current(), transfer, RunnerConfig::default(), None)
+        };
+        let state = RemoteSyncState::default();
+        assert!(!state.install(transfer(), || false));
+        assert!(state.take().is_none());
+        assert!(state.install(transfer(), || true));
+        state.take().unwrap().abort();
     }
 
     #[test]
@@ -1290,5 +1751,24 @@ mod tests {
         assert!(!blob_in_use(&db, "books/gone.epub").unwrap());
         assert!(!blob_in_use(&db, "covers/gone.img").unwrap());
         assert!(blob_in_use(&db, "imported-fonts/a.ttf").unwrap());
+    }
+
+    #[test]
+    fn a_books_ai_notes_go_only_with_a_record_of_its_deletion() {
+        let (_dir, db) = test_db();
+        let notes = |book: &str| format!("ai-notes/{book}.aaaaaaaa-0000-4000-8000-00000000000a.json.gz");
+        // An empty library knows of no deletion.
+        assert!(blob_in_use(&db, &notes("b1")).unwrap());
+        let tombstone = |id: &str| {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("INSERT INTO _tombstones (entity, id, ts) VALUES ('book', ?1, 1)", [id]).unwrap();
+        };
+        insert_book(&db, "b1", "books/b1.epub", None);
+        tombstone("b1");
+        tombstone("gone");
+        assert!(blob_in_use(&db, &notes("b1")).unwrap(), "still in the library");
+        assert!(blob_in_use(&db, &notes("unknown")).unwrap());
+        assert!(!blob_in_use(&db, &notes("gone")).unwrap());
+        assert!(blob_in_use(&db, "ai-notes/gone.txt").unwrap());
     }
 }

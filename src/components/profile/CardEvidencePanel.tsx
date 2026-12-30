@@ -11,6 +11,7 @@ import type {
 } from "../../hooks/useProfile";
 import { timeAgo } from "../../utils/timeAgo";
 import Spinner from "../ui/Spinner";
+import { quoted } from "../../utils/quoted";
 
 /**
  * The destination for a card's 「查看原始记录」 — the records the conclusion
@@ -131,7 +132,7 @@ function FollowupBody({ payload }: { payload: FollowupEvidence }) {
           <ul className="mt-1.5 flex flex-col gap-1.5">
             {examples.map((example, index) => (
               <li key={index} className="rounded-md bg-bg-surface px-2 py-1.5">
-                <p className="text-caption leading-[1.6] text-text-muted">“{example.passage}”</p>
+                <p className="text-caption leading-[1.6] text-text-muted">{quoted(example.passage)}</p>
                 <p className="mt-0.5 text-caption leading-[1.6] text-text-primary">{example.question}</p>
               </li>
             ))}

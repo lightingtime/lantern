@@ -23,7 +23,9 @@ transport never parses a log or snapshot; it moves bytes and checks sizes.
 | `paths.rs` | Which files travel, who owns each (this device, another device, shared content), and the largest copy fetched (the engine's own read caps for logs and snapshots). Everything else, including names that fail the engine's path rules, is ignored both ways. |
 | `state.rs` | The last-synced record (remote fingerprint, local size and mtime per file) in the local app folder. Reset when the account or folder changes. |
 | `transfer.rs` | One pass: three-way comparison against the record, then uploads, downloads and deletions in a fixed order. |
+| `waiting.rs` | What has not gone up yet, from the record and the folder, for the reset dialog. |
 | `runner.rs` | When passes run, and backoff after failures. |
+| `library.rs` | `LibraryDrive`: looking at and downloading books from a drive the user keeps them on. Not part of sync; see below. |
 | `testing.rs`, `tests.rs` | An in-process WebDAV server with fault switches, and the integration tests. |
 
 ## Rules
@@ -49,6 +51,11 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
     version; one removed from the drive is left here for the engine.
   - *Shared content* (covers, fonts, books, sources) is three-way: a change on one side is
     copied to the other; a change on both is settled for the remote copy.
+  - `ai-notes/<book>.<device>.json.gz` (`sync::ai_notes`; switch `ai_notes::ENABLED`) is
+    shared content too, but its owner rewrites it under one name. When the two copies may
+    differ, both are read and the one with the higher `rev` replaces the other, a broken one
+    giving way to a whole one (`Action::CompareAiNotes`). A download never replaces a file
+    that landed here meanwhile.
 - **"Missing" never means "delete".** Missing here → download; missing on the drive →
   upload (or, for content unchanged here since it was in step, nothing: the engine is about to
   remove it). The transfer never deletes a local file; the engine does, from tombstones.
@@ -57,7 +64,11 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
   device's files cannot be queued. More than 5 queued deletions, or more than 10 % of the
   files on the drive (once it holds 20), are held (`PassReport::held_deletions`) until
   `confirm_deletions`; only the deletions wait, the rest of the pass runs. Queued files are
-  never fetched back.
+  never fetched back. `ai-notes/` files count toward neither number, and wait with the rest
+  while deletions are held; the caller queues them only for a book with a record of its
+  deletion. Another device keeps the notes of a deleted book while files of that book are
+  still in its folder (30 days at most), as the deleting device may be holding them. One
+  gap: a phone that leaves books on the drive has only the cover to go by.
 - **"Remove device"** is the single exception to "another device's files are never deleted
   from here": `remove_peer_remote(device)`, called only by that settings command, never by a
   pass. It first brings that device's current log, snapshot and manifest down (refusing with
@@ -108,10 +119,55 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
   removes this device's leftovers from cut-off uploads.
 - **A remote folder that is gone** is recreated and refilled from this device.
 
+## Reading books from a drive (`library.rs`)
+
+`LibraryDrive` shares `WebDavStore` with sync and nothing else: no `Lantern/` folder, no
+record, an account of its own.
+
+`commands/library_drive.rs` holds that account: address, user name and password as one value
+in `secrets.db` (`library_drive.account`), so it is replaced and removed in one step. It is
+never synced or backed up, and a reset removes it. Connecting lists the address once, writes
+nothing to the drive, and keeps the account before when it fails or when a later change
+overtook it. Errors are `LIBRARY_DRIVE_<CODE>`, without address, path or the server's words.
+The account is set in 设置 › 书库与同步 (`LibraryDriveSettings.tsx`): a password typed again
+to change the address, and the unencrypted warning on screen before an `http://` address can
+be used. The screens stay hidden until `LIBRARY_DRIVE_READY` in `components/library-drive.ts`
+is turned on; localStorage `lantern:library-drive-preview` = `1` shows them for a test.
+
+A download goes to `library-drive-tmp/<random>/` in the local data folder, then through the
+import a picked file takes, and is deleted however that went (at the next launch after a
+kill). A cut one goes on from where it stopped. The local name is made safe for every
+system, never used as the server gave it. A reply of another size than listed, or a web page
+under a book's name (a sign-in, an expired link), is refused before the import. The version
+and content hash of each imported file are kept under `library_drive.seen`, which goes with
+the account; a listing marks a file whose version is unchanged and whose content is on the
+shelf.
+
+- **It cannot write.** The store is private to it, and it offers list, stat and download only.
+- Paths are relative to the address the user typed; `.`, `..` and empty segments are refused.
+- **Redirected downloads are followed** (`follow_redirects`, at most 5): many servers answer a
+  GET with a link to where the file really is. The password goes only to the origin the user
+  typed, and https is never left for http. A cut download that is redirected starts again
+  from the beginning: the other address cannot be trusted to compare the version. Sync still
+  treats a redirect as an error.
+- **No limit on the whole request** (`idle_timeout`): a large book on a slow drive may take
+  long, so only 60 seconds of silence ends it.
+  A request that got no answer in that time is not sent again within `send`, as it is for
+  sync: someone is waiting. A download cut part way still gets its next try.
+- **403 is `Forbidden`, 401 is `Auth`**, so the screen can tell "no permission here" from
+  "wrong password". Sync gives both the code `auth`, as before.
+
 ## Wiring conventions (for packages 2, 10 and 12)
 
-- Turning sync off, switching account or folder, resetting the library: stop the runner,
-  then delete the record file, then touch `data_dir`.
+- Turning sync off, switching account or folder: stop the runner, then delete the record
+  file, then touch `data_dir`.
+- 重置全部数据: mark sync off, then abort the runner, a pass under way included
+  (`remote_sync::stop_for_reset`). `start` checks that sync is still on under the lock that
+  holds the handle, so a transfer starting meanwhile is not kept. The next launch deletes
+  the record file and `cloud-sync` with the rest of the local data (`reset.rs`); the drive
+  keeps its copy, since a file missing here is never deleted there.
+  Its dialog first says what has not gone up (`waiting.rs`: the folder against the transfer
+  record, no network), and says so when that cannot be told.
 - `own_conflict` and permanent failures must be visible, with "use this device's copy"
   (`take_over_own_files`) and "try again" (`retry_failed`); otherwise sync stops silently.
 - Deleting a book: the engine removes the local files and queues them with

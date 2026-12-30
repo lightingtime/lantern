@@ -19,7 +19,7 @@ import {
   tripleClickRangeAtPoint,
   viewportRectForRange,
   visibleTextOfRange,
-  weaveQuoteOfRange,
+  weaveContextOfRange,
   wordRangeAtPoint,
   type ReaderInteraction,
   type ReaderSelectionSnapshot,
@@ -27,6 +27,7 @@ import {
 } from "../../components/reader-interaction";
 import { bindingFromKeyboardEvent } from "../../components/reader-bindings";
 import { dismissTopOutsideLayer } from "../../components/outside-dismiss";
+import { handleWindowShortcut } from "../../services/window-shortcuts";
 import { appZoomCommandFor, nextAppZoom } from "../../services/app-zoom";
 import { persistAppZoom, readAppZoom } from "../../services/app-zoom-window";
 import { clickCountGraceMs } from "./click-grace";
@@ -238,6 +239,12 @@ interface InstallDocumentInteractionsOptions {
   interactionGeneration: number;
 }
 
+/** One tap on the phone's and iPad's path, shared with the marks' own handler. */
+export interface TouchTap {
+  /** A mark under the word answered instead; the word's card must not open. */
+  answered: boolean;
+}
+
 interface ReaderInteractionsOptions {
   supportsSelection: boolean;
   pendingSelectionMenuRef: MutableRefObject<number | null>;
@@ -245,6 +252,8 @@ interface ReaderInteractionsOptions {
   readerInteractionGenerationRef: MutableRefObject<number>;
   forceClickSuppressedUntilRef: MutableRefObject<number>;
   annotationClickDocumentRef: MutableRefObject<Document | null>;
+  /** The tap being handled, or null when it was a desktop click. */
+  touchTapRef: MutableRefObject<TouchTap | null>;
   doubleClickQuickLookupRef: MutableRefObject<boolean>;
   tripleClickQuickSelectRef: MutableRefObject<boolean>;
   tripleClickScopeRef: MutableRefObject<TripleClickScope>;
@@ -368,6 +377,7 @@ export function useReaderInteractions({
   readerInteractionGenerationRef,
   forceClickSuppressedUntilRef,
   annotationClickDocumentRef,
+  touchTapRef,
   doubleClickQuickLookupRef,
   tripleClickQuickSelectRef,
   tripleClickScopeRef,
@@ -462,7 +472,7 @@ export function useReaderInteractions({
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
         locale,
-        weaveQuote: weaveQuoteOfRange(range),
+        ...weaveContextOfRange(range),
       };
     };
 
@@ -500,7 +510,7 @@ export function useReaderInteractions({
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
         locale,
-        weaveQuote: weaveQuoteOfRange(range),
+        ...weaveContextOfRange(range),
       };
     };
 
@@ -853,6 +863,7 @@ export function useReaderInteractions({
     doc.addEventListener("webkitmouseforcedown", preserveSystemForceClick);
 
     doc.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (handleWindowShortcut(event)) return;
       if ((event.target as Element | null)?.closest("input,textarea,select,[contenteditable='true']")) return;
       if (forwardReaderContextMenuKey(event)) {
         event.preventDefault();
@@ -1093,6 +1104,7 @@ export function useReaderInteractions({
     }, true);
 
     doc.addEventListener("click", (event: MouseEvent) => {
+      touchTapRef.current = null;
       if (annotationClickDocumentRef.current === doc) return;
       if (longPress.consumeClick(Date.now())) return;
       if (event.detail === 3 && tripleClickOwnsClick) {
@@ -1118,6 +1130,8 @@ export function useReaderInteractions({
       // across the entire width so tapping a word near either edge always
       // looks it up while tapping blank space turns the page.
       if (isMobileTouchReaderNow() || nativeReaderChrome) {
+        const tap: TouchTap = { answered: false };
+        touchTapRef.current = tap;
         const hostPoint = resolveHostPoint(event);
         const box = resolveReaderBox();
         const zone = hostPoint.hasFrame
@@ -1193,6 +1207,7 @@ export function useReaderInteractions({
           },
           canFireDeferredLookup: () => (
             readerInteractionGenerationRef.current === interactionGeneration
+            && !tap.answered
             && !chromeOpenRef.current
             && !transientOverlayOpenRef?.current
           ),
@@ -1302,7 +1317,7 @@ export function useReaderInteractions({
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
         locale,
-        weaveQuote: weaveQuoteOfRange(range),
+        ...weaveContextOfRange(range),
       };
       if (!doubleClickQuickLookupRef.current) {
         if (handleReaderBinding("mouse:double", interaction)) event.preventDefault();
@@ -1381,7 +1396,7 @@ export function useReaderInteractions({
           source: "foliate",
           format: bookFormat === "pdf" ? "pdf" : "epub",
           locale,
-          weaveQuote: weaveQuoteOfRange(range),
+          ...weaveContextOfRange(range),
         } : null;
         if (handleReaderBinding("mouse:triple", interaction)) event.preventDefault();
         return;
@@ -1460,6 +1475,7 @@ export function useReaderInteractions({
     });
   }, [
     annotationClickDocumentRef,
+    touchTapRef,
     cancelPendingSelectionMenu,
     cancelPendingWordClick,
     chromeOpenRef,

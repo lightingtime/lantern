@@ -6,7 +6,10 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { platform } from "../services/platform";
 import {
+  AUTO_CHECK_INTERVAL_MS,
+  AUTO_CHECK_TICK_MS,
   DISMISSED_UPDATE_VERSION_KEY,
+  isAutoCheckDue,
   shouldSuppressAutoPrompt,
 } from "../services/updateCheck";
 
@@ -55,7 +58,7 @@ const UpdaterContext = createContext<Updater | null>(null);
 /**
  * One update lifecycle, shared by every surface that shows it.
  *
- * There are two entry points — the toast raised at launch or from the app menu,
+ * There are two entry points — the toast raised by an automatic check or from the app menu,
  * and the row in Settings → About — and they must never disagree about what is
  * going on. They used to: the settings row kept only the version *string* out
  * of a check and threw away the `Update` object needed to act on it, so it
@@ -84,9 +87,10 @@ export function UpdaterProvider({
   children: ReactNode;
 }) {
   const [state, setState] = useState<UpdateState>({ kind: "idle" });
-  // Guards the check, not the download: a menu click while a download runs
-  // must not start a second check behind it.
+  // One check at a time. `check` itself also stays out of a running download.
   const busy = useRef(false);
+  /** Wall-clock time of the next automatic check; 0 makes the launch one due. */
+  const nextAutoCheckAt = useRef(0);
   // Mirrors `state` so the action callbacks can read the current phase without
   // taking `state` as a dependency — they must keep a stable identity, or
   // every progress tick would rebuild the context value and re-render both
@@ -103,15 +107,20 @@ export function UpdaterProvider({
 
   const check = useCallback(async (manual: boolean) => {
     if (!platform.hasUpdater || !activeRef.current || busy.current) return;
+    // The app menu stays clickable during a download. A check's answer would
+    // replace the progress with a fresh offer, and a second download with it.
+    if (stateRef.current.kind === "downloading" || stateRef.current.kind === "installing") return;
     busy.current = true;
     if (manual) setState({ kind: "checking" });
     try {
       const status = await invoke<UpdateStatus>("update_check");
+      // Only an answer buys a day of quiet; a failed check is retried sooner.
+      nextAutoCheckAt.current = Date.now() + AUTO_CHECK_INTERVAL_MS;
       if (!status.available) {
         setState(manual ? { kind: "upToDate" } : { kind: "idle" });
         return;
       }
-      // Only the silent launch check honours a dismissal. Someone who
+      // Only the silent automatic check honours a dismissal. Someone who
       // explicitly asked "is there an update" gets a real answer, including
       // "yes, the one you waved away earlier".
       if (!manual) {
@@ -141,7 +150,7 @@ export function UpdaterProvider({
     if (current.kind !== "available") return;
     // Android: the browser downloads the APK and the system installs it. The
     // prompt steps aside without remembering a dismissal, so it comes back at
-    // the next launch until the new version is the one running.
+    // the next automatic check until the new version is the one running.
     if (!platform.hasInAppInstall) {
       if (!current.downloadUrl) return;
       try {
@@ -219,14 +228,26 @@ export function UpdaterProvider({
   useEffect(() => {
     if (!platform.hasUpdater || !active) return;
     const unlisten = listen("menu:check-for-updates", () => void check(true));
-    // Absent means on: a reader who never opened the toggle still gets told
-    // about a new version.
-    getSetting("auto_check_updates")
-      .then((value) => {
-        if (value !== "false") void check(false);
-      })
-      .catch(() => {});
+    const autoCheck = async () => {
+      if (!isAutoCheckDue(Date.now(), nextAutoCheckAt.current)) return;
+      // Read every time, so the toggle counts without a restart. Absent means
+      // on: a reader who never opened it still gets told about a new version.
+      const setting = await getSetting("auto_check_updates");
+      // Anything but idle is already on screen, or is a download or install
+      // that a check's answer must not overwrite.
+      if (setting === "false" || stateRef.current.kind !== "idle") return;
+      nextAutoCheckAt.current = Date.now() + AUTO_CHECK_TICK_MS;
+      await check(false);
+    };
+    const run = () => void autoCheck().catch(() => {});
+    run();
+    // A short tick against the wall clock rather than one day-long timer:
+    // timers stop while the computer sleeps, the wall clock does not.
+    const timer = window.setInterval(run, AUTO_CHECK_TICK_MS);
+    document.addEventListener("visibilitychange", run);
     return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", run);
       unlisten.then((stop) => stop()).catch(() => {});
     };
   }, [active, check]);

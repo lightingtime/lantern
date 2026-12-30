@@ -114,7 +114,7 @@ fn row_to_msg(row: &rusqlite::Row) -> rusqlite::Result<ChatMsg> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_chat(
     book_id: String,
     title: Option<String>,
@@ -303,7 +303,7 @@ pub fn get_chat(chat_id: String, db: State<'_, Db>) -> AppResult<Chat> {
     Ok(chat)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_chat(
     chat_id: String,
     db: State<'_, Db>,
@@ -341,7 +341,7 @@ pub(crate) fn delete_chats_inner(ids: &[String], db: &Db, sync: &SyncWriter) -> 
     Ok(deleted)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_chat(
     chat_id: String,
     title: String,
@@ -389,7 +389,7 @@ pub fn list_chat_messages(chat_id: String, db: State<'_, Db>) -> AppResult<Vec<C
     query_chat_messages(&db, &chat_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn save_chat_message(
     chat_id: String,
@@ -492,7 +492,7 @@ pub(crate) fn save_chat_message_inner(
     Ok(msg)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn replace_chat_message(
     message_id: String,
     content: String,

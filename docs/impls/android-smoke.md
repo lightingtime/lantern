@@ -1,14 +1,15 @@
 # Android emulator smoke run (package 9)
 
 `android-smoke.yml` builds a debug x86_64 APK and runs `scripts/android-smoke.sh` on an API 35
-emulator (GitHub ubuntu runner, L2). One APK, one boot, five steps in order:
+emulator (GitHub ubuntu runner, L2). One APK, one boot, six steps in order:
 
 | Step | Script | What it proves |
 |---|---|---|
 | install | `android-launch-check.sh` | Installs, cold-starts past the first-run guide, safe area, back key on the shelf, the search button brings up the keyboard |
 | zone | `android-smoke-zone.sh` | The time zone the app logged at start is the emulator's, Asia/Shanghai, not UTC (`src/time.rs`). The emulator is switched before install (AlarmManager through the shell; a snapshot keeps the zone it was saved in) and put back afterwards, so the later steps run in the zone they always had |
 | import | `android-import-check.sh` | Public-domain EPUBs arrive through the system picker and through "Open with" |
-| reading | `android-smoke-check.mjs` | Swipe forward/back and a right-edge tap turn pages, a swipe exactly one page; a tapped word opens its card with the dictionary entry; the card's pronounce button starts speech; a settings stepper, the reading position and the library survive `am force-stop` and a relaunch |
+| reading | `android-smoke-check.mjs` | Swipe forward/back and a right-edge tap turn pages, a swipe exactly one page; a tapped word opens its card with the dictionary entry; the card's pronounce button starts speech; a settings stepper, the reading position and the library survive `am force-stop` and a relaunch; with a WebDAV drive connected (`android-smoke-drive-server.mjs`, on the runner), 添一本书 asks for a source, one back press closes that sheet and the drive's, and a book comes from the drive |
+| restart | `android-smoke-restart.sh` | A book opened from another app arrives although Android restarts Lantern's screen while it starts (five cold starts under font size changes) |
 | speech | `android-speech-check.sh` | Read aloud through the system TTS engine: voices, speak to the end, pause/resume, cancel |
 
 Touches are real (`adb shell input`), converted from CSS pixels through the WebView's on-screen

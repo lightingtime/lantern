@@ -12,9 +12,8 @@
    (1–5 minutes, zero external downloads, never steal foreground focus), then
    push a PR and auto-merge to `main` once GitHub's Linux/Windows fast checks
    (`CI ok`, `Queue ok`, with 0 GitHub Mac CI) are green.
-2. **Real-window UI tests:** paused for now; once Tart macOS VMs are ready,
-   migrate window E2E there and resume via `gh variable set MAC_CI_ENABLED --repo OA-Creation/lantern --body true`
-   (and configure runner routing as needed).
+2. **Real-window macOS UI tests:** run by hand in a Tart macOS VM only, never on
+   the Mac's own desktop. No CI job runs them on macOS now.
 3. **Official releases:** always triggered via a Git tag on GitHub Actions
    (`release-tag.yml` → `release.yml` / `ios-testflight.yml`) to build, sign,
    notarize, and package all four platforms (macOS, Windows, Android, iOS
@@ -233,19 +232,48 @@ rules live in the guard on the Mac, in one place for all repositories.
   that reads none of them (`xcodebuild`: pass `-jobs "$MAPLE_MAC_CORES"`) is
   not limited.
 - **Something heavy run by hand** (a local build, unit test, simulator run, or
-  test script) goes through `mac-ci-turn [--build|--window|--alone] [--wait SECONDS] <command>`,
+  test script) goes through `mac-ci-turn [--build|--window|--alone] [--minutes N] [--wait SECONDS] <command>`,
   ahead of waiting CI jobs and held until the command ends:
   - **Default / `--build`**: takes one `build` place up to `slots` concurrent
-    runs (`1`–`99`, default `2`), so multiple headless builds/tests (or `1`
+    runs (`1`–`99`, default `2`; a queued turn reads `slots` again while it
+    waits), so multiple headless builds/tests (or `1`
     window run alongside `slots - 1` builds) run in parallel.
   - **`--window`**: takes the single `window` place (at most 1 globally,
-    alongside up to `slots - 1` builds), for real windows, GUI tests, or the
-    simulator.
+    alongside up to `slots - 1` builds), for real windows and GUI tests
+    (inside a Tart VM only), or the simulator.
   - **`--alone`**: takes the whole Mac exclusively (waits for all running work
     to finish and holds off every new run until it ends), for a timing that
     nothing may disturb.
+  - **`--minutes N`** (e.g. `mac-ci-turn --minutes 5 npm test`): how long the
+    command should take. Turns waiting go in this order: up to 10 minutes, up
+    to 30, longer or not said; within each group the Moments repository first
+    (known by the `origin` of the directory it is run in), then first come. A
+    turn that has waited 30 minutes goes ahead of all that have not, so give a
+    long run no `--wait` below that. Split a long test run into short turns
+    where it can be split. `MAC_CI_MINUTES=5` in the environment says the same
+    and is ignored by a version without `--minutes`, which would take the
+    option for the command. `echo 900 > /tmp/maple-mac-ci.d/max-wait` makes
+    the limit 15 minutes, `0` restores plain first come, first served, and
+    removing the file (or a reboot) restores 30; no password needed.
+    `bash scripts/mac-runner/test-turn-order.sh` checks these rules.
+  - **On battery** (`pmset -g batt`) no new turn starts, in any mode; what is
+    running goes on. A waiting turn says so once, leaves the queue, so it holds
+    up nothing, and returns to its old place about 3 seconds after the Mac is
+    plugged in. Battery time counts neither for `--wait` (even `--wait 0` waits
+    for power) nor for the 30 minutes: otherwise every turn would be past them
+    after a long unplugged spell and short runs would lose their lead. No
+    battery, a UPS, Linux or an unreadable answer is mains power. `echo run >
+    /tmp/maple-mac-ci.d/on-battery` turns the rule off at once, for waiting
+    turns too, with no password; removing the file (or a reboot) turns it back
+    on. CI jobs (`guard.sh`) and turns started by an older version ignore it.
+  - **Changing the rules**: values change through the files above, which are
+    read as plain data and never run. New logic means a new
+    `/usr/local/bin/mac-ci-turn`, owned by root, and so maple's password:
+    logic loaded from a directory a user can write to could be replaced by any
+    program of that user.
   - **`--wait SECONDS`** (e.g. `--wait 600`): gives up (exit 75) if no place
     comes free in time.
+  - **`--help`** / **`-h`**: prints the usage and exits without queueing.
   Do not wait for "no `Runner.Worker` process" instead: a job
   that is only queueing has one too. On 2026-12-04 a CI job, an `xcodebuild`
   and two test scripts started by hand ran together and macOS put the
@@ -274,3 +302,31 @@ and how long it has waited.
 
 `scripts/mac-runner/test-guard.sh` runs these rules with stand-in workers in a
 throwaway directory; the `Mac runner self-test` workflow runs it on the Mac.
+
+### Checking slot owners
+
+For a recorded PID, the queue reads only the kernel's process name with
+`ps -p PID -o stat= -o ucomm=`. It does not use `comm`, which on macOS follows
+`argv[0]` and can be an alias or even an argument. A Linux `ps` without
+`ucomm` falls back to `comm`. Local turns (including VM boot locks) run under
+`bash` (some Linux systems report `mac-ci-turn`). CI jobs use
+`Runner.Worker`. The hooks also read parent PIDs to find the worker.
+
+A marker is stale only when the check is certain: `ps` twice finds no such
+PID while still seeing the caller (on macOS, a PID over 99999 counts), it
+reports a different name, or the process is a zombie (state `Z`: it ended and
+its parent has not collected it). If a probe fails, the marker stays and is
+checked again later. Reuse by another process with the same name is
+indistinguishable until that process exits. Reclaiming a marker never signals
+its owner.
+
+The oldest locks have no PID. Setup clears one only when listing processes
+succeeds and shows no `Runner.Worker` of the CI user. Otherwise the lock
+stays until the guard's 30-minute limit for it. VM capacity accounting still
+counts Tart and XPC processes separately from owner checks. The VM limit is
+for macOS guests: an XPC process that holds a Linux kernel (`vmlinuz`) open and
+no macOS guest file, such as the Claude desktop app's VM, takes no place. A VM
+whose system cannot be told takes one.
+
+Run `bash scripts/mac-runner/test-slot-owners.sh` on Linux or macOS to check
+reclamation with simulated PIDs and a temporary queue.

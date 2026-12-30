@@ -47,7 +47,7 @@ private let kSearchScopes = ["book", "highlights", "vocab"]
 // MARK: - Native Search Sheet View Controller
 
 private final class NativeReaderSearchSheetVC:
-  UIViewController,
+  ReaderSheetViewController,
   UISearchBarDelegate,
   UITableViewDataSource,
   UITableViewDelegate
@@ -74,7 +74,6 @@ private final class NativeReaderSearchSheetVC:
   private var searchSequence = 0
   private var activeCfi = ""
   private var lastEmittedQuery = ""
-  private var themeScheme = "light"
   private var lastFocusToken = -1
   private var pendingAutoFocus = false
   private var lastUserEditAt: TimeInterval = 0
@@ -179,14 +178,8 @@ private final class NativeReaderSearchSheetVC:
     )
   }
 
-  override func viewWillAppear(_ animated: Bool) {
-    super.viewWillAppear(animated)
-    applySheetContainerStyle()
-  }
-
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
-    applySheetContainerStyle()
     if pendingAutoFocus {
       pendingAutoFocus = false
       searchBar.searchTextField.becomeFirstResponder()
@@ -243,14 +236,6 @@ private final class NativeReaderSearchSheetVC:
     lastUserEditAt = 0
   }
 
-  // Ensures the UIKit sheet container & presented view follow Lantern's active theme
-  // even when the host iOS system appearance differs (e.g., in-app dark reading theme).
-  private func applySheetContainerStyle() {
-    let uiStyle: UIUserInterfaceStyle = (themeScheme == "dark") ? .dark : .light
-    presentationController?.containerView?.overrideUserInterfaceStyle = uiStyle
-    sheetPresentationController?.presentedView?.overrideUserInterfaceStyle = uiStyle
-  }
-
   func applyTheme(scheme: String, accent: UIColor, surface: UIColor, primary: UIColor) {
     themeScheme = scheme
     accentColor = accent
@@ -261,13 +246,6 @@ private final class NativeReaderSearchSheetVC:
     let uiStyle: UIUserInterfaceStyle = (scheme == "dark") ? .dark : .light
     applySheetBackdrop(in: self, backdropView: &backdropView, scheme: scheme, surfaceColor: surface)
     applySheetContainerStyle()
-
-    // On iOS 26 Tier A Liquid Glass, a light system trait on the host window can
-    // still tint the sheet glass bright unless dark mode applies a translucent
-    // surface fill inside the sheet root view.
-    if GlassSurface.currentTier() == .tierA {
-      view.backgroundColor = (scheme == "dark") ? surface.withAlphaComponent(0.84) : .clear
-    }
 
     titleLabel.textColor = primary
     progressView.progressTintColor = accent

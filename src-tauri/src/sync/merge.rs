@@ -141,30 +141,44 @@ pub(crate) fn apply_vocab_snapshot(
     apply_vocab_row(tx, id, row, vocab_fields::Evidence::Inferred)
 }
 
+/// The clocks [`apply_vocab_snapshot`] gives a legacy row.
+pub(crate) fn inferred_vocab_clocks(
+    row: &crate::sync::snapshot::VocabRow,
+) -> std::collections::BTreeMap<String, vocab_fields::Clock> {
+    vocab_clocks_from_row(row, vocab_fields::Evidence::Inferred)
+}
+
+fn vocab_clocks_from_row(
+    row: &crate::sync::snapshot::VocabRow,
+    evidence: vocab_fields::Evidence,
+) -> std::collections::BTreeMap<String, vocab_fields::Clock> {
+    vocab_fields::GROUPS
+        .iter()
+        .map(|group| {
+            (
+                (*group).to_string(),
+                vocab_fields::Clock {
+                    evidence,
+                    ts: row.updated_at,
+                    device: row.updated_by_device.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
 fn apply_vocab_row(
     tx: &Transaction,
     id: &str,
     row: &crate::sync::snapshot::VocabRow,
     evidence: vocab_fields::Evidence,
 ) -> AppResult<()> {
-    use vocab_fields::{Clock, Field, Review};
+    use vocab_fields::{Field, Review};
     let clocks = if let Some(clocks) = &row.field_clocks {
         super::validation::vocab_clocks(clocks)?;
         clocks.clone()
     } else {
-        vocab_fields::GROUPS
-            .iter()
-            .map(|group| {
-                (
-                    (*group).to_string(),
-                    Clock {
-                        evidence,
-                        ts: row.updated_at,
-                        device: row.updated_by_device.clone(),
-                    },
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>()
+        vocab_clocks_from_row(row, evidence)
     };
     let review = Review {
         mastery: row.mastery.clone(),
@@ -795,12 +809,19 @@ const BOOK_OWNED_TABLES: &[(&str, &str)] = &[
     ("dictionary_glances", "book_id"),
     ("pregloss_cache", "book_id"),
     ("sentence_gloss_cache", "book_id"),
+    ("ai_notes_own", "book_id"),
+    ("ai_notes_read", "book_id"),
     ("weave_cache", "book_id"),
     ("weave_anchor", "book_id"),
     ("translations", "book_id"),
     ("ai_reading_reviews", "scope_book_id"),
     ("ai_result_cache", "book_id"),
     ("book_chunk_vector_pool", "book_id"),
+    ("book_relations", "book_id"),
+    ("book_relation_changes", "book_id"),
+    ("book_name_links", "book_id"),
+    ("book_relation_passages", "book_id"),
+    ("book_passage_names", "book_id"),
 ];
 
 /// Book-keyed tables `cascade_delete_book` clears by hand, because a plain
@@ -894,12 +915,17 @@ fn cascade_delete_book(tx: &Transaction, id: &str, ts: i64) -> AppResult<()> {
         "UPDATE notes SET book_id = NULL WHERE book_id = ?1 AND scope = 'global'",
         params![id],
     )?;
-    // The one global `settings` row keyed off a book. It needs no `setting`
-    // tombstone: the key is not on the sync whitelist, so no peer ever had it,
-    // and the book's own tombstone already makes this deletion converge.
+    // The global `settings` rows keyed off a book. They need no `setting`
+    // tombstone: the keys are not on the sync whitelist, so no peer ever had
+    // them, and the book's own tombstone already makes this deletion converge.
     tx.execute_cached(
-        "DELETE FROM settings WHERE key = ?1",
-        params![format!("book_spoiler_guard_{id}")],
+        "DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4)",
+        params![
+            format!("book_spoiler_guard_{id}"),
+            crate::ai::grounding::summarize::rewrite_key(id),
+            crate::commands::book_title::suggestion_key(id),
+            crate::commands::shelf_auto_status::chapters::key(id)
+        ],
     )?;
     for (table, column) in BOOK_OWNED_TABLES {
         tx.execute_cached(
@@ -1027,12 +1053,87 @@ pub(super) fn delete_with_policy(
     )
 }
 
-// Never acknowledge an unresolved origin. P13 schedules durable retries.
+pub(super) const NOTE_POLICY_PENDING: &str = "SYNC_NOTE_POLICY_PENDING";
+
+// Never acknowledge an unresolved origin. Replay parks the event durably
+// (`_parked_notes`) and retries it once the origin's policy or a proof lands.
 pub(super) fn merge_edit(tx: &Transaction, edit: kept_notes::Edit) -> AppResult<()> {
     match kept_notes::merge(tx, edit)? {
         kept_notes::Outcome::Done => Ok(()),
-        kept_notes::Outcome::Defer => Err(AppError::Other("SYNC_NOTE_POLICY_PENDING".into())),
+        kept_notes::Outcome::Defer => Err(AppError::Other(NOTE_POLICY_PENDING.into())),
     }
+}
+
+/// The (origin book, note ID) a deferred note edit waits on, or `None` when
+/// `err` is not a pending note policy or the event carries no note edit.
+pub(super) fn pending_note_origin(
+    tx: &Transaction,
+    body: &EventBody,
+    err: &AppError,
+) -> AppResult<Option<(String, String)>> {
+    use super::events::PreservedValue;
+    if !is_note_policy_pending(err) {
+        return Ok(None);
+    }
+    let (id, book) = match body {
+        EventBody::NoteUpsert(n) => (
+            &n.id,
+            (n.scope == "book").then(|| n.book_id.clone()).flatten(),
+        ),
+        EventBody::NotePreserve(p) => (
+            match &p.value {
+                PreservedValue::Note(n) => &n.id,
+                PreservedValue::Blank(id) => id,
+            },
+            Some(p.retained_from.clone()),
+        ),
+        // Bookmarks are position notes since 065 and merge the same way.
+        EventBody::BookmarkAdd(p) => (&p.id, Some(p.book_id.clone())),
+        _ => return Ok(None),
+    };
+    origin_of(tx, id, book)
+}
+
+pub(super) fn is_note_policy_pending(err: &AppError) -> bool {
+    matches!(err, AppError::Other(code) if code == NOTE_POLICY_PENDING)
+}
+
+/// `pending_note_origin` for an edit read from a snapshot row.
+pub(super) fn pending_edit_origin(
+    tx: &Transaction,
+    edit: &kept_notes::Edit,
+    err: &AppError,
+) -> AppResult<Option<(String, String)>> {
+    use kept_notes::Value;
+    if !is_note_policy_pending(err) {
+        return Ok(None);
+    }
+    let (id, book) = match &edit.value {
+        Value::Note(n) => (
+            &n.id,
+            edit.retained_from
+                .clone()
+                .or_else(|| (n.scope == "book").then(|| n.book_id.clone()).flatten()),
+        ),
+        Value::Blank(id) => (id, edit.retained_from.clone()),
+    };
+    origin_of(tx, id, book)
+}
+
+fn origin_of(
+    tx: &Transaction,
+    id: &str,
+    book: Option<String>,
+) -> AppResult<Option<(String, String)>> {
+    use kept_notes::Value;
+    let book = match book {
+        Some(book) => Some(book),
+        None => kept_notes::load(tx, id)?.and_then(|e| match e.value {
+            Value::Note(n) if n.scope == "book" => n.book_id,
+            _ => e.retained_from,
+        }),
+    };
+    Ok(book.map(|book| (book, id.to_owned())))
 }
 
 pub(super) fn legacy_position(
@@ -1046,25 +1147,37 @@ pub(super) fn legacy_position(
 ) -> AppResult<()> {
     merge_edit(
         tx,
-        kept_notes::Edit {
-            value: kept_notes::Value::Note(NotePayload {
-                id: id.into(),
-                book_id: Some(book.into()),
-                anchor_kind: "position".into(),
-                normalized_word: None,
-                scope: "book".into(),
-                location: Some(cfi.into()),
-                selected_text: None,
-                content: label.unwrap_or_default().into(),
-                content_format: "plain_text".into(),
-                created_at,
-            }),
-            retained_from: None,
-            legacy_proof: false,
-            updated_at,
-            updated_by_device: "migration".into(),
-        },
+        legacy_position_edit(id, book, cfi, label, created_at, updated_at),
     )
+}
+
+/// The kept-note edit a pre-065 bookmark stands for.
+pub(super) fn legacy_position_edit(
+    id: &str,
+    book: &str,
+    cfi: &str,
+    label: Option<&str>,
+    created_at: i64,
+    updated_at: i64,
+) -> kept_notes::Edit {
+    kept_notes::Edit {
+        value: kept_notes::Value::Note(NotePayload {
+            id: id.into(),
+            book_id: Some(book.into()),
+            anchor_kind: "position".into(),
+            normalized_word: None,
+            scope: "book".into(),
+            location: Some(cfi.into()),
+            selected_text: None,
+            content: label.unwrap_or_default().into(),
+            content_format: "plain_text".into(),
+            created_at,
+        }),
+        retained_from: None,
+        legacy_proof: false,
+        updated_at,
+        updated_by_device: "migration".into(),
+    }
 }
 
 fn apply_book_delete(tx: &Transaction, event: &Event, id: &str) -> AppResult<()> {
@@ -1214,7 +1327,30 @@ fn apply_book_source(
     event: &Event,
     payload: &BookSourcePayload,
 ) -> AppResult<()> {
-    if !super::book_fields::wins(tx, &payload.book, "source", event.ts, &event.device)? {
+    let clock = super::book_fields::FieldClock {
+        updated_at: event.ts,
+        updated_by_device: event.device.clone(),
+    };
+    // A newer source is authoritative. One at exactly the current clock comes
+    // from a historical split library: offer it only as complete evidence, so
+    // it can finish a provisional row or keep both editions as a recoverable
+    // conflict, but never resolve one. Arrival order then cannot pick a side.
+    let equal = !super::book_fields::wins(tx, &payload.book, "source", event.ts, &event.device)?;
+    let current = book_source::load(tx, &payload.book)?;
+    if equal && current.as_ref().is_none_or(|seen| seen.clock != clock) {
+        return Ok(());
+    }
+    // A same-clock copy that could never replace this one (another format, no
+    // hash) is skipped as before, so it cannot hold back this peer's log.
+    if equal
+        && current.as_ref().is_some_and(|seen| {
+            payload.source_sha256.is_none() || payload.source_format != seen.source.source_format
+        })
+    {
+        ::log::warn!(
+            "sync: ignoring an incompatible same-clock source for {}",
+            payload.book
+        );
         return Ok(());
     }
     let source = book_source::Source {
@@ -1226,15 +1362,12 @@ fn apply_book_source(
         render_format: payload.render_format.clone(),
         conversion_version: payload.conversion_version,
     };
-    book_source::apply(
-        tx,
-        &payload.book,
-        &super::book_fields::FieldClock {
-            updated_at: event.ts,
-            updated_by_device: event.device.clone(),
-        },
-        book_source::Evidence::Authoritative(source),
-    )?;
+    let evidence = if equal {
+        book_source::Evidence::Complete(source)
+    } else {
+        book_source::Evidence::Authoritative(source)
+    };
+    book_source::apply(tx, &payload.book, &clock, evidence)?;
     Ok(())
 }
 
@@ -2574,6 +2707,13 @@ fn cascade_delete_custom_font(tx: &Transaction, id: &str, ts: i64) -> AppResult<
          WHERE key = 'font_family' AND value = ?1",
         params![id, ts],
     )?;
+    // The Chinese font is local-only (no event of its own), so this is the
+    // only way a peer's delete reaches it.
+    tx.execute_cached(
+        "UPDATE settings SET value = 'system', updated_at = MAX(updated_at, ?2)
+         WHERE key = 'cjk_font_family' AND value = ?1",
+        params![id, ts],
+    )?;
     tx.execute_cached(
         "UPDATE book_settings SET value = 'system', updated_at = MAX(updated_at, ?2)
          WHERE key = 'font' AND value = ?1",
@@ -2712,6 +2852,15 @@ mod tests {
         let tx = conn.transaction().unwrap();
         for e in events {
             apply_event(&tx, e).expect("apply_event failed");
+        }
+        tx.commit().unwrap();
+    }
+
+    /// The legacy merge rules, whichever way the build's switch is set.
+    fn apply_legacy_all(conn: &mut Connection, events: &[Event]) {
+        let tx = conn.transaction().unwrap();
+        for e in events {
+            apply_event_mode(&tx, e, false).expect("legacy apply failed");
         }
         tx.commit().unwrap();
     }
@@ -3128,6 +3277,110 @@ mod tests {
             genre: None,
             pages: Some(100),
         })
+    }
+
+    /// Two split libraries wrote different editions at one source clock.
+    /// Either arrival order keeps both as alternatives and marks the source
+    /// conflicting; repeats change nothing; a newer source resolves it.
+    #[test]
+    fn equal_clock_split_sources_keep_both_editions_in_any_order() {
+        split_sources_converge(false);
+    }
+
+    /// A source event may not change the book's format. A same-clock one is
+    /// skipped without failing the log; both arrival orders still end on the
+    /// same valid edition.
+    #[test]
+    fn equal_clock_source_with_another_format_is_refused_like_a_newer_one() {
+        split_sources_converge(true);
+    }
+
+    fn split_sources_converge(mobi: bool) {
+        let source = |ts: i64, path: &str, hash: &str| {
+            let mut event = ev(
+                ts,
+                "dev-a",
+                EventBody::BookSourceSet(BookSourcePayload {
+                    book: "b1".into(),
+                    file_path: path.into(),
+                    source_file_path: path.into(),
+                    source_sha256: Some(hash.into()),
+                    format: "epub".into(),
+                    source_format: "epub".into(),
+                    render_format: "epub".into(),
+                    conversion_version: 0,
+                }),
+            );
+            event.v = 19;
+            event
+        };
+        let one = source(20, "books/b1-one.epub", &"11".repeat(32));
+        let mut two = source(20, "books/b1-two.epub", &"22".repeat(32));
+        if let EventBody::BookSourceSet(p) = &mut two.body {
+            if mobi {
+                p.file_path = "books/b1-two.mobi".into();
+                p.source_file_path = p.file_path.clone();
+                p.format = "mobi".into();
+                p.source_format = "mobi".into();
+            }
+        }
+        let state = |conn: &Connection| -> (String, Vec<String>) {
+            let quality = conn
+                .query_row("SELECT source_quality FROM books WHERE id='b1'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let mut stmt = conn
+                .prepare("SELECT alternative FROM _sync_repair_conflicts WHERE entity_id='b1' ORDER BY 1")
+                .unwrap();
+            let alternatives = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            (quality, alternatives)
+        };
+        let mut seen = Vec::new();
+        for order in [[&one, &two], [&two, &one]] {
+            let mut conn = open_db();
+            apply_all(&mut conn, &[ev(10, "dev-a", import_book("b1"))]);
+            for event in order.into_iter().chain(order) {
+                let tx = conn.transaction().unwrap();
+                let result = apply_event_mode(&tx, event, true);
+                if mobi && std::ptr::eq(event, &two) && result.is_err() {
+                    // Only as the newer arrival, as before this change.
+                    drop(tx);
+                    assert_eq!(state(&conn).0, "legacy");
+                    continue;
+                }
+                result.unwrap();
+                tx.commit().unwrap();
+            }
+            if mobi {
+                assert_eq!(state(&conn), ("complete".to_string(), Vec::new()));
+                let path: String = conn
+                    .query_row("SELECT file_path FROM books WHERE id='b1'", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(path, "books/b1-one.epub");
+                continue;
+            }
+            let (quality, alternatives) = state(&conn);
+            assert_eq!(quality, "conflicting");
+            assert_eq!(alternatives.len(), 2);
+            assert!(alternatives.iter().any(|a| a.contains("b1-one")));
+            assert!(alternatives.iter().any(|a| a.contains("b1-two")));
+            seen.push(alternatives);
+            let newer = source(30, "books/b1-one.epub", &"33".repeat(32));
+            let tx = conn.transaction().unwrap();
+            apply_event_mode(&tx, &newer, true).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(state(&conn).0, "complete");
+        }
+        if !mobi {
+            assert_eq!(seen[0], seen[1]);
+        }
     }
 
     #[test]
@@ -3662,7 +3915,7 @@ mod tests {
     #[test]
     fn book_delete_cascades_learning_tools_and_late_global_note_stays_detached() {
         let mut db = open_db();
-        apply_all(
+        apply_legacy_all(
             &mut db,
             &[
                 ev(1000, "dev-A", import_book("b1")),
@@ -4756,7 +5009,7 @@ mod tests {
     fn a_rewritten_definition_reaches_the_second_device() {
         let mut db = open_db();
         let blob = "Meaning in this context\nto that place, in older English.";
-        apply_all(
+        apply_legacy_all(
             &mut db,
             &[
                 ev(1000, "dev-A", import_book("b1")),
@@ -4785,7 +5038,7 @@ mod tests {
         let mut db = open_db();
         let blob = "Meaning in this context\nto that place.";
         let again = ev(1200, "dev-B", definition_set("v1", "到那里"));
-        apply_all(
+        apply_legacy_all(
             &mut db,
             &[
                 ev(1000, "dev-A", import_book("b1")),
@@ -5026,7 +5279,7 @@ mod tests {
     #[test]
     fn repair_off_drops_all_columns_of_a_stale_card() {
         let mut db = open_db();
-        apply_all(&mut db, &stale_card_events());
+        apply_legacy_all(&mut db, &stale_card_events());
         assert_eq!(vocab_card(&db, "v1"), ("最新".into(), None, None));
     }
 
@@ -6482,7 +6735,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO settings (key, value) VALUES ('font_family', ?1)",
+            "INSERT INTO settings (key, value) VALUES ('font_family', ?1), ('cjk_font_family', ?1)",
             params![FONT_ID],
         )
         .unwrap();
@@ -6512,6 +6765,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(global, "system");
+        let cjk: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'cjk_font_family'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cjk, "system", "the Chinese font falls back like the Latin one");
         let per_book: String = conn
             .query_row(
                 "SELECT value FROM book_settings WHERE book_id = 'b1' AND key = 'font'",

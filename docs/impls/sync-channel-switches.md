@@ -7,7 +7,7 @@ Proposal and trade-offs: https://claude.ai/artifact/WeMvZwnQkbb2SenU2D7fkv
 ## Goal
 
 An iPhone and a Windows PC (or Android) sync with each other automatically, without
-"导出到其他设备 / 从其他设备导入". Every device gets one switch per channel it can use:
+"导出成文件 / 从文件导入". Every device gets one switch per channel it can use:
 
 | Platform | iCloud | Cloud drive (坚果云 / WebDAV) |
 |---|---|---|

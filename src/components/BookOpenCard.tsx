@@ -20,14 +20,20 @@ import {
   formatApproxHours,
   referenceBookComparison,
   roundPercent,
+  splitChapterTitle,
   weightedHardShare,
   type BandPassRates,
+  type RidgeBar,
 } from "./book-open-card-view";
 import { bandSlices, hardShare } from "../pages/book-details/difficulty-view";
 import { markEmphasis, splitEmphasis } from "../i18n/emphasis";
 import Spinner from "./ui/Spinner";
 import ProgressBar from "./ui/ProgressBar";
 import { useModalKeys } from "./use-modal-keys";
+
+/** Stand-in bars while the chapters are still being counted (mockup §6b). */
+const BACKFILL_BARS: RidgeBar[] = [34, 30, 36, 32, 35, 31, 34, 33, 36, 30, 35, 32, 34, 31, 35, 33, 34]
+  .map((heightPercent, sectionOrder) => ({ sectionOrder, heightPercent, tier: "none", chapterTitle: null }));
 
 interface ReferenceBook {
   book: Book;
@@ -97,18 +103,24 @@ export default function BookOpenCard({ book, onClose, onContinue, onHideForever 
   // arrives as Escape) closes it as its ✕ does, and nothing under it.
   useModalKeys(panelRef, onClose, { stopTabPropagation: true, restoreFocus: true });
 
-  const { difficulty, loading: difficultyLoading, compute } = useBookDifficulty(book.id);
+  const { difficulty, loading: difficultyLoading, reports, compute } = useBookDifficulty(book.id);
   const passRates = useVocabPassRates(true);
-  const sections = useBookDifficultySections(book.id);
+  const sections = useBookDifficultySections(
+    book.id,
+    difficultyLoading ? null : reports,
+    difficulty?.status === "done" && book.format !== "pdf",
+  );
   const pace = useReadingPace(book.id);
   const reference = useReferenceBook(book.id);
 
+  // The chapters come with the body, not a moment after it.
+  const reading = difficultyLoading || (sections.loading && sections.value === null);
   const passRatesSufficient = passRates.value?.sufficient ?? false;
   // The OCR package/job commands the "scanned" body depends on are compiled
   // out on iOS/Android (D-003) — gate the classification itself so a scanned
   // PDF there falls through to the plain no-conclusion failure instead of an
   // offer that can never complete (see book-open-card-view.ts).
-  const bodyState = difficultyLoading ? null : classifyOpenCardBody(book, difficulty, passRatesSufficient, platform.hasOcr);
+  const bodyState = reading ? null : classifyOpenCardBody(book, difficulty, passRatesSufficient, platform.hasOcr);
   const isScanned = bodyState === "scanned";
 
   const ocrPackage = useOcrPackage(isScanned);
@@ -142,8 +154,9 @@ export default function BookOpenCard({ book, onClose, onContinue, onHideForever 
     referenceLine = t(`bookOpenCard.${key}`, { title: reference.book.title });
   }
 
-  const ridge = difficulty
-    ? classifyRidge(sections.value ?? [], book, difficulty.status)
+  // Not read yet, or not readable, is not "still being counted".
+  const ridge = difficulty && sections.value
+    ? classifyRidge(sections.value, book, difficulty.status)
     : { kind: "unavailable" as const };
 
   const remainingWords = difficulty ? estimateRemainingWords(difficulty.totalTokens, book.progress / 100) : 0;
@@ -329,21 +342,44 @@ export default function BookOpenCard({ book, onClose, onContinue, onHideForever 
 
   function renderChapterBlock() {
     if (ridge.kind === "unavailable") return null;
+    const label = <p className="m-0 text-micro font-semibold text-text-muted">{t("bookOpenCard.chapterLabel")}</p>;
     if (ridge.kind === "backfilling") {
       return (
-        <div className="mt-5 rounded-lg border border-border-light bg-bg-muted px-3.5 py-3">
-          <p className="m-0 text-caption font-medium text-text-secondary">{t("bookOpenCard.chapterBackfilling")}</p>
+        <div className="mt-5">
+          {label}
+          <p className="mt-1.5 flex items-center gap-2 text-body font-medium text-text-secondary">
+            <Spinner size="sm" />
+            {t("bookOpenCard.chapterBackfilling")}
+          </p>
           <p className="mt-1 text-caption leading-[1.7] text-text-muted">{t("bookOpenCard.chapterBackfillingBody")}</p>
+          <RidgeChart bars={BACKFILL_BARS} showAxisLabels={false} className="mt-3 motion-safe:animate-pulse" />
         </div>
       );
     }
-    const peakLine = ridge.kind === "peak" ? t("bookOpenCard.chapterPeakLine", { title: ridge.peakTitle }) : t("bookOpenCard.chapterFlatLine");
+    const peak = ridge.kind === "peak" ? splitChapterTitle(ridge.peakTitle) : null;
+    const number = peak?.number ? t("bookOpenCard.chapterNumber", { number: peak.number }) : null;
+    const name = peak?.name ? t("bookOpenCard.chapterName", { title: peak.name }) : null;
+    const chapter = number && name ? t("bookOpenCard.chapterNumberAndName", { number, name }) : number ?? name ?? "";
+    const line = ridge.kind === "peak"
+      ? t("bookOpenCard.chapterPeakLine", { chapter: markEmphasis(chapter) })
+      : t("bookOpenCard.chapterFlatLine", { flat: markEmphasis(t("bookOpenCard.chapterFlatPhrase")) });
     const body = ridge.kind === "peak" ? t("bookOpenCard.chapterPeakBody") : t("bookOpenCard.chapterFlatBody");
     return (
-      <div className="mt-5">
-        <p className="m-0 text-body font-medium text-text-primary">{peakLine}</p>
+      <div className="mt-5" data-open-card-ridge={ridge.kind}>
+        {label}
+        <p className="mt-1.5 text-body font-semibold text-text-primary">
+          {splitEmphasis(line).map((part, index) => (
+            part.emphasis
+              ? <strong key={index} className="font-semibold text-accent-text">{part.text}</strong>
+              : <span key={index}>{part.text}</span>
+          ))}
+        </p>
         <p className="mt-1 text-caption leading-[1.7] text-text-muted">{body}</p>
-        <RidgeChart bars={ridge.bars} className="mt-3" />
+        <RidgeChart
+          bars={ridge.bars}
+          peak={ridge.kind === "peak" ? { sectionOrder: ridge.peakSectionOrder, label: number ?? peak?.name ?? "" } : undefined}
+          className="mt-3"
+        />
       </div>
     );
   }

@@ -368,7 +368,8 @@ export class View extends HTMLElement {
         const tocItem = this.#tocProgress?.getProgress(index, range)
         const pageItem = this.#pageProgress?.getProgress(index, range)
         const cfi = this.getCFI(index, range)
-        this.lastLocation = { ...progress, tocItem, pageItem, cfi, range }
+        // LANTERN: `reason` tells a relayout ('anchor') from the reader moving.
+        this.lastLocation = { ...progress, tocItem, pageItem, cfi, range, reason }
         if (reason === 'snap' || reason === 'page' || reason === 'scroll')
             this.history.replaceState(cfi)
         this.#emit('relocate', this.lastLocation)
@@ -461,8 +462,10 @@ export class View extends HTMLElement {
             doc.addEventListener('click', e => {
                 const obj = this.#getOverlayer(index)
                 if (obj) {
-                    const [value, range] = obj.overlayer.hitTest(e,
-                        key => !key.startsWith(SEARCH_PREFIX))
+                    // LANTERN: a mark that opens nothing lets the tap through
+                    const [value, range] = obj.overlayer.hitTest(e, key =>
+                        !key.startsWith(SEARCH_PREFIX)
+                        && (this.markAnswersTap?.(key) ?? true))
                     if (value) {
                         this.#emit('show-annotation', { value, index, range })
                     }
@@ -643,6 +646,26 @@ export class View extends HTMLElement {
                 for (const item of list)
                     overlayer?.remove(item.value)
         this.#searchResults.clear()
+    }
+    // LANTERN: put a finished search's matches back without walking the book
+    // again — the search panel keeps its results while it is closed, and
+    // closing it clears these marks.
+    restoreSearch(cfis) {
+        this.clearSearch()
+        for (const cfi of cfis) {
+            let index
+            try {
+                index = this.resolveCFI(cfi)?.index
+            } catch {
+                continue
+            }
+            if (index == null) continue
+            let list = this.#searchResults.get(index)
+            if (!list) this.#searchResults.set(index, list = [])
+            const item = { value: SEARCH_PREFIX + cfi }
+            list.push(item)
+            this.addAnnotation(item).catch(() => {})
+        }
     }
     setActiveSearch(cfi) {
         if (this.#activeSearch === cfi) return

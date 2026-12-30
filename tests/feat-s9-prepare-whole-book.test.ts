@@ -177,18 +177,19 @@ test("ensureOfflineDictionarySilently triggers ECDICT download only when not_dow
 test("UI entrypoints wire whole-book preparation without confirmation popups and simplify AutoAnalysisSettings", () => {
   const menu = readFileSync(path.join(root, "src/components/BookContextMenu.tsx"), "utf8");
   const detailsIndex = menu.indexOf("bookMenu.viewDetails");
-  const prepareIndex = menu.indexOf("onPrepareWholeBook");
+  const prepareIndex = menu.indexOf("onPrepare");
   const dividerAfterDetails = menu.indexOf("Status actions", detailsIndex);
   assert.ok(detailsIndex > 0 && prepareIndex > 0 && dividerAfterDetails > detailsIndex);
-  assert.ok(menu.indexOf("prepareWholeBookLabel", detailsIndex) < dividerAfterDetails, "placed in the same group as 关于这本书");
+  assert.ok(menu.indexOf("bookMenu.prepareBook", detailsIndex) < dividerAfterDetails, "placed in the same group as 关于这本书");
 
   const grid = readFileSync(path.join(root, "src/components/BookGrid.tsx"), "utf8");
-  assert.match(grid, /book\.available === false/);
-  assert.match(grid, /autoStatus\.prepareWholeBook\(book\.id\)/);
+  assert.match(grid, /usePrepareBook\(autoStatus\.actions\)/);
 
   const details = readFileSync(path.join(root, "src/pages/BookDetails.tsx"), "utf8");
-  assert.match(details, /book\.available === false/);
-  assert.match(details, /autoStatus\.prepareWholeBook\(book\.id\)/);
+  assert.match(details, /usePrepareBook\(autoStatus\.actions\)/);
+  const hook = readFileSync(path.join(root, "src/hooks/usePrepareBook.ts"), "utf8");
+  assert.match(hook, /book\.available === false/);
+  assert.match(hook, /actions\.prepareWholeBook\(book\.id\)/);
 
   const settings = readFileSync(path.join(root, "src/components/settings/AutoAnalysisSettings.tsx"), "utf8");
   assert.match(settings, /grouped=\{!showIndividual\}/);

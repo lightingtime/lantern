@@ -201,8 +201,7 @@ export function chatRequestFor(books, scenario) {
         entity: scenario.selection?.text ?? "",
         visibleContext: scenario.viewportText ?? scenario.selection?.sentence ?? null,
         currentLocation: scenario.location?.cfi ?? null,
-        currentChapter: scenario.location?.chapter ?? null,
-        spoilerOverride: Boolean(scenario.spoilerOverride),
+        wholeBook: Boolean(scenario.spoilerOverride),
       },
     };
   }

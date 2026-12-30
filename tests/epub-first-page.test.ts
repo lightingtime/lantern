@@ -21,7 +21,9 @@ async function exerciseReader() {
       if (value) return value;
       await new Promise(resolve => setTimeout(resolve, 25));
     }
-    throw new Error("Timed out waiting for " + label);
+    // Name what was on screen, so a timeout in CI says where the open stopped.
+    const shown = Array.from(document.querySelectorAll('[role="status"], [role="alert"]'), el => el.textContent);
+    throw new Error("Timed out waiting for " + label + "; on screen: " + JSON.stringify(shown));
   };
   Object.assign(window, {
     __PERF_OVERRIDES__: {
@@ -46,19 +48,30 @@ async function exerciseReader() {
     return [visible('[title="Cycle progress display"]'), visible('[role="slider"]'), tray.offsetHeight].join(",");
   };
   let pending = "";
+  // Settles once the held load has thrown. The alert is waited for only from
+  // then on: its clock used to start before the load and could run out while
+  // the load was still holding. The load cannot hold forever, since each wait
+  // inside it throws after 15s, and that error reaches the alert.
+  let settleLoad = () => {};
+  const loadSettled = new Promise<void>(resolve => { settleLoad = resolve; });
   prototype.init = function (options) {
     prototype.init = init;
     this.book.sections[0].load = async () => {
-      await waitFor(() => Array.from(document.querySelectorAll('[role="status"]'))
-        .some(el => el.textContent?.includes("Laying out the page…")), "layout status");
-      if (document.querySelector("footer")?.textContent?.includes("Book 0%")) {
-        throw new Error("Progress shown before first page");
+      try {
+        await waitFor(() => Array.from(document.querySelectorAll('[role="status"]'))
+          .some(el => el.textContent?.includes("Laying out the page…")), "layout status");
+        if (document.querySelector("footer")?.textContent?.includes("Book 0%")) {
+          throw new Error("Progress shown before first page");
+        }
+        pending = await raisedProgress();
+        throw new Error("synthetic section failure");
+      } finally {
+        settleLoad();
       }
-      pending = await raisedProgress();
-      throw new Error("synthetic section failure");
     };
     return init.call(this, options);
   };
+  await loadSettled;
   const alert = await waitFor(() => document.querySelector('[role="alert"]'), "open error");
   const retry = Array.from(alert.querySelectorAll("button")).find(button => button.textContent === "Retry");
   if (!retry) throw new Error("Missing Retry");
@@ -69,7 +82,9 @@ async function exerciseReader() {
     return el?.lastLocation && el;
   }, "first relocation after retry");
   const [{ doc }] = view.renderer.getContents();
-  await waitFor(() => !document.body.innerText.includes("Laying out the page…"), "reader ready");
+  // The overlay, not its note: the note stays empty for its first 400ms, so
+  // "no note" also holds while the remounted overlay still covers the page.
+  await waitFor(() => !document.querySelector('[role="status"][aria-busy="true"]'), "reader ready");
   const ready = await raisedProgress();
   const imageWidth = doc.images[0].naturalWidth;
 
@@ -109,8 +124,13 @@ test("EPUB first page", { timeout: 60000 }, async t => {
       name: "first-page-probe",
       transformIndexHtml: () => [{
         tag: "script", injectTo: "head-prepend",
+        // ASCII only: prepended, this script pushes `<meta charset>` past the
+        // first 1024 bytes the browser scans for it, so the page's encoding
+        // is a guess. Guessed wrong, "…" and "分页测试" in here no longer
+        // match the page and the waits time out with the text on screen.
         children: `(${exerciseReader.toString()})().catch(e => ({ error: String(e) }))
-          .then(data => fetch("/__result?" + new URLSearchParams(data)))`,
+          .then(data => fetch("/__result?" + new URLSearchParams(data)))`
+          .replace(/[^\x00-\x7f]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`),
       }],
       configureServer(vite) {
         vite.middlewares.use("/__result", (req, res) => {

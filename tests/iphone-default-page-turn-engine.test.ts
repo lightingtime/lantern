@@ -31,7 +31,7 @@ async function loadUseFoliateViewModule() {
             export const emit = async () => {};
             export const listen = async () => () => {};
             export const getCurrentWebviewWindow = () => ({ label: "main" });
-            export const arch = () => "aarch64";
+            export const arch = () => "aarch64"; export const version = () => "26.1";
             export const platform = () => "macos";
             export const ArrowRight = noop;
             export const autoUpdate = noop;

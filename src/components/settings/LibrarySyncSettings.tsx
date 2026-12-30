@@ -353,7 +353,9 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
     () => showSavedToast(),
   );
 
-  const showFolderRow = platform.hasFileReveal && !onDriveAlone;
+  // With sync off the row is only worth its place while a folder from before
+  // is still there to open.
+  const showFolderRow = platform.hasFileReveal && !onDriveAlone && (syncOn || Boolean(status?.shared_dir));
   const hasDiagnosticsContent = Boolean(
     showFolderRow
     || syncOn
@@ -462,7 +464,7 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
         {platform.hasCellularReachability && (
           <>
             <div className={SETTINGS_ROW}>
-              <div className="min-w-0 flex-1">
+              <div className={SETTINGS_ROW_TEXT}>
                 <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
                   {t("settings.library.cellularConsent.label")}
                 </p>

@@ -124,7 +124,7 @@ python3 - "$RESULT" "$OUT/macos-report.json" <<'EOF'
 import json, sys
 report = json.loads(open(sys.argv[1]).read() or "{}")
 failures = report.setdefault("failures", [])
-for kind in ("epub", "text", "epubSentence", "textSentence", "english"):
+for kind in ("epub", "text", "epubSentence", "textSentence", "textChapterTwo", "english"):
     result = report.get(kind) or {}
     print("e2e:", kind, result.get("status"), json.dumps(result.get("checks") or result.get("footer")), json.dumps((result.get("card") or {}).get("checks")))
     if result.get("status") != "pass" and not any(item.startswith(kind + ":") for item in failures):

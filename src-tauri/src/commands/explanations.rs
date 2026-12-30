@@ -336,13 +336,13 @@ fn save_explanation_inner(
     Ok(saved_row)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_explanation(input: SaveExplanationInput, db: State<'_, Db>) -> AppResult<Explanation> {
     let variant = current_variant(&db.reader());
     save_explanation_inner(input, &variant, &db)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_explanation_saved(id: String, saved: bool, db: State<'_, Db>) -> AppResult<()> {
     let now = crate::time::now_ms();
     let conn = db
@@ -360,7 +360,7 @@ pub fn set_explanation_saved(id: String, saved: bool, db: State<'_, Db>) -> AppR
 /// see O-6 in the plan. The reader clearing a saved explanation shouldn't
 /// also evict the free cache hit; a real delete only happens via
 /// `prune_explanation_cache` or a book delete.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_explanation(id: String, db: State<'_, Db>) -> AppResult<()> {
     set_explanation_saved(id, false, db)
 }

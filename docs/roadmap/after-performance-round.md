@@ -1,6 +1,6 @@
 # Left over from the 2026-12 performance round
 
-**Status:** in progress (as of 2026-12-16 / `v4.2.0`: items 1 [first half], 2, 8 and 9 are done; item 6 is partially mitigated; item 3 is open; items 1 [second half], 4, 5 and 7 remain deferred). Each item below was found during the performance round ([review](../reviews/archive/performance-architecture-review-2026-12-02.md)) and deliberately left out of v4.0.0. Each entry says what the problem is, when it becomes worth doing, and where the evidence is. There is no implementation plan here on purpose: plan an item when it is picked up, from the data that exists then. Snapshot chunking has its own page: [sync-snapshot-chunking.md](sync-snapshot-chunking.md). Where maple decides otherwise after the round's summary, that decision wins.
+**Status:** in progress (as of 2026-12-16 / `v4.2.0`: items 1 [first half], 2, 8 and 9 are done; item 6 is partially mitigated; item 3 is done (2026-12-22); items 1 [second half], 4, 5 and 7 remain deferred). Each item below was found during the performance round ([review](../reviews/archive/performance-architecture-review-2026-12-02.md)) and deliberately left out of v4.0.0. Each entry says what the problem is, when it becomes worth doing, and where the evidence is. There is no implementation plan here on purpose: plan an item when it is picked up, from the data that exists then. Snapshot chunking has its own page: [sync-snapshot-chunking.md](sync-snapshot-chunking.md). Where maple decides otherwise after the round's summary, that decision wins.
 
 Evidence paths below are in the project folder `/mnt/project-files/perf-review-2026-12-01/` (`执行包.md` is the work-package book, `results/` the per-package results).
 
@@ -32,7 +32,7 @@ Evidence paths below are in the project folder `/mnt/project-files/perf-review-2
 
 ### 3. Remaining background work into the one queue (package 6b, step 1)
 
-**Status:** open (not started; `background_jobs.rs` still queues only `Index`, `ForcedIndex` and `Difficulty`; `convert_prepare.rs`, `text_prepare.rs`, `coverage.rs` and `thumbs.rs` still spawn their own threads/tasks).
+**Status:** done. `background_jobs.rs` now queues `Conversion` and `TextPrepare` too (launch resume re-queues `'pending'`/`'preparing'` books through the queue), and since 2026-12-22 `Coverage`, `Thumbnail` and `ThumbnailScan`: `coverage.rs` and `thumbs.rs` no longer start their own threads.
 
 **Problem.** Index builds and difficulty counts go through `background_jobs.rs`; conversion, text preparation, coverage and thumbnail backfill still start their own threads. One entry point would mean fewer threads competing for the CPU, the read connections and the write lock. The "resume on launch" of conversion and text preparation must survive the move: it is a data-safety path.
 

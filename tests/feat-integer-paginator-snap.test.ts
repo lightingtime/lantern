@@ -115,7 +115,7 @@ async function loadBundledModule<T>(entryPoint: string): Promise<T> {
             export const useSyncExternalStore = () => false;
             export const getCurrentWebview = () => ({ listen: async () => noop });
             export const platform = () => "macos";
-            export const arch = () => "aarch64";
+            export const arch = () => "aarch64"; export const version = () => "26.1";
           `,
           loader: "js",
         }));

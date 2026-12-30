@@ -108,12 +108,17 @@ jobs:
           # target dir pushed main's Windows caches out of the 10 GB.
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The batch's "before" side is an older commit, which may not have this
+      # action (or have an older one), so it always comes from the current one.
+      - name: Take the apt-packages action from the commit being verified
+        run: |
+          git fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout FETCH_HEAD -- .github/actions/apt-packages
       - name: Install system dependencies (cached)
-        uses: awalsh128/cache-apt-pkgs-action@v1.6.0
+        uses: ./.github/actions/apt-packages
         timeout-minutes: 5
         with:
           packages: libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
-          version: 1.0
       - id: assets
         uses: ./.github/actions/test-assets
       - name: Run the probes

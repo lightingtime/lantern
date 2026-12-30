@@ -17,8 +17,11 @@ export const CHROME_SHOWN: ChromeFade = { turns: 0, faded: false };
  * floating card, the settings it anchors. A turn taken while held does not
  * count toward fading.
  */
-export function chromeFade(state: ChromeFade, event: "turn" | "wake", held: boolean): ChromeFade {
+export function chromeFade(state: ChromeFade, event: "turn" | "wake" | "sheet", held: boolean): ChromeFade {
   if (event === "wake" || held) return state.turns === 0 && !state.faded ? state : CHROME_SHOWN;
+  // A page curl that sweeps the whole window (macOS) turns the bar's paper
+  // too, so the bar steps back as the turn starts instead of on the second.
+  if (event === "sheet") return state.faded ? state : { turns: CHROME_FADE_TURNS, faded: true };
   // Already faded: further turns change nothing, so hand back the same object
   // and let React skip re-rendering the whole reader on every page turn.
   if (state.faded) return state;

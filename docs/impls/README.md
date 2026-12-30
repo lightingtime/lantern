@@ -31,6 +31,8 @@ Detailed implementation plans for features and bug fixes. Numbers match the corr
 - [AI context layer](ai-context-layer.md) — one place that assembles what each AI entry sends
   (2026-12-09). Chat is in; owes the learning card, explain, translation, X-Ray and the
   background reading aids.
+- [Word notes and sentence translations between devices](ai-notes-sync.md) — how they are shared
+  through the sync folder, the limits, and the undo. Owes a run on real devices, iCloud and a drive.
 - [AI failure messages](ai-failure-messages.md) — the `AI_ROUTE_FAILED` contract and the
   one-sentence, one-button line each kind of failure becomes (E1, 2026-12-06). Still owes
   E2 on top of it: the switch notice, the all-failed card and per-service status in Settings.
@@ -130,13 +132,13 @@ Not plans any more: each explains code that is live, so a change to that code up
 - [Android: cloud-drive sync (package 10)](android-cloud-sync.md) — cloud-drive sync on Android
 - [Android shell: safe area, keyboard, back, bar icons (package 7)](android-shell.md) — safe area, keyboard, back, bar icons
 - [Android emulator smoke run (package 9)](android-smoke.md) — the emulator smoke run
-- [Colour-scheme scopes](color-scheme-scope.md) — CLAUDE.md's colour rule points here
+- [Colour-scheme scopes](color-scheme-scope.md) — `.claude/rules/ui.md`'s colour rule points here
 - [AI service and key sync across devices](credential-sync.md) — CLAUDE.md's credential rule points here
-- [Settings redesign (2026-12-03)](settings-redesign.md) — CLAUDE.md's settings rules S1–S5 point here
+- [Settings redesign (2026-12-03)](settings-redesign.md) — `.claude/rules/ui.md`'s settings rules S1–S5 point here
 - [Keys saved on paste, forms that ask before closing](key-autosave.md) — how a pasted key is cleaned and saved, the ask-before-leaving guard for settings forms, and who sees "no key on this device" (E3, 2026-12-06)
 - [Sync channel switches: iCloud and cloud drive on Apple devices](sync-channel-switches.md) — which channel syncs on which device
 - [Text books rendered a window at a time](text-book-window.md) — how the TXT/MD/HTML reader renders only the segments around the reading position; chapters start a new page and page numbers count within the chapter (accepted by maple, 2026-12-12)
-- [全应用字号规划：实现交接（给 Opus 5.5 线程）](type-scale.md) — CLAUDE.md's font-size rule points here
+- [全应用字号规划：实现交接（给 Opus 5.5 线程）](type-scale.md) — `.claude/rules/ui.md`'s font-size rule points here
 - [网盘同步的设置和登录（安卓包 2）](webdav-settings.md) — the cloud-drive settings and sign-in
 - [WebDAV transport for sync (package 1)](webdav-transport.md) — the WebDAV transport
 

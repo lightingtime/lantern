@@ -74,10 +74,22 @@ struct WireFile {
 struct WireFailure {
     name: String,
     error: String,
+    /// The kind of exception, for the log. Never the file's name or address.
+    #[serde(default)]
+    reason: String,
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn from_wire(wire: WireReceived) -> Received {
+    // Counts and kinds of error only: the names and addresses are the reader's.
+    log::info!(
+        "book intake: received {} file(s), {} unreadable",
+        wire.files.len(),
+        wire.failures.len()
+    );
+    for failure in &wire.failures {
+        log::warn!("book intake: could not read a file: {}", failure.reason);
+    }
     let mut received = Received::default();
     for file in wire.files {
         // Only ever import (and later delete) what the plugin wrote: an
@@ -317,6 +329,7 @@ mod tests {
             failures: vec![WireFailure {
                 name: "x.epub".into(),
                 error: "BOOK_IMPORT_READ_FAILED".into(),
+                reason: "FileNotFoundException".into(),
             }],
         }
     }
@@ -362,6 +375,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wire.files.len(), 1);
+        let failed: WireReceived = serde_json::from_str(
+            r#"{"failures":[{"name":"a.epub","error":"BOOK_IMPORT_READ_FAILED","reason":"SecurityException"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(failed.failures[0].reason, "SecurityException");
         let empty: WireReceived = serde_json::from_str("{}").unwrap();
         assert!(empty.files.is_empty());
     }

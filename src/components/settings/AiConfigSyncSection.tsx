@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import Toggle from "../ui/Toggle";
 import Button from "../ui/Button";
 import Input from "../ui/Input";
-import Row, { SettingsGroup } from "./SettingsRow";
+import Row from "./SettingsRow";
 import { platform } from "../../services/platform";
 
 /** `credential_sync::SyncStatus`. */
@@ -25,6 +25,7 @@ interface AiConfigSyncStatus {
  * (`docs/impls/credential-sync.md`): iCloud Keychain on Apple devices, and
  * the cloud drive, sealed under a sync key that only the devices hold, where
  * the drive is on. One switch for both; the drive adds the pairing rows.
+ * Bare rows: they join the block of the row above them.
  */
 export default function AiConfigSyncSection() {
   const { t } = useTranslation();
@@ -76,7 +77,7 @@ export default function AiConfigSyncSection() {
           : t("settings.ai.syncHint");
 
   return (
-    <SettingsGroup label={t("settings.ai.syncGroup")}>
+    <>
       <Row
         title={t("settings.ai.sync")}
         hint={hint}
@@ -94,7 +95,7 @@ export default function AiConfigSyncSection() {
       {status.enabled && (status.drive === "ready" || status.drive === "needsPairing") && (
         <StartOverRow onDone={refresh} />
       )}
-    </SettingsGroup>
+    </>
   );
 }
 

@@ -19,18 +19,19 @@ import {
   Keyboard,
   Type,
   Lightbulb,
+  Megaphone,
   type IconComponent,
 } from "../icons.ts";
 import type { SettingsSection, SettingsView } from "../settings-destination";
 import { platform } from "../../services/platform.ts";
 
 /**
- * What the reader sees when they open Settings: seven entries, the same on the
+ * What the reader sees when they open Settings: eight entries, the same on the
  * desktop sidebar and the phone's root list. The 11-27 audit counted ten
  * sections, two of them with four tabs each — every one a question put to every
  * reader. Now the five things people come to change (通用, 阅读, 学习, AI, 书库)
- * sit on top, the knobs few people touch wait behind 高级, and 关于 closes the
- * list. Nothing was removed: every page that existed is still one of the panes
+ * sit on top, the knobs few people touch wait behind 高级, then 反馈, and 关于
+ * closes the list. Nothing was removed: every page that existed is still one of the panes
  * below.
  *
  * Two layers, kept apart on purpose:
@@ -40,7 +41,7 @@ import { platform } from "../../services/platform.ts";
  *    生词辅助 link, the OCR nudge and the rest keep working unchanged.
  */
 
-export type SettingsHomeId = "general" | "reading" | "learning" | "ai" | "library" | "advanced" | "about";
+export type SettingsHomeId = "general" | "reading" | "learning" | "ai" | "library" | "advanced" | "feedback" | "about";
 
 /** One page a home holds. `view` picks a view inside a section that has several. */
 export interface SettingsPane {
@@ -215,6 +216,17 @@ export const SETTINGS_HOMES: readonly SettingsHome[] = [
     skeletonWidth: 40,
   },
   {
+    id: "feedback",
+    icon: Megaphone,
+    // design-exempt: one of the root list's fixed icon tiles
+    tile: "#5F6B4A",
+    labelKey: "settings.feedback.title",
+    subtitleKey: "settings.feedback.subtitle",
+    layout: "single",
+    panes: [{ section: "feedback", labelKey: "settings.feedback.title", icon: Megaphone }],
+    skeletonWidth: 38,
+  },
+  {
     id: "about",
     icon: Info,
     tile: "#8C8279",
@@ -233,7 +245,7 @@ export const SETTINGS_HOMES: readonly SettingsHome[] = [
 export const SETTINGS_HOME_GROUPS: readonly (readonly SettingsHomeId[])[] = [
   ["general", "reading", "learning"],
   ["ai", "library"],
-  ["advanced", "about"],
+  ["advanced", "feedback", "about"],
 ];
 
 /** The desktop sidebar keeps its one rule, above 高级. */
@@ -329,6 +341,7 @@ export const SETTINGS_SECTION_ORDER: readonly SettingsSection[] = [
   "advanced",
   "autoAnalysis",
   "mcp",
+  "feedback",
   "about",
 ];
 
@@ -347,5 +360,6 @@ export const SETTINGS_SECTIONS: Record<SettingsSection, SettingsSectionMeta> = {
   },
   advanced: { icon: SlidersHorizontal, labelKey: "settings.advanced.title", subtitleKey: "settings.advanced.subtitle" },
   mcp: { icon: Terminal, labelKey: "settings.mcp.title", subtitleKey: "settings.mcp.subtitle" },
+  feedback: { icon: Megaphone, labelKey: "settings.feedback.title", subtitleKey: "settings.feedback.subtitle" },
   about: { icon: Info, labelKey: "settings.about.title", subtitleKey: "settings.about.subtitle" },
 };

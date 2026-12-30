@@ -242,7 +242,7 @@ pub(crate) fn query_auto_highlights(db: &Db, book_id: &str) -> AppResult<Vec<Aut
 /// 「不再显示」 and its undo are the same call with opposite flags — undo has to
 /// write a *newer* row rather than delete one, or a peer's stale dismissal
 /// would win the merge and hide the passage again.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_auto_highlight_dismissed(
     book_id: String,
     anchor: String,
@@ -316,7 +316,7 @@ fn write_dismissal(
 /// same transaction, so deleting the promoted highlight later does not make the
 /// automatic row come back — the reader has now said twice what they think of
 /// this passage.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn promote_auto_highlight(
     book_id: String,
     anchor: String,

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowRight } from "./icons.ts";
 import {
@@ -7,7 +7,8 @@ import {
   type SerializableRect,
 } from "./reader-interaction.ts";
 import { segmentSentences } from "./speech/routing.ts";
-import { pushKeyLayer } from "./layer-stack";
+import { useKeyLayer } from "./use-key-layer";
+import { usePanelTextSelection } from "../hooks/usePanelTextSelection";
 import { useOutsideDismiss } from "./outside-dismiss";
 import { usePopoverPosition } from "./use-popover-position";
 
@@ -258,6 +259,10 @@ export function resolveFootnoteWordAtPoint(
   return { word, sentence, rect };
 }
 
+function isMultiWord(text: string, locale: string | undefined): boolean {
+  return text !== "" && (/\s/.test(text) || segmentInteractionWords(text, locale).length > 1);
+}
+
 function hasMultiWordSelection(
   shadowRoot: ShadowRootCaretLike,
   doc: Document | null,
@@ -270,11 +275,10 @@ function hasMultiWordSelection(
   for (const selection of selections) {
     if (!selection || selection.isCollapsed) continue;
     const selectedText = selection.toString().trim();
-    if (!selectedText) continue;
-    const words = segmentInteractionWords(selectedText, locale);
-    if (words.length > 1 || /\s/.test(selectedText)) return true;
+    if (isMultiWord(selectedText, locale)) return true;
   }
-  return false;
+  const composed = doc && composedRangeInShadow(shadowRoot as ShadowRoot, doc);
+  return isMultiWord(composed?.toString().trim() ?? "", locale);
 }
 
 /**
@@ -328,6 +332,35 @@ export function attachFootnoteWordLookup(
   return () => {
     body.removeEventListener("click", handleClick);
   };
+}
+
+/**
+ * What is selected inside the footnote. The document's own selection stops at
+ * the shadow root: Chromium answers on the root itself, WebKit through
+ * `getComposedRanges`, which took the roots themselves before it took options.
+ */
+export function selectedRangeInShadow(shadowRoot: ShadowRoot): Range | null {
+  const own = (shadowRoot as ShadowRootCaretLike).getSelection?.();
+  if (own && !own.isCollapsed && own.rangeCount > 0) return own.getRangeAt(0).cloneRange();
+  return composedRangeInShadow(shadowRoot, document);
+}
+
+function composedRangeInShadow(shadowRoot: ShadowRoot, doc: Document): Range | null {
+  const outer = doc.getSelection?.() as (Selection & {
+    getComposedRanges?(...roots: [{ shadowRoots: ShadowRoot[] }] | ShadowRoot[]): StaticRange[];
+  }) | null;
+  let found: StaticRange | undefined;
+  try {
+    found = outer?.getComposedRanges?.({ shadowRoots: [shadowRoot] })[0];
+  } catch {
+    found = outer?.getComposedRanges?.(shadowRoot)[0];
+  }
+  if (!found || found.collapsed) return null;
+  if (!shadowRoot.contains(found.startContainer) || !shadowRoot.contains(found.endContainer)) return null;
+  const range = doc.createRange();
+  range.setStart(found.startContainer, found.startOffset);
+  range.setEnd(found.endContainer, found.endOffset);
+  return range;
 }
 
 const FOOTNOTE_FORBIDDEN_TAGS = "script, iframe, object, embed, base, meta";
@@ -489,6 +522,13 @@ export default function FootnotePopover({
   const { t } = useTranslation();
   const { ref: floatingRef, style: floatingStyle, className: motionClass, isOutside } = usePopoverPosition(x, y);
   const bodyHostRef = useRef<HTMLDivElement>(null);
+  // Read again when the menu is due: by then the footnote may have closed, or
+  // the selection moved on.
+  const readRange = useCallback(() => {
+    const root = contentHost.isConnected ? contentHost.shadowRoot : null;
+    return root && selectedRangeInShadow(root);
+  }, [contentHost]);
+  const { selectionProps } = usePanelTextSelection(undefined, bodyHostRef, readRange);
   const onWordLookupRef = useRef(onWordLookup);
   useLayoutEffect(() => {
     onWordLookupRef.current = onWordLookup;
@@ -512,7 +552,7 @@ export default function FootnotePopover({
     };
   }, [contentHost]);
 
-  useEffect(() => pushKeyLayer({ onEscape: onClose }), [onClose]);
+  useKeyLayer(true, { onEscape: onClose });
 
   useOutsideDismiss({
     open: true,
@@ -535,6 +575,8 @@ export default function FootnotePopover({
         </div>
         <div
           ref={bodyHostRef}
+          {...selectionProps}
+          data-footnote={marker ?? ""}
           className="px-3.5 pt-1.5 pb-3 overflow-auto"
           style={{
             minHeight: FOOTNOTE_POPOVER_MIN_HEIGHT,

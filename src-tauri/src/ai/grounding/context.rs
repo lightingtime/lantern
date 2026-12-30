@@ -9,6 +9,8 @@
 //! full-text index so keyword search can find a passage by who it is about.
 //! See docs/impls/contextual-retrieval.md.
 
+use std::time::Instant;
+
 use futures::StreamExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use tauri::{AppHandle, Runtime};
@@ -34,25 +36,24 @@ const CONTEXT_LOCAL_WINDOW_TOKENS: usize = 2_000;
 /// `context_line` is capped to this many characters after cleanup — a
 /// locator sentence, not a summary.
 pub(crate) const CONTEXT_LINE_MAX_CHARS: usize = 320;
-/// The output cap each context-line call asks for. Part of what a cached
-/// answer is keyed on (`paid::input_sha256`), so it lives in one place.
-const CONTEXT_LINE_MAX_TOKENS: u32 = 120;
-/// Temporary output cap on blank/truncated retries so thinking or verbose
-/// models are not cut off before emitting a locator sentence. The first
-/// attempt still asks for `CONTEXT_LINE_MAX_TOKENS`, keeping `paid::Key`
-/// unchanged and compatible with existing `ai_result_cache` rows.
-const CONTEXT_LINE_RETRY_MAX_TOKENS: u32 = 512;
-/// How many chunks in a row may fail before the run gives up on the book.
+/// The output cap each context-line call asks for: only there to end a
+/// runaway answer. A locator is under 60 tokens, but models that think or
+/// ramble first need room, and a cut-off answer is paid for and thrown away.
+const CONTEXT_LINE_MAX_TOKENS: u32 = 2_000;
+/// What a cached answer is keyed on (`paid::input_sha256`) in place of the
+/// cap: the cap it was first released with, so raising the real one does not
+/// make readers pay again for lines they already have.
+const CONTEXT_LINE_KEY_MAX_TOKENS: u32 = 120;
+/// How many rounds of requests in a row may fail before the run gives up on
+/// the book for now. Rounds, not requests: chunks run side by side over one
+/// connection, so a single drop fails every request in flight at once, and
+/// that is one hiccup however many it took down (see `FailureStreak`).
 /// Only real failures count: the router waits out rate limits and retries
 /// overloads itself (`ai::rate_limit`), and stops the batch at once for a
 /// spent balance or a refused key (`router::stops_batch`).
-/// Five, because the router has already retried each of those five itself:
-/// reaching this count means five independently-retried calls failed back to
-/// back, which is a provider that is down, not a network that stuttered.
 /// A chunk that blanks on every attempt (see `CONTEXT_LINE_BLANK_RETRIES`)
-/// feeds this same counter — it never raised a router error, but after
-/// paying for retries that changed nothing it is a failed call in every
-/// sense that matters.
+/// counts too: after paying for retries that changed nothing it is a failed
+/// call in every sense that matters.
 const CONTEXT_LINE_FAILURE_BUDGET: usize = 5;
 /// Extra attempts offered to a chunk whose cleaned line comes back empty
 /// before it is accepted as a persistent blank. A full-corpus run against
@@ -580,6 +581,12 @@ pub(crate) fn running_book() -> Option<String> {
     RUNNING_BOOK.lock().ok().and_then(|book| book.clone())
 }
 
+/// Holds the run slot, as another book's run would, until it is dropped.
+#[cfg(test)]
+pub(crate) fn hold_run_for_test() -> impl Drop {
+    RunGuard::claim("another book").expect("the slot is free")
+}
+
 /// Serializes tests that exercise `ensure_context_lines` across modules
 /// (`context`, `paid`, `shelf_auto_status`), because `RUNNING_BOOK` is a
 /// single process-wide slot that backs off when already held.
@@ -707,14 +714,37 @@ fn current_chunk(db: &Db, chunk_id: &str) -> AppResult<bool> {
 /// What asking the model for one chunk's line came back with, after any
 /// blank-retry attempts inside `resolve_context_line`.
 enum ContextLineOutcome {
-    /// A line to store — `cleaned` is `""` when every attempt, including the
+    /// A line to store. `cleaned` is `""` when every attempt, including the
     /// retries, cleaned down to nothing. That's still written, as the `''`
     /// sentinel `pending_rows` already knows not to retry on a future run.
     Written { cleaned: String, model: String },
-    /// The call itself failed (a router error) and the failure budget isn't
-    /// spent yet. The chunk is left untouched and picked up by the next run,
-    /// exactly as before this function existed.
-    Skipped,
+    /// The call failed. The chunk is left untouched for the next run.
+    Failed(AppError),
+    /// Never asked: the switch went off, or the chunk was replaced.
+    NotAsked,
+}
+
+/// Rounds of failures with no answer in between. A failure opens a new round
+/// only when its request was sent after the previous round's first failure.
+#[derive(Default)]
+struct FailureStreak {
+    rounds: usize,
+    since: Option<Instant>,
+}
+
+impl FailureStreak {
+    fn answered(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Count a failed request sent at `sent`; whether the run should give up.
+    fn failed(&mut self, sent: Instant, now: Instant) -> bool {
+        if self.since.is_none_or(|since| sent > since) {
+            self.rounds += 1;
+            self.since = Some(now);
+        }
+        self.rounds >= CONTEXT_LINE_FAILURE_BUDGET
+    }
 }
 
 fn is_blank_or_truncated_error(error: &AppError) -> bool {
@@ -726,15 +756,8 @@ fn is_blank_or_truncated_error(error: &AppError) -> bool {
 
 /// Ask the model for one chunk's line, retrying up to
 /// `CONTEXT_LINE_BLANK_RETRIES` times when the cleaned result is blank (or the
-/// provider truncated/emptied the reply). Retries temporarily raise
-/// `max_tokens` to `CONTEXT_LINE_RETRY_MAX_TOKENS` while keeping the first
-/// attempt at `CONTEXT_LINE_MAX_TOKENS`. `consecutive_failures` is the same
-/// counter `ensure_context_lines` uses to decide when to give up on the book:
-/// a router error feeds it exactly as it did before this function existed, and
-/// a blank that survives every retry now feeds it too (see
-/// `CONTEXT_LINE_FAILURE_BUDGET`). A call that comes back with real content —
-/// first try or on retry — resets it to zero, same as before.
-#[allow(clippy::too_many_arguments)]
+/// provider truncated/emptied the reply). `Err` means the rest of the book
+/// would fail the same way (`router::stops_batch`).
 async fn resolve_context_line<R: Runtime>(
     app: &AppHandle<R>,
     db: &Db,
@@ -742,24 +765,26 @@ async fn resolve_context_line<R: Runtime>(
     messages: &[ChatMessage],
     chunk_id: &str,
     pinned_profile_id: Option<&str>,
-    consecutive_failures: &mut usize,
 ) -> AppResult<ContextLineOutcome> {
     let mut blank_attempts = 0usize;
     loop {
-        let max_tokens = if blank_attempts == 0 {
-            CONTEXT_LINE_MAX_TOKENS
+        // Gone with its book, or with the index it was part of.
+        let there = if repair_enabled() {
+            current_chunk(db, chunk_id)?
         } else {
-            CONTEXT_LINE_RETRY_MAX_TOKENS
+            let conn = db.reader();
+            let mut statement = conn.prepare_cached("SELECT 1 FROM book_chunks WHERE id = ?1")?;
+            statement.exists([chunk_id])?
         };
-        if repair_enabled() && !current_chunk(db, chunk_id)? {
-            return Ok(ContextLineOutcome::Skipped);
+        if !there {
+            return Ok(ContextLineOutcome::NotAsked);
         }
         let completion = router::complete_with_failover_cached(
             app,
             db,
             secrets,
             messages,
-            Some(max_tokens),
+            Some(CONTEXT_LINE_MAX_TOKENS),
             AiRequestPurpose::BackgroundUtility,
             AiRetryMode::Automatic,
             None,
@@ -780,7 +805,7 @@ async fn resolve_context_line<R: Runtime>(
                 {
                     blank_attempts += 1;
                     log::warn!(
-                        "context line for chunk {chunk_id} failed with empty/truncated output ({error}), retrying with max_tokens={CONTEXT_LINE_RETRY_MAX_TOKENS} ({blank_attempts}/{CONTEXT_LINE_BLANK_RETRIES})"
+                        "context line for chunk {chunk_id} failed with empty/truncated output ({error}), retrying ({blank_attempts}/{CONTEXT_LINE_BLANK_RETRIES})"
                     );
                     continue;
                 }
@@ -789,38 +814,22 @@ async fn resolve_context_line<R: Runtime>(
                 if router::stops_batch(&error) {
                     return Err(error);
                 }
-                *consecutive_failures += 1;
-                if *consecutive_failures >= CONTEXT_LINE_FAILURE_BUDGET {
-                    return Err(error);
-                }
-                log::warn!(
-                    "context line for chunk {chunk_id} failed ({}/{CONTEXT_LINE_FAILURE_BUDGET}): {error}",
-                    *consecutive_failures
-                );
-                return Ok(ContextLineOutcome::Skipped);
+                log::warn!("context line for chunk {chunk_id} failed: {error}");
+                return Ok(ContextLineOutcome::Failed(error));
             }
         };
         let cleaned = clean_context_line(&completion.text);
         if !cleaned.is_empty() {
-            *consecutive_failures = 0;
             return Ok(ContextLineOutcome::Written {
                 cleaned,
                 model: completion.model,
             });
         }
         if blank_attempts >= CONTEXT_LINE_BLANK_RETRIES {
-            *consecutive_failures += 1;
             log::warn!(
-                "context line for chunk {chunk_id} still blank after {} attempts ({}/{CONTEXT_LINE_FAILURE_BUDGET})",
-                blank_attempts + 1,
-                *consecutive_failures
+                "context line for chunk {chunk_id} still blank after {} attempts",
+                blank_attempts + 1
             );
-            if *consecutive_failures >= CONTEXT_LINE_FAILURE_BUDGET {
-                return Err(AppError::Other(format!(
-                    "context line for chunk {chunk_id} returned blank after {} attempts",
-                    blank_attempts + 1
-                )));
-            }
             return Ok(ContextLineOutcome::Written {
                 cleaned,
                 model: completion.model,
@@ -828,7 +837,7 @@ async fn resolve_context_line<R: Runtime>(
         }
         blank_attempts += 1;
         log::warn!(
-            "context line for chunk {chunk_id} came back blank, retrying with max_tokens={CONTEXT_LINE_RETRY_MAX_TOKENS} ({blank_attempts}/{CONTEXT_LINE_BLANK_RETRIES})"
+            "context line for chunk {chunk_id} came back blank, retrying ({blank_attempts}/{CONTEXT_LINE_BLANK_RETRIES})"
         );
     }
 }
@@ -839,15 +848,16 @@ fn apply_task_outcome(
     book_id: &str,
     chunk_id: &str,
     key: Option<paid::Key>,
-    outcome: AppResult<ContextLineOutcome>,
-    failures: usize,
+    outcome: ContextLineOutcome,
+    sent: Instant,
     total: usize,
     done: &mut usize,
-    consecutive_failures: &mut usize,
+    streak: &mut FailureStreak,
+    left: &mut Option<AppError>,
     progress: Option<super::ProgressFn<'_>>,
 ) -> AppResult<()> {
     match outcome {
-        Ok(ContextLineOutcome::Written { cleaned, model }) => {
+        ContextLineOutcome::Written { cleaned, model } => {
             // Only a real line is kept: a blank is the "tried, got nothing"
             // sentinel, and caching it would turn a retry the reader asks for
             // into a replay of the same nothing.
@@ -864,30 +874,40 @@ fn apply_task_outcome(
                     .conn
                     .lock()
                     .map_err(|error| AppError::Other(error.to_string()))?;
-                paid::store(&conn, book_id, key, &cleaned)?;
+                paid::store_for_book(&conn, book_id, key, &cleaned)?;
             }
             *done += 1;
             if let Some(progress) = progress {
                 progress(*done, total);
             }
+            if !cleaned.is_empty() {
+                streak.answered();
+            } else if streak.failed(sent, Instant::now()) {
+                return Err(AppError::Ai("AI_EMPTY_RESPONSE".to_string()));
+            }
         }
-        Ok(ContextLineOutcome::Skipped) => {}
-        Err(error) => {
-            if failures == 0 {
+        ContextLineOutcome::NotAsked => {}
+        // Not a failure of the service: the answers still on their way count.
+        ContextLineOutcome::Failed(error) if crate::ai::pause::is_paused() => {
+            left.get_or_insert(error);
+        }
+        ContextLineOutcome::Failed(error) => {
+            // A refusal of this one passage says nothing about the others.
+            let about_this_passage = matches!(
+                router::route_failure_kind(&error),
+                Some("policy" | "context_too_long")
+            );
+            if !about_this_passage && streak.failed(sent, Instant::now()) {
+                log::warn!(
+                    "context lines for {book_id} stopped at {done}/{total} after {CONTEXT_LINE_FAILURE_BUDGET} failed rounds"
+                );
                 return Err(error);
             }
-            log::warn!("context line for chunk {chunk_id} failed: {error}");
+            // Of several, the one worth another try is the one to report.
+            if !about_this_passage || left.is_none() {
+                *left = Some(error);
+            }
         }
-    }
-    *consecutive_failures = if failures > 0 {
-        *consecutive_failures + 1
-    } else {
-        0
-    };
-    if *consecutive_failures >= CONTEXT_LINE_FAILURE_BUDGET {
-        return Err(AppError::Other(
-            "context line provider failed repeatedly".to_string(),
-        ));
     }
     Ok(())
 }
@@ -907,23 +927,27 @@ async fn run_context_line_tasks<R: Runtime>(
     total: usize,
     done: &mut usize,
     progress: Option<super::ProgressFn<'_>>,
-) -> AppResult<()> {
+) -> AppResult<Option<AppError>> {
     // A few hundred network calls will hit a hiccup. Losing the whole book to
     // one of them is the wrong trade: each line is written the moment it comes
     // back, and `pending_rows` skips what is already written, so a skipped
     // chunk costs nothing but a retry on the next pass. What must still fail
     // fast is the other shape — a revoked key, a provider that is down — where
     // every call will fail and retrying is just burning the reader's battery.
-    let mut consecutive_failures = 0usize;
+    let mut streak = FailureStreak::default();
+    let mut left = None;
     let mut by_section: std::collections::BTreeMap<i64, Vec<ContextLineTask>> =
         std::collections::BTreeMap::new();
     for task in tasks {
         by_section.entry(task.section_index).or_default().push(task);
     }
 
-    'sections: for (_, section_tasks) in by_section {
+    for (_, section_tasks) in by_section {
         if !context_lines_enabled(db) {
-            break 'sections;
+            return Ok(None);
+        }
+        if left.is_some() && crate::ai::pause::is_paused() {
+            return Ok(left);
         }
         let mut iter = section_tasks.into_iter();
         let Some(first) = iter.next() else {
@@ -932,7 +956,7 @@ async fn run_context_line_tasks<R: Runtime>(
 
         // 1) Warm the provider's prompt cache with the first uncached chunk of
         // this section and persist it before fanning out the rest.
-        let mut failures = 0usize;
+        let sent = Instant::now();
         let outcome = resolve_context_line(
             app,
             db,
@@ -940,22 +964,22 @@ async fn run_context_line_tasks<R: Runtime>(
             &first.messages,
             &first.chunk_id,
             Some(target_profile_id),
-            &mut failures,
         )
         .await;
         if !context_lines_enabled(db) {
-            break 'sections;
+            return Ok(None);
         }
         apply_task_outcome(
             db,
             book_id,
             &first.chunk_id,
             first.key,
-            outcome,
-            failures,
+            outcome?,
+            sent,
             total,
             done,
-            &mut consecutive_failures,
+            &mut streak,
+            &mut left,
             progress,
         )?;
 
@@ -965,10 +989,10 @@ async fn run_context_line_tasks<R: Runtime>(
             continue;
         }
         let mut requests = futures::stream::iter(rest.into_iter().map(|task| async move {
+            let sent = Instant::now();
             if !context_lines_enabled(db) {
-                return (task.chunk_id, task.key, Ok(ContextLineOutcome::Skipped), 0);
+                return (task.chunk_id, task.key, Ok(ContextLineOutcome::NotAsked), sent);
             }
-            let mut failures = 0usize;
             let outcome = resolve_context_line(
                 app,
                 db,
@@ -976,54 +1000,46 @@ async fn run_context_line_tasks<R: Runtime>(
                 &task.messages,
                 &task.chunk_id,
                 Some(target_profile_id),
-                &mut failures,
             )
             .await;
-            (task.chunk_id, task.key, outcome, failures)
+            (task.chunk_id, task.key, outcome, sent)
         }))
         .buffer_unordered(concurrency.max(1));
 
-        while let Some((chunk_id, key, outcome, failures)) = requests.next().await {
+        while let Some((chunk_id, key, outcome, sent)) = requests.next().await {
             if !context_lines_enabled(db) {
-                break 'sections;
+                return Ok(None);
             }
             apply_task_outcome(
                 db,
                 book_id,
                 &chunk_id,
                 key,
-                outcome,
-                failures,
+                outcome?,
+                sent,
                 total,
                 done,
-                &mut consecutive_failures,
+                &mut streak,
+                &mut left,
                 progress,
             )?;
         }
     }
-    Ok(())
+    Ok(left)
 }
 
 /// Write an identity sentence for every chunk in `book_id` that doesn't have
 /// one yet. Resumable: each chunk is written as soon as its own call
 /// succeeds.
 ///
-/// Two different things can go wrong with a call, and they're handled
-/// differently — see `resolve_context_line`. A router error means the call
-/// itself failed; `ai::router` has already tried failover and cooldowns
-/// before giving up, so retrying the same chunk here wouldn't help. That
-/// chunk is skipped — left as `context_line IS NULL`, so the next run picks
-/// it back up — and counts against `CONTEXT_LINE_FAILURE_BUDGET`, a budget
-/// shared across the whole run: hitting it aborts everything and returns the
-/// error, on the theory that several failures back to back mean a provider
-/// that's down, not one bad chunk. A blank cleaned line is not a router
-/// error — the call succeeded, the model just returned nothing usable — and
-/// is usually a stochastic near-miss, so it gets retried immediately, up to
-/// `CONTEXT_LINE_BLANK_RETRIES` times. Only a blank that survives every
-/// retry is written as the `''` sentinel (tried, nothing usable, never
-/// retried again), and that also counts against the same failure budget:
-/// after paying for retries that changed nothing, it is a failed call in
-/// every sense that matters.
+/// A failed call leaves its chunk as `context_line IS NULL` for the next run
+/// and the pass carries on; `CONTEXT_LINE_FAILURE_BUDGET` failed rounds in a
+/// row end it with the last failure, and so does a failure every other chunk
+/// would meet (`router::stops_batch`). `Ok(Some(error))` is a pass that went
+/// through the whole book and left some chunks unwritten, `error` being the
+/// last reason. A blank answer is retried at once, up to
+/// `CONTEXT_LINE_BLANK_RETRIES` times, then written as the `''` sentinel
+/// (tried, nothing usable, never retried by itself).
 ///
 /// `progress` is called with `(done, total)` counted over the *whole book*
 /// rather than over this run's pending set, so a resumed run opens at
@@ -1042,18 +1058,43 @@ pub async fn ensure_context_lines<R: Runtime>(
     secrets: &Secrets,
     book_id: &str,
     progress: Option<super::ProgressFn<'_>>,
-) -> AppResult<()> {
+) -> AppResult<Option<AppError>> {
+    write_missing_lines(app, db, secrets, book_id, None, progress).await
+}
+
+/// `ensure_context_lines` for one section of the book.
+pub async fn ensure_section_context_lines<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    section: i64,
+) -> AppResult<Option<AppError>> {
+    write_missing_lines(app, db, secrets, book_id, Some(section), None).await
+}
+
+async fn write_missing_lines<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    only: Option<i64>,
+    progress: Option<super::ProgressFn<'_>>,
+) -> AppResult<Option<AppError>> {
     if !context_lines_enabled(db) {
-        return Ok(());
+        return Ok(None);
     }
     // Held for the whole run. A second caller for this book backs off
     // entirely rather than starting the same requests again.
     let Some(_guard) = RunGuard::claim(book_id) else {
-        return Ok(());
+        return Ok(None);
     };
-    let (book_title, rows) = load_chunk_rows(db, book_id)?;
+    let (book_title, mut rows) = load_chunk_rows(db, book_id)?;
+    if let Some(section) = only {
+        rows.retain(|row| row.section_index == section);
+    }
     if repair_enabled() && rows.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut sections: std::collections::BTreeMap<i64, Vec<&ChunkRow>> =
         std::collections::BTreeMap::new();
@@ -1089,7 +1130,7 @@ pub async fn ensure_context_lines<R: Runtime>(
             );
             let key = keyer
                 .as_ref()
-                .map(|keyer| keyer.key(&messages, Some(CONTEXT_LINE_MAX_TOKENS)));
+                .map(|keyer| keyer.key(&messages, Some(CONTEXT_LINE_KEY_MAX_TOKENS)));
             ContextLineTask {
                 section_index: row.section_index,
                 chunk_id: row.id.clone(),
@@ -1110,11 +1151,12 @@ pub async fn ensure_context_lines<R: Runtime>(
         }
     }
     if tasks.is_empty() {
-        return prune_unreferenced_context_lines(db, book_id);
+        prune_unreferenced_context_lines(db, book_id)?;
+        return Ok(None);
     }
     let target_profile = target_profile?;
     let concurrency = router::index_context_concurrency(db);
-    run_context_line_tasks(
+    let left = run_context_line_tasks(
         app,
         db,
         secrets,
@@ -1127,7 +1169,8 @@ pub async fn ensure_context_lines<R: Runtime>(
         progress,
     )
     .await?;
-    prune_unreferenced_context_lines(db, book_id)
+    prune_unreferenced_context_lines(db, book_id)?;
+    Ok(left)
 }
 
 /// A real run against a real book and a real provider, kept out of the normal
@@ -1919,24 +1962,13 @@ mod live_tests {
                     section_rows,
                     row,
                 );
-                let mut failures = 0usize;
-                match resolve_context_line(
-                    app,
-                    db,
-                    secrets,
-                    &messages,
-                    &row.id,
-                    None,
-                    &mut failures,
-                )
-                .await
-                {
+                match resolve_context_line(app, db, secrets, &messages, &row.id, None).await {
                     Ok(ContextLineOutcome::Written { cleaned, model }) => {
                         write_context_line(db, &row.id, &cleaned, &model, None).unwrap();
                         written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    Ok(ContextLineOutcome::Skipped) => {}
-                    Err(error) => println!("chunk {} failed: {error}", row.id),
+                    Ok(ContextLineOutcome::NotAsked) => {}
+                    Ok(ContextLineOutcome::Failed(error)) | Err(error) => println!("chunk {} failed: {error}", row.id),
                 }
                 let at = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if at.is_multiple_of(50) || at == total {
@@ -2554,13 +2586,10 @@ mod tests {
             assert!(load_chunk_rows(&db, id).unwrap().1.is_empty());
             assert!(preview()["chunks"].as_array().unwrap().is_empty());
             let secrets = Secrets::init_in_memory().unwrap();
-            let mut failures = 0;
-            let outcome =
-                resolve_context_line(app.handle(), &db, &secrets, &[], "old", None, &mut failures)
-                    .await
-                    .unwrap();
-            assert!(matches!(outcome, ContextLineOutcome::Skipped));
-            assert_eq!(failures, 0);
+            let outcome = resolve_context_line(app.handle(), &db, &secrets, &[], "old", None)
+                .await
+                .unwrap();
+            assert!(matches!(outcome, ContextLineOutcome::NotAsked));
         }
         let preserved: String = db
             .reader()
@@ -2820,7 +2849,273 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blank_retry_raises_max_tokens_to_512_and_keeps_first_attempt_cache_key() {
+    async fn a_pause_keeps_every_answer_that_is_on_its_way() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        let _turn = lock_context_run_for_test().await;
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let ids: Vec<String> = (0..150).map(|n| format!("c{n}")).collect();
+        let chunks: Vec<_> =
+            ids.iter().zip(0..).map(|(id, n)| (n / 140, n, id.as_str(), id.as_str())).collect();
+        insert_test_book_and_chunks(&db, "book-pause", &chunks);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&calls);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let served = Arc::clone(&served);
+                tokio::spawn(async move {
+                    if read_http_json_body(&mut stream).await.is_none() {
+                        return;
+                    }
+                    // The later ones take longer: many are out at the pause.
+                    let nth = served.fetch_add(1, Ordering::SeqCst) as u64;
+                    tokio::time::sleep(std::time::Duration::from_millis(10 * nth)).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ANSWER}",
+                        ANSWER.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let profile = router::create_profile_with_api_mode(
+            &db, "Fake".into(), "custom".into(), "api_key".into(), Some(base),
+            "chat_completions".into(), "model-a".into(), 0.2, None, false, None, true,
+        )
+        .unwrap();
+        router::add_credential(&db, &secrets, profile.id.clone(), "Key".into(), "secret".into())
+            .unwrap();
+        let tasks = chunks
+            .iter()
+            .map(|(section, _, id, text)| ContextLineTask {
+                section_index: *section,
+                chunk_id: id.to_string(),
+                messages: user_messages("h", "p", "w", text),
+                key: None,
+            })
+            .collect();
+
+        let app = tauri::test::mock_app();
+        let (pause, paused) = tokio::sync::watch::channel(false);
+        let mut done = 0;
+        let run = run_context_line_tasks(
+            app.handle(), &db, &secrets, "book-pause", &profile.id, 16, tasks, 150, &mut done, None,
+        );
+        let press = async {
+            while calls.load(Ordering::SeqCst) < 20 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            pause.send_replace(true);
+        };
+        let (left, ()) = tokio::join!(crate::ai::pause::scope(paused, run), press);
+        assert!(left.unwrap().is_some());
+        let sent = calls.load(Ordering::SeqCst);
+        assert!((20..=36).contains(&sent), "{sent} sent");
+        assert_eq!(done, sent, "each one paid for has its line");
+    }
+
+    #[test]
+    fn requests_that_fail_together_are_one_round() {
+        let start = Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut streak = FailureStreak::default();
+        for _ in 0..64 {
+            assert!(!streak.failed(at(0), at(100)));
+        }
+        assert_eq!(streak.rounds, 1);
+        for round in 1..CONTEXT_LINE_FAILURE_BUDGET as u64 {
+            let gave_up = streak.failed(at(round * 1_000), at(round * 1_000 + 100));
+            assert_eq!(gave_up, round + 1 == CONTEXT_LINE_FAILURE_BUDGET as u64);
+        }
+        streak.answered();
+        assert!(!streak.failed(at(9_000), at(9_100)));
+    }
+
+    const ANSWER: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Elizabeth at Longbourn\"}}]}\n\ndata: [DONE]\n\n";
+    const REFUSAL: &str = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n";
+
+    /// `reply(n)` is what the n-th request (from 0) gets; `None` cuts the
+    /// connection after its headers. Returns the requests seen too. Requests 1 to 8 wait for each other, so they fail as one.
+    async fn run_against(
+        db: &Db,
+        book_id: &str,
+        reply: fn(usize) -> Option<&'static str>,
+    ) -> (AppResult<Option<AppError>>, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let together = Arc::new(tokio::sync::Barrier::new(8));
+        let server_seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (seen, together) = (Arc::clone(&server_seen), Arc::clone(&together));
+                tokio::spawn(async move {
+                    if read_http_json_body(&mut stream).await.is_none() {
+                        return;
+                    }
+                    let n = seen.fetch_add(1, Ordering::SeqCst);
+                    if (1..=8).contains(&n) {
+                        let wait = std::time::Duration::from_secs(2);
+                        let _ = tokio::time::timeout(wait, together.wait()).await;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply(n).unwrap_or(ANSWER).len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    if let Some(reply) = reply(n) {
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        let secrets = Secrets::init_in_memory().unwrap();
+        let profile = router::create_profile_with_api_mode(
+            db,
+            "Fake".into(),
+            "custom".into(),
+            "api_key".into(),
+            Some(base),
+            "chat_completions".into(),
+            "model-a".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        router::add_credential(db, &secrets, profile.id.clone(), "Key".into(), "secret".into())
+            .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                params![router::BACKGROUND_PROFILE_KEY, &profile.id],
+            )
+            .unwrap();
+        let app = tauri::test::mock_app();
+        // `ensure_context_lines` sends one at a time to a local address, which
+        // the fake is; the cloud path runs side by side.
+        let tasks: Vec<ContextLineTask> = load_chunk_rows(db, book_id)
+            .unwrap()
+            .1
+            .iter()
+            .map(|row| ContextLineTask {
+                section_index: row.section_index,
+                chunk_id: row.id.clone(),
+                messages: user_messages("Title: Test", "", "", &row.text),
+                key: None,
+            })
+            .collect();
+        let total = tasks.len();
+        let outcome = run_context_line_tasks(
+            app.handle(),
+            db,
+            &secrets,
+            book_id,
+            &profile.id,
+            16,
+            tasks,
+            total,
+            &mut 0,
+            None,
+        )
+        .await;
+        (outcome, seen.load(Ordering::SeqCst))
+    }
+
+    fn insert_long_section(db: &Db, book_id: &str, chunks: i64) {
+        let ids: Vec<String> = (0..chunks).map(|n| format!("{book_id}-{n}")).collect();
+        let rows: Vec<(i64, i64, &str, &str)> = ids
+            .iter()
+            .enumerate()
+            .map(|(n, id)| (0, n as i64, id.as_str(), "She was silent."))
+            .collect();
+        insert_test_book_and_chunks(db, book_id, &rows);
+    }
+
+    /// One passage a section, so requests go out one after another.
+    fn insert_short_sections(db: &Db, book_id: &str, sections: i64) {
+        let ids: Vec<String> = (0..sections).map(|n| format!("{book_id}-{n}")).collect();
+        let rows: Vec<(i64, i64, &str, &str)> = ids
+            .iter()
+            .enumerate()
+            .map(|(n, id)| (n as i64, n as i64, id.as_str(), "She was silent."))
+            .collect();
+        insert_test_book_and_chunks(db, book_id, &rows);
+    }
+
+    fn unwritten(db: &Db) -> i64 {
+        db.reader()
+            .query_row(
+                "SELECT COUNT(*) FROM book_chunks WHERE context_line IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_dropped_connection_costs_its_chunks_and_not_the_book() {
+        let _turn = lock_context_run_for_test().await;
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        insert_long_section(&db, "dropped", 30);
+        let (outcome, _) = run_against(&db, "dropped", |n| {
+            (!(1..=8).contains(&n)).then_some(ANSWER)
+        })
+        .await;
+        let left = outcome.expect("one drop must not end the pass");
+        assert_eq!(unwritten(&db), 8);
+        assert_eq!(router::route_failure_kind(&left.unwrap()), Some("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn a_service_that_never_answers_ends_the_pass_with_its_own_reason() {
+        let _turn = lock_context_run_for_test().await;
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        insert_short_sections(&db, "down", 12);
+        let (outcome, asked) = run_against(&db, "down", |_| None).await;
+        let error = outcome.expect_err("a service that is down ends the pass");
+        assert_eq!(asked, CONTEXT_LINE_FAILURE_BUDGET);
+        assert_eq!(router::route_failure_kind(&error), Some("interrupted"));
+        assert_eq!(unwritten(&db), 12);
+    }
+
+    #[tokio::test]
+    async fn refused_passages_are_asked_once_and_the_rest_are_written() {
+        let _turn = lock_context_run_for_test().await;
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        insert_short_sections(&db, "refused", 12);
+        let (outcome, asked) = run_against(&db, "refused", |n| {
+            Some(if n < 8 { REFUSAL } else { ANSWER })
+        })
+        .await;
+        let left = outcome.expect("refused passages must not end the pass");
+        assert_eq!(router::route_failure_kind(&left.unwrap()), Some("policy"));
+        assert_eq!(asked, 12, "a refusal is not worth paying for twice");
+        assert_eq!(unwritten(&db), 8);
+    }
+
+    #[tokio::test]
+    async fn blank_retry_asks_again_and_keeps_the_released_cache_key() {
         use std::sync::{Arc, Mutex};
         use tokio::io::AsyncWriteExt;
 
@@ -2903,14 +3198,14 @@ mod tests {
             &rows[0],
         );
         let expected_first_sha =
-            paid::input_sha256(&expected_messages, Some(CONTEXT_LINE_MAX_TOKENS));
+            paid::input_sha256(&expected_messages, Some(CONTEXT_LINE_KEY_MAX_TOKENS));
 
         let app = tauri::test::mock_app();
         ensure_context_lines(app.handle(), &db, &secrets, "book-blank", None)
             .await
             .unwrap();
 
-        assert_eq!(*seen_max_tokens.lock().unwrap(), vec![120, 512]);
+        assert_eq!(*seen_max_tokens.lock().unwrap(), vec![2_000, 2_000]);
         let (stored_line, stored_sha): (String, String) = db
             .reader()
             .query_row(
@@ -2922,7 +3217,7 @@ mod tests {
         assert_eq!(stored_line, "Elizabeth walking alone at Longbourn");
         assert_eq!(
             stored_sha, expected_first_sha,
-            "cache key must remain keyed on the first attempt's max_tokens=120"
+            "raising the cap must not orphan answers cached under the released one"
         );
 
         // Clearing context_line and rerunning must reuse ai_result_cache with zero provider calls.
@@ -2945,7 +3240,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncated_anthropic_response_retries_with_512_max_tokens() {
+    async fn a_truncated_anthropic_response_is_asked_again() {
         use std::sync::{Arc, Mutex};
         use tokio::io::AsyncWriteExt;
 
@@ -3023,7 +3318,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(*seen_max_tokens.lock().unwrap(), vec![120, 512]);
+        assert_eq!(*seen_max_tokens.lock().unwrap(), vec![2_000, 2_000]);
         let stored: String = db
             .reader()
             .query_row(

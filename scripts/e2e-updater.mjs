@@ -90,8 +90,15 @@ async function attach() {
   }
   fail("the app's frontend never came up");
 }
+// A command's error comes back as a plain object or string, which DevTools
+// reports only as "Uncaught (in promise)". Rethrow it as an Error so the
+// failure says what the app answered.
 const invoke = (devtools, command) =>
-  devtools.evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)})`);
+  devtools.evaluate(
+    `window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}).catch((e) => {
+      throw new Error(${JSON.stringify(command)} + " failed: " + (typeof e === "string" ? e : JSON.stringify(e)));
+    })`,
+  );
 
 // --- install the old version ----------------------------------------------
 endApp();
@@ -117,7 +124,9 @@ console.log("e2e: update_check", JSON.stringify(status));
 expect(status.available === newVersion, `update_check offered ${status.available}, wanted ${newVersion}`);
 expect(status.staged === false, "nothing should be staged before the download");
 
-const staged = await invoke(devtools, "update_download");
+const staged = await invoke(devtools, "update_download").catch((e) => {
+  fail(`${e.message}\nfeed requests so far: ${requests.join(", ") || "none"}`);
+});
 expect(staged === newVersion, `update_download staged ${staged}`);
 const pkg = join(stagingDir, `v${newVersion}.pkg`);
 expect(existsSync(pkg), `staged package ${pkg} is missing`);

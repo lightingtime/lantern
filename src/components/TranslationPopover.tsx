@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { readingAssistReplacementsOf } from "../services/aiHandoff";
+import { attachListenerUnlessCancelled } from "../services/aiStreamListener";
+import type { AiSurface, WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { platform } from "../services/platform";
@@ -16,8 +19,9 @@ import {
 } from "./icons.ts";
 import { useTranslation } from "react-i18next";
 import { usePopoverPosition } from "./use-popover-position";
-import { pushKeyLayer } from "./layer-stack";
+import { useKeyLayer } from "./use-key-layer";
 import { useOutsideDismiss } from "./outside-dismiss";
+import { usePanelTextSelection } from "../hooks/usePanelTextSelection";
 import { aiFailureOf, type AiFailure } from "../utils/aiFailure";
 import AiFailureNotice from "./AiFailureNotice";
 import AiSwitchNote from "./AiSwitchNote";
@@ -52,6 +56,13 @@ interface TranslationPopoverProps {
   onClose: () => void;
   /** The original Chinese behind a swapped (中文替换) passage, for the follow-up. */
   weaveQuote?: string;
+  weaveReplacements?: WeaveReplacement[];
+  /** Set when `text` is the AI's writing, so a follow-up says so. */
+  aiSurface?: AiSurface;
+  /** With `aiSurface`: what that text is about. */
+  aiAbout?: string;
+  /** The marker of the footnote `text` comes from, "" when it has none. */
+  footnote?: string;
   /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
   onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
@@ -62,19 +73,14 @@ interface AiStreamChunk {
   error?: string;
 }
 
-const LANG_NAMES: Record<string, string> = {
-  en: "English",
-  zh: "Chinese",
-  ja: "Japanese",
-  ko: "Korean",
-  es: "Spanish",
-  fr: "French",
-  de: "German",
-  pt: "Portuguese",
-  ru: "Russian",
-  ar: "Arabic",
-  it: "Italian",
-};
+/** The language's name in the language of the app. */
+function languageName(code: string, uiLanguage: string): string {
+  try {
+    return new Intl.DisplayNames([uiLanguage], { type: "language" }).of(code) ?? code;
+  } catch {
+    return code;
+  }
+}
 
 function useStreamingTranslation(
   text: string,
@@ -83,7 +89,8 @@ function useStreamingTranslation(
   bookTitle: string | undefined,
   bookAuthor: string | undefined,
   chapter: string | undefined,
-  cfi: string | undefined
+  cfi: string | undefined,
+  weaveReplacementsJson: string | undefined,
 ) {
   const contentRef = useRef("");
   const [content, setContent] = useState("");
@@ -122,9 +129,8 @@ function useStreamingTranslation(
       requestIdRef.current = requestId;
       setStreamEvent(`ai-translate-chunk-${requestId}`);
 
-      unlistenRef.current = await listen<AiStreamChunk>(
-        `ai-translate-chunk-${requestId}`,
-        (event) => {
+      const listenerReady = await attachListenerUnlessCancelled(
+        listen<AiStreamChunk>(`ai-translate-chunk-${requestId}`, (event) => {
           if (cancelled) return;
           if (event.payload.done) {
             if (event.payload.error) {
@@ -138,13 +144,17 @@ function useStreamingTranslation(
           }
           contentRef.current += event.payload.delta;
           setContent(contentRef.current);
-        }
+        }),
+        () => cancelled,
+        (unlisten) => { unlistenRef.current = unlisten; },
       );
+      if (!listenerReady || cancelled) return;
 
       try {
         await invoke("ai_translate_passage", {
           text,
           context: context || null,
+          weaveReplacements: weaveReplacementsJson ? JSON.parse(weaveReplacementsJson) : null,
           // The command takes a plain string and does not read it; an empty one
           // is the honest spelling of "this passage is not in a book".
           bookId: bookId ?? "",
@@ -182,7 +192,7 @@ function useStreamingTranslation(
       unlistenRef.current?.();
       unlistenRef.current = null;
     };
-  }, [text, context, bookAuthor, bookId, bookTitle, cfi, chapter, attempt]);
+  }, [text, context, bookAuthor, bookId, bookTitle, cfi, chapter, attempt, weaveReplacementsJson]);
 
   return {
     content,
@@ -209,9 +219,13 @@ export default function TranslationPopover({
   cfi,
   onClose,
   weaveQuote,
+  weaveReplacements,
+  aiSurface,
+  aiAbout,
+  footnote,
   onAskFollowUp,
 }: TranslationPopoverProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -221,7 +235,8 @@ export default function TranslationPopover({
   const isTouch = useCoarsePointer();
 
   const { content, contentRef, streaming, failure, languageNotConfigured, targetLang, retry, routeSwitch } =
-    useStreamingTranslation(text, context, bookId, bookTitle, bookAuthor, chapter, cfi);
+    useStreamingTranslation(text, context, bookId, bookTitle, bookAuthor, chapter, cfi,
+      JSON.stringify(readingAssistReplacementsOf({ weaveQuote, weaveReplacements })));
 
   const allDone = !streaming;
   const hasContent = !!content;
@@ -265,10 +280,9 @@ export default function TranslationPopover({
 
   // Desktop floating popover: layer stack owns Escape and outside-dismiss
   // swallows outside taps. On touch, `BottomSheet` owns both.
-  useEffect(() => {
-    if (isTouch) return;
-    return pushKeyLayer({ onEscape: onClose });
-  }, [isTouch, onClose]);
+  useKeyLayer(!isTouch, { onEscape: onClose });
+
+  const { rootRef: bodyRef, selectionProps } = usePanelTextSelection<HTMLDivElement>();
 
   useOutsideDismiss({
     open: !isTouch,
@@ -276,14 +290,14 @@ export default function TranslationPopover({
     onDismiss: onClose,
   });
 
-  const langName = LANG_NAMES[targetLang] || targetLang;
+  const langName = languageName(targetLang, i18n.language);
 
   // Original-text disclosure, not-configured state, and the
   // streaming/loading/error/content switch. Identical markup under either
   // presentation — see the matching comment in `ExplainPopover`.
   const translationBody = (
     <>
-      <div className="relative pt-3 pb-2">
+      <div className="relative pt-3 pb-2" data-ai-surface={aiSurface} data-ai-about={aiSurface && aiAbout}>
         <button
           onClick={() => setExpanded(!expanded)}
           className="absolute top-3 right-0 size-6 flex items-center justify-center rounded hover:bg-bg-muted cursor-pointer touch:size-11"
@@ -345,7 +359,11 @@ export default function TranslationPopover({
             </span>
           </div>
         ) : (
-          <p className="text-body text-text-primary leading-[1.55]">
+          <p
+            data-ai-surface="translation"
+            data-ai-about={text}
+            className="text-body text-text-primary leading-[1.55]"
+          >
             {content}
             {streaming && (
               <Spinner size="sm" className="inline-block ml-0.5 text-text-muted" />
@@ -378,7 +396,7 @@ export default function TranslationPopover({
           <button
             onClick={() => {
               onAskFollowUp(handoffFromStashedSelection(
-                { text, cfi, context, weaveQuote },
+                { text, cfi, context, weaveQuote, weaveReplacements, aiSurface, aiAbout, footnote },
                 "translation",
                 { sentenceContext, priorAnalysis: { kind: "translation", text: contentRef.current } },
               ));
@@ -406,7 +424,7 @@ export default function TranslationPopover({
   // header stays pinned so close is reachable while translation streams in.
   if (isTouch) {
     return (
-      <BottomSheet open onClose={onClose}>
+      <BottomSheet inline open onClose={onClose}>
         <div className="sticky top-0 z-10 flex items-center justify-between bg-accent-bg px-4 py-3 border-b border-border/40">
           <div className="flex items-center gap-2">
             <Languages size={16} className="text-accent-text" />
@@ -426,7 +444,7 @@ export default function TranslationPopover({
           </button>
         </div>
 
-        <div className="px-4 pb-2">{translationBody}</div>
+        <div ref={bodyRef} {...selectionProps} className="px-4 pb-2">{translationBody}</div>
 
         {translationFooter}
       </BottomSheet>
@@ -465,7 +483,7 @@ export default function TranslationPopover({
       </div>
 
       {/* Content */}
-      <div className="px-4 pb-2 max-h-[420px] overflow-auto">{translationBody}</div>
+      <div ref={bodyRef} {...selectionProps} className="px-4 pb-2 max-h-[420px] overflow-auto">{translationBody}</div>
 
       {/* Footer — Save, Ask Follow Up, Copy */}
       {translationFooter}

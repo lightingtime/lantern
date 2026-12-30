@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { readingAssistReplacementsOf } from "../services/aiHandoff";
+import { attachListenerUnlessCancelled } from "../services/aiStreamListener";
+import type { AiSurface, WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   X,
@@ -14,8 +17,9 @@ import {
 } from "./icons.ts";
 import { useTranslation } from "react-i18next";
 import { usePopoverPosition } from "./use-popover-position";
-import { pushKeyLayer } from "./layer-stack";
+import { useKeyLayer } from "./use-key-layer";
 import { useOutsideDismiss } from "./outside-dismiss";
+import { usePanelTextSelection } from "../hooks/usePanelTextSelection";
 import AiMarkdown from "./ai-markdown/AiMarkdown";
 import { aiFailureOf, type AiFailure } from "../utils/aiFailure";
 import { openAiSettings as openMainAiSettings } from "../utils/openAiSettings";
@@ -48,6 +52,13 @@ interface ExplainPopoverProps {
   customAction?: { name: string; prompt: string };
   /** The original Chinese behind a swapped (中文替换) passage, for the follow-up. */
   weaveQuote?: string;
+  weaveReplacements?: WeaveReplacement[];
+  /** Set when `text` is the AI's writing, so a follow-up says so. */
+  aiSurface?: AiSurface;
+  /** With `aiSurface`: what that text is about. */
+  aiAbout?: string;
+  /** The marker of the footnote `text` comes from, "" when it has none. */
+  footnote?: string;
   /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
   onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
@@ -75,6 +86,7 @@ function useExplainStream(
   chapter: string | undefined,
   bookId: string,
   cfi: string | undefined,
+  weaveReplacementsJson: string | undefined,
   customAction?: { name: string; prompt: string },
 ) {
   const contentRef = useRef("");
@@ -147,9 +159,8 @@ function useExplainStream(
       const streamEventName = `${customAction ? "ai-custom-action-chunk" : "ai-lookup-chunk"}-${requestId}`;
       setStreamEvent(streamEventName);
 
-      unlistenRef.current = await listen<AiStreamChunk>(
-        streamEventName,
-        (event) => {
+      const listenerReady = await attachListenerUnlessCancelled(
+        listen<AiStreamChunk>(streamEventName, (event) => {
           if (cancelled) return;
           if (event.payload.done) {
             if (event.payload.error) {
@@ -190,8 +201,11 @@ function useExplainStream(
           }
           contentRef.current += event.payload.delta;
           setContent(contentRef.current);
-        }
+        }),
+        () => cancelled,
+        (unlisten) => { unlistenRef.current = unlisten; },
       );
+      if (!listenerReady || cancelled) return;
 
       try {
         await invoke(customAction ? "ai_custom_action" : "ai_explain", customAction ? {
@@ -199,6 +213,7 @@ function useExplainStream(
           prompt: customAction.prompt,
           text: passage,
           context: surrounding || null,
+          weaveReplacements: weaveReplacementsJson ? JSON.parse(weaveReplacementsJson) : null,
           bookTitle: bookTitle || null,
           bookAuthor: bookAuthor || null,
           chapter: chapter || null,
@@ -207,6 +222,7 @@ function useExplainStream(
         } : {
           passage,
           surrounding: surrounding || null,
+          weaveReplacements: weaveReplacementsJson ? JSON.parse(weaveReplacementsJson) : null,
           bookTitle: bookTitle || null,
           bookAuthor: bookAuthor || null,
           chapter: chapter || null,
@@ -235,7 +251,7 @@ function useExplainStream(
       unlistenRef.current?.();
       unlistenRef.current = null;
     };
-  }, [passage, surrounding, bookAuthor, bookTitle, chapter, bookId, cfi, customAction, attempt]);
+  }, [passage, surrounding, bookAuthor, bookTitle, chapter, bookId, cfi, customAction, attempt, weaveReplacementsJson]);
 
   return {
     content,
@@ -266,6 +282,10 @@ export default function ExplainPopover({
   onClose,
   customAction,
   weaveQuote,
+  weaveReplacements,
+  aiSurface,
+  aiAbout,
+  footnote,
   onAskFollowUp,
 }: ExplainPopoverProps) {
   const { t } = useTranslation();
@@ -331,6 +351,7 @@ export default function ExplainPopover({
     chapter,
     bookId,
     cfi,
+    JSON.stringify(readingAssistReplacementsOf({ weaveQuote, weaveReplacements })),
     customAction,
   );
 
@@ -383,10 +404,9 @@ export default function ExplainPopover({
 
   // Desktop floating popover: layer stack owns Escape and outside-dismiss
   // swallows outside taps. On touch, `BottomSheet` owns both.
-  useEffect(() => {
-    if (isTouch) return;
-    return pushKeyLayer({ onEscape: onClose });
-  }, [isTouch, onClose]);
+  useKeyLayer(!isTouch, { onEscape: onClose });
+
+  const { rootRef: bodyRef, selectionProps } = usePanelTextSelection<HTMLDivElement>();
 
   useOutsideDismiss({
     open: !isTouch,
@@ -400,7 +420,7 @@ export default function ExplainPopover({
   // so this is built once and dropped into whichever wrapper `isTouch` picks.
   const explainBody = (
     <>
-      <div className="border-l-2 border-accent pl-3 pt-3 pb-1">
+      <div className="border-l-2 border-accent pl-3 pt-3 pb-1" data-ai-surface={aiSurface} data-ai-about={aiSurface && aiAbout}>
         <p className="text-caption italic text-text-muted line-clamp-3">{text}</p>
       </div>
 
@@ -463,7 +483,7 @@ export default function ExplainPopover({
           <span className="text-body text-text-muted">{t("explain.thinking")}</span>
         </div>
       ) : (
-        <div className="pt-2.5">
+        <div className="pt-2.5" data-ai-surface="explanation" data-ai-about={text}>
           <AiMarkdown size="compact" streaming={streaming} className="text-body text-text-primary">
             {content}
           </AiMarkdown>
@@ -511,7 +531,7 @@ export default function ExplainPopover({
           <button
             onClick={() => {
               onAskFollowUp(handoffFromStashedSelection(
-                { text, cfi, context: sentence, weaveQuote },
+                { text, cfi, context: sentence, weaveQuote, weaveReplacements, aiSurface, aiAbout, footnote },
                 customAction ? "custom_action" : "explain",
                 { sentenceContext, priorAnalysis: { kind: "explanation", text: contentRef.current } },
               ));
@@ -539,7 +559,7 @@ export default function ExplainPopover({
   // (possibly long, streaming) explanation scrolls underneath it.
   if (isTouch) {
     return (
-      <BottomSheet open onClose={onClose}>
+      <BottomSheet inline open onClose={onClose}>
         <div className="sticky top-0 z-10 flex items-center justify-between bg-accent-bg px-4 py-3 border-b border-border/40">
           <div className="flex items-center gap-2">
             <AiMark size={16} className="text-accent-text" />
@@ -567,7 +587,7 @@ export default function ExplainPopover({
           </div>
         </div>
 
-        <div className="px-4 pb-2">{explainBody}</div>
+        <div ref={bodyRef} {...selectionProps} className="px-4 pb-2">{explainBody}</div>
 
         {explainFooter}
       </BottomSheet>
@@ -614,7 +634,7 @@ export default function ExplainPopover({
       </div>
 
       {/* Content */}
-      <div className="px-4 pb-2 max-h-[360px] overflow-auto">{explainBody}</div>
+      <div ref={bodyRef} {...selectionProps} className="px-4 pb-2 max-h-[360px] overflow-auto">{explainBody}</div>
 
       {/* Footer — Save, Ask Follow Up, Copy */}
       {explainFooter}

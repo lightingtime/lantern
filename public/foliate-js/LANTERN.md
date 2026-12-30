@@ -79,6 +79,12 @@ adds a sibling `[data-weave-en][data-cfi-ignore]` with real English text:
 sibling `[data-weave-en]` so highlights, underlines, search boxes and hit tests
 cover the visible English.
 
+A sentence translation (`[data-sentence-gloss]`) is a block inside the sentence,
+so a range over it also reports that block's box, and a paragraph wholly inside
+the range reports one box around both. Where a range covers a translation,
+`visibleRects` measures the text nodes one by one; otherwise a mark on the
+sentence underlines the translation too.
+
 ## Relocation after a relayout
 
 A relayout of the open section (a font, a gloss) makes the paginator scroll
@@ -86,6 +92,10 @@ back to its anchor, which used to emit `relocate` every time. When that leaves
 the same text on the same page of the same section, `#afterScroll` now emits
 nothing: no reading position is saved again and the reading-behaviour screen is
 not closed and reopened. A relayout that does move the reader still relocates.
+`view.js` passes the paginator's `reason` on in that event, so the reader can
+leave the progress alone when only the layout changed. A page that goes after
+the reader's keyboard selection or focus says `follow`, not `anchor`: that is
+the reader moving.
 
 `#beforeRender` also records `#container-wrap`'s rendered size and cancels any
 pending `#resizeTimeout`, so `ResizeObserver`'s initial mount callback (or a
@@ -377,6 +387,12 @@ elements (`scroll-snap-align: start; scroll-snap-stop: always`) directly inside
   budget) and load the adjacent section when landing on the leading/trailing
   buffer slot; at book start/end the buffer slot omits `scroll-snap-align` and
   clamps back to page 1 / last content page.
+- **One swipe, one chapter**: the system scroller can glide on after the next
+  chapter is placed and put the old chapter's offset into it, which read as a
+  second chapter turn (or a page deep inside a longer chapter). `#goTo` turns
+  native scrolling off while it swaps a section (`data-scroll-snap-holding`),
+  and for one second after that a scroll without a new touch is undone
+  (`#undoStrayScroll`). A touch ends the guard at once.
 - **Programmatic turns & selection safety**: `next()`/`prev()` use native
   `scrollTo({ left, behavior: 'smooth' })`; active non-collapsed `Range`
   selections temporarily set `data-scroll-snap-selecting` (`overflow-x: hidden`)
@@ -464,3 +480,63 @@ layout state, private `#view`/`#container`/`#lastLayout` fields, and
 `search.js` uses the matched range’s node indices to join the first and last
 fragments with all intervening text. Separate nodes can have identical text.
 Covered by `tests/epub-search-excerpt.test.ts`.
+
+## Finishing a turn early
+
+`paginator.js`'s `finishTurn()` lands the page turn in flight on its target
+page at once (slide, cover or curl), and the rest of that turn — a chapter
+still loading, say — runs without animating. The reader calls it when another
+page-turn press arrives mid-animation (`src/components/page-turn-dispatcher.ts`
+via `finishActivePageTurn` in `page-turn-transition.ts`), so quick presses
+each turn a page. The request is cleared when the turn starts and ends; drag
+snap-backs and pinch settles never see it.
+
+## Restoring a finished search
+
+`view.restoreSearch(cfis)` clears the current search marks, then marks the
+given hits again without walking the book. Lantern's search panel keeps a
+finished search while it is closed (closing clears the marks); reopening it on
+the same query calls this instead of `search()`. Each CFI is filed under its
+section through `resolveCFI`, so `#createOverlayer` draws the marks of sections
+that load later, exactly as for a live search. A CFI that does not resolve is
+skipped.
+
+## Turning across a chapter boundary
+
+Upstream turns past a section's last page by sliding into the blank edge page
+and only then loading the next section, so the reader sees an empty page for
+the turn and the load. In `paginator.js`:
+
+- After each section is shown, `createSectionPrefetch` loads the next one.
+  `#goTo` takes that load (`take`) instead of loading again, so the EPUB
+  loader still counts one reference per section; an unused prefetch is
+  unloaded once its load finishes, and nothing is prefetched after `destroy`.
+- A key or tap turn (`#turnPage`) that would land on the edge page returns
+  straight away. `#holdOutgoingView` pins the outgoing view where it is (it
+  becomes absolutely positioned in `#container-wrap`; the iframe is not moved,
+  which would reload it), clipped to the page in view and given an opaque
+  background. The next section loads and lays out underneath, then
+  `#releaseHeldView` turns the pinned page away in the turn style (cover and
+  curl lift it off, slide and light move both pages; `none`, reduced motion
+  and `finishTurn` swap at once).
+- While a new section's document loads (`#sectionLoading`), `#afterScroll`
+  sends no relocate: `#index` still names the old section then.
+
+Finger drags (`snap`), vertical and RTL books, scroll-snap and scrolled mode
+keep upstream's behaviour.
+
+## The page behind a sheet
+
+While a sheet is up on a phone, the reader is scaled down a little
+(`.motion-recede`). The keyboard or a rotation can force a new layout then, and
+`getBoundingClientRect` counts the scale, so `paginator.js` takes the sizes it
+lays out with from `#boxOf`, which takes the scale out again. Only `pageRect`
+and the point of a touch stay as they are on screen: they are compared with
+other places on the screen.
+
+## Marks a tap goes through
+
+`view.js` asks `markAnswersTap(value)`, when the app has set it, before a tap
+counts as a hit on a mark. Lantern answers no for a mark that opens nothing (a
+note, a word on the watchlist, the sentence being read aloud, the flash after a jump), so the tap reaches
+the highlight or the word under it. Tested in `tests/mark-tap-through.test.ts`.

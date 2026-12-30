@@ -3,8 +3,16 @@
 > Shared conventions live in [`AGENTS.md`](AGENTS.md) — read it first. It is the repo-wide guide for every assistant (Claude Code, Codex, others). This file only holds Claude-specific extras.
 >
 > Two things in `AGENTS.md` matter most and are easy to get wrong:
-> - **One clone per machine.** On maple's Mac work in `/Users/OA/Creation/lantern`; other clones there are stale. Cloud sessions work in their own container clone and land by branch + PR.
-> - **Land through the merge queue.** `main` refuses direct pushes: open a PR, then enable auto-merge once its fast checks pass; the queue runs the slow checks and merges.
+> - **One worktree per task.** On maple's Mac never edit code in the main clone; cloud sessions work in their own container clone. Both land by branch + PR.
+> - **Land through the merge queue.** `main` refuses direct pushes: open a PR, then enable auto-merge once its fast checks pass and its review is done; the queue runs the slow checks and merges.
+
+## Working rules
+
+**Before writing code, read the account skill `maple-dev-rules`; if you can't read it, tell the coordinator.** It holds the rules shared by maple's software projects. What follows is specific to this repository.
+
+- **Review:** the ordinary reviewer is the read-only `reviewer` agent (`.claude/agents/reviewer.md`). Save the task brief and `git diff origin/main...HEAD` as two temporary files and pass only their paths.
+- **UI PRs:** screenshot with a fixed window size, data, language and scheme (Playwright in the cloud), run the `ui-check` agent (`.claude/agents/ui-check.md`) on the 2–3 most changed screens, and put mockup, screenshots and the diff table in the PR.
+- Only one thread edits `src/pages/Reader.tsx` at a time. New keys in `src/i18n/en.json` and `zh.json` go in at their alphabetical position.
 
 ## Stack
 
@@ -13,7 +21,7 @@
 - **EPUB rendering:** foliate-js (vendored in `/public/foliate-js/` — edit in place, see its `LANTERN.md`)
 - **i18n:** i18next + react-i18next (`src/i18n/en.json`, `src/i18n/zh.json`)
 - **Icons:** Phosphor, imported only through `src/components/icons.ts` (thin ink lines, one weight; `AiMark` is the assistant's mark, not sparkles)
-- **CI:** GitHub Actions — `ci.yaml` (pushes to `main`, PRs and the merge queue), `queue.yml` (slow Linux/Windows/Android checks, merge queue only; GitHub Mac CI is paused with `MAC_CI_ENABLED` off, daily macOS builds/headless tests run locally in isolated worktrees via `mac-ci-turn`, and real-window UI tests wait for Tart VMs), `release.yml` & `ios-testflight.yml` (tag-triggered cloud builds/signing for all four platforms, unaffected by `MAC_CI_ENABLED`), `release-tag.yml` (one-click release: tags on GitHub, then runs `release.yml`)
+- **CI:** GitHub Actions — `ci.yaml` (pushes to `main`, PRs and the merge queue), `queue.yml` (slow Linux/Windows/Android checks, merge queue only; GitHub Mac CI is paused with `MAC_CI_ENABLED` off, daily macOS builds/headless tests run locally in isolated worktrees via `mac-ci-turn`, and real-window UI tests are run by hand in a Tart VM), `release.yml` & `ios-testflight.yml` (tag-triggered cloud builds/signing for all four platforms, unaffected by `MAC_CI_ENABLED`), `release-tag.yml` (one-click release: tags on GitHub, then runs `release.yml`)
 
 ## Project Layout
 
@@ -57,7 +65,7 @@ docs/
 - `/release` — Bump version, tag, push, wait for CI, publish GitHub release with notes
 - `/feature` — Create, list, or manage feature specs (`docs/features/`) and GitHub issues
 - `/bug` — Report, list, or manage bug reports as GitHub issues
-- `/ship` — Commit, open a PR, wait for the fast checks, hand it to the merge queue (every change goes this way — see `AGENTS.md`)
+- `/ship` — Commit, open a PR, enable auto-merge so the merge queue lands it (every change goes this way — see `AGENTS.md`)
 
 ## Conventions
 
@@ -72,12 +80,5 @@ docs/
   OAuth tokens never sync. Do not add a credential-bearing column, file, or sync event to
   `lantern.db`, and never put a credential in the library sync folder in plaintext.
 - All user-facing strings must use i18n keys — never hardcode English text in components.
-- Font sizes come from the eight-step type scale only (`text-micro` 11, `text-caption` 12, `text-body` 13, `text-callout` 14, `text-subhead` 16, `text-title` 18, `text-headline` 22, `text-display` 26; defined in `src/index.css`). No `text-[Npx]` and no `text-xs`…`text-3xl`; a sentence is never smaller than `text-caption`. `scripts/check-type-scale.mjs` (in `npm run lint`) enforces it; a real exception carries a `type-scale-exempt: <why>` comment. See `docs/impls/type-scale.md`.
-- Settings rows are `SettingsRow` (`settings/SettingsRow.tsx`: title, hint, control; renders `SETTINGS_ROW` from `settings/types.ts`). Two layers: title and one control, then the hint spanning the row — 44px with a title alone, about 62 with a hint, 73px on a phone. On desktop and phone alike consecutive rows group into one rounded block (`.settings-pane .settings-row` in `index.css`), on the settings scope's grounds (`.settings-scope`: light page, deeper blocks; see `docs/design/ui.md#grounds`); a custom row joins by carrying the `settings-row` class; don't hand-draw dividers. The rules, one line each (`docs/impls/settings-redesign.md`):
-  - **S1 Selection is tone, never an outline.** Single choice of 2–5 short options: `Segmented`; more or longer: `Select`; multiple: `Chip`; tabs: `Segmented`. No `border-accent` / `ring-accent` for selection (`scripts/check-settings-selection.mjs`); a colour swatch is the one exception.
-  - **S2 A hint is one line in every language** (desktop: ~36 Chinese / 75 Latin characters), under the title and control, no full stop. Skip it when the title says it; option meanings go in the `Select` options; principles go in `DetailedHint`. `npm run smoke:ci` fails a hint that overflows.
-  - **S3 Three control widths, right-aligned:** switch, stepper, `ROW_CONTROL_WIDTH` (180) for selects and fields. Buttons take their text width. One control per row; one that does not fit stacks under the title (`SettingsRow stacked`).
-  - **S4 Every row lives in a block:** `SettingsGroup` gives an optional small heading and a one-line footnote; ≤ 6 rows a block. Tinted strips (`SettingsNotice`) are for state and warnings only.
-  - **S5 Over 12 rows, split the page into tabs.** No subtitle under a pane's title.
-- Light and dark are scopes, not just the root's `.dark`: a subtree can wear `scheme-light` / `scheme-dark` (the reader's shell does, after its paper). Any variable that differs in the dark sheet goes in `.dark, .scheme-dark` and, at its light value, in `.scheme-light`; component CSS uses `@variant dark`, not `.dark …`; a portal out of a scope carries it with `schemeScopeOf()`. Text is WCAG AA in both sheets: text on an accent/danger fill is `text-on-accent` / `text-on-danger`, accent text is `text-accent-text`, content never takes `text-text-placeholder`. `scripts/check-color-scheme.mjs` (lint) and the `contrast` smoke check (whole app + reader) enforce it. See `docs/impls/color-scheme-scope.md`.
+- **UI rules** (type scale, settings rows, light/dark scopes) are in [`.claude/rules/ui.md`](.claude/rules/ui.md). Claude Code loads it when it reads frontend files; read it before changing anything a reader sees.
 - AI streaming uses per-request event channels via Tauri event emitter.

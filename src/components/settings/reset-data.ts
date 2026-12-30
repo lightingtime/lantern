@@ -11,9 +11,38 @@ export function isResetConfirmed(typed: string): boolean {
   return typed.trim() === RESET_CONFIRMATION_WORD;
 }
 
+export type ResetSyncChannels = "icloud" | "webdav" | "both";
+
+/** What has not reached the drive. `known: false` when that could not be told. */
+export interface ResetUnsent {
+  known: boolean;
+  books: number;
+  changes: boolean;
+}
+
 export interface ResetDataSummary {
   bookCount: number;
-  syncEnabled: boolean;
+  /** Which sync is on, so which copy stays; null with sync off. */
+  sync: ResetSyncChannels | null;
+  /** Null unless the device syncs through a cloud drive alone. */
+  unsent: ResetUnsent | null;
+}
+
+/** The first step's note on sync, or null with sync off. */
+export function resetSyncNote({ sync, unsent }: ResetDataSummary) {
+  if (sync === null) return null;
+  if (sync === "icloud") return { key: "settings.reset.syncNote", count: 0 } as const;
+  if (sync === "both") return { key: "settings.reset.syncNoteBoth", count: 0 } as const;
+  if (!unsent?.known) return { key: "settings.reset.syncNoteDriveUnknown", count: 0 } as const;
+  const { books: count, changes } = unsent;
+  if (count > 0) {
+    return changes
+      ? { key: "settings.reset.syncNoteDriveUnsentAll", count } as const
+      : { key: "settings.reset.syncNoteDriveUnsentBooks", count } as const;
+  }
+  return changes
+    ? { key: "settings.reset.syncNoteDriveUnsentChanges", count: 0 } as const
+    : { key: "settings.reset.syncNoteDrive", count: 0 } as const;
 }
 
 export type ResetStep = "closed" | "explain" | "confirm" | "resetting";

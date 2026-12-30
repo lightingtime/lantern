@@ -2,61 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  canApplyXrayLoad,
-  canReuseXrayCache,
   classifyXrayLoadError,
   didXrayNavigationSucceed,
-  isEmptyXrayResult,
-  setBoundedCacheEntry,
+  isAtOrPastXrayOrigin,
+  mayNamePerson,
+  openXrayStep,
+  pickedName,
   shouldContinueXrayIndexBuildingPoll,
-  shouldOfferXrayUpdate,
   XRAY_INDEX_BUILDING_POLL_MAX_ATTEMPTS,
-  xrayCacheKey,
+  xrayAbout,
+  xrayStepName,
+  type XrayStep,
 } from "../src/components/xray-card.ts";
-
-test("only the latest load generation may update the card", () => {
-  const firstNetworkLoad = 1;
-  const laterCacheHit = 2;
-  assert.equal(canApplyXrayLoad(laterCacheHit, firstNetworkLoad), false);
-  assert.equal(canApplyXrayLoad(laterCacheHit, laterCacheHit), true);
-});
 
 test("navigation closes only after an explicit success acknowledgement", () => {
   assert.equal(didXrayNavigationSucceed(true), true);
   assert.equal(didXrayNavigationSucceed(false), false);
   assert.equal(didXrayNavigationSucceed(undefined), false);
-});
-
-test("safe cards offer an update only after reading progress advances", () => {
-  assert.equal(shouldOfferXrayUpdate({ scope: "safe", progress: 34 }, 35), true);
-  assert.equal(shouldOfferXrayUpdate({ scope: "safe", progress: 34 }, 34), false);
-  assert.equal(shouldOfferXrayUpdate({ scope: "wholeBook", progress: 34 }, 80), false);
-});
-
-test("whole-book cache keys cannot collide by casing or whitespace", () => {
-  assert.equal(xrayCacheKey("book", " Genly Ai "), xrayCacheKey("book", "genly ai"));
-  assert.notEqual(xrayCacheKey("book-a", "genly"), xrayCacheKey("book-b", "genly"));
-});
-
-test("safe cache reuse requires the same exact reading boundary", () => {
-  assert.equal(canReuseXrayCache("epubcfi(/6/8)", "epubcfi(/6/8)"), true);
-  assert.equal(canReuseXrayCache("epubcfi(/6/8)", "epubcfi(/6/4)"), false);
-  assert.equal(canReuseXrayCache("textloc:v2:800:810", "textloc:v2:200:210"), false);
-});
-
-test("an unknown result with an explanation is not a blank protocol result", () => {
-  const base = { kind: "unknown" as const, facts: [], relations: [], relationPaths: [] };
-  assert.equal(isEmptyXrayResult({ ...base, summary: "" }), true);
-  assert.equal(isEmptyXrayResult({ ...base, summary: "Not enough read context." }), false);
-});
-
-test("the safe cache evicts the oldest entry once it exceeds its bound", () => {
-  const cache = new Map<string, number>();
-  setBoundedCacheEntry(cache, "a", 1, 2);
-  setBoundedCacheEntry(cache, "b", 2, 2);
-  setBoundedCacheEntry(cache, "c", 3, 2);
-  assert.deepEqual([...cache.keys()], ["b", "c"]);
-  assert.equal(cache.size, 2);
 });
 
 test("any AI provider/credential failure is classified distinctly from a generic failure, and carries its code through", () => {
@@ -73,7 +35,7 @@ test("any AI provider/credential failure is classified distinctly from a generic
   }
 });
 
-test("index lifecycle errors from ai_xray each get their own presentation, not the generic one", () => {
+test("index lifecycle errors from the card's commands each get their own presentation, not the generic one", () => {
   assert.equal(classifyXrayLoadError("XRAY_INDEX_BUILDING").kind, "indexBuilding");
   assert.equal(classifyXrayLoadError("XRAY_INDEX_FAILED").kind, "indexFailed");
   assert.equal(classifyXrayLoadError("XRAY_INDEX_UNSUPPORTED").kind, "indexUnsupported");
@@ -100,30 +62,74 @@ test("the index-building auto-retry loop stops the moment the classification cha
   assert.equal(shouldContinueXrayIndexBuildingPoll(null, 0), false);
 });
 
-test("re-inserting an existing key refreshes its recency instead of duplicating it", () => {
-  const cache = new Map<string, number>();
-  setBoundedCacheEntry(cache, "a", 1, 2);
-  setBoundedCacheEntry(cache, "b", 2, 2);
-  setBoundedCacheEntry(cache, "a", 1, 2);
-  setBoundedCacheEntry(cache, "c", 3, 2);
-  // "a" was most-recently touched, so "b" (now the oldest) is evicted, not "a".
-  assert.deepEqual([...cache.keys()], ["a", "c"]);
+test("opening a name adds a step in the scope of the card it was opened from", () => {
+  const safe: XrayStep[] = [{ entity: "Wickham", wholeBook: false, title: "Mr. Wickham" }];
+  assert.deepEqual(openXrayStep(safe, " Mr. Darcy ").at(-1), { entity: "Mr. Darcy", wholeBook: false });
+  const whole: XrayStep[] = [{ entity: "Wickham", wholeBook: true, title: "Mr. Wickham" }];
+  assert.equal(openXrayStep(whole, "Mr. Darcy").at(-1)?.wholeBook, true);
 });
 
-test("xrayCacheKey separates spoiler-guarded and whole-book entries for the same entity", () => {
-  assert.notEqual(
-    xrayCacheKey("book", "Santiago", true),
-    xrayCacheKey("book", "Santiago", false),
-  );
-  assert.equal(
-    xrayCacheKey("book", " Santiago ", false),
-    xrayCacheKey("book", "santiago", false),
-  );
+test("the person on screen, or an empty name, opens nothing", () => {
+  const trail: XrayStep[] = [{ entity: "Darcy", wholeBook: false, title: "Mr. Darcy" }];
+  assert.equal(openXrayStep(trail, "Mr. Darcy"), trail);
+  assert.equal(openXrayStep(trail, "  "), trail);
+  assert.equal(openXrayStep([], "Mr. Darcy").length, 0);
 });
 
-test("canReuseXrayCache rejects a safe cached card once spoiler guard is turned off", () => {
-  assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "safe", true), true);
-  assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "safe", false), false);
-  assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "wholeBook", false), true);
-  assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "wholeBook", true), false);
+test("a very long name stays within what the request accepts, without splitting a character", () => {
+  const trail: XrayStep[] = [{ entity: "Darcy", wholeBook: false }];
+  assert.equal(openXrayStep(trail, "\u{20000}".repeat(300)).at(-1)?.entity, "\u{20000}".repeat(256));
+});
+
+test("a step is named by its card, and by what was asked for until there is one", () => {
+  assert.equal(xrayStepName({ entity: "Darcy", wholeBook: false }), "Darcy");
+  assert.equal(xrayStepName({ entity: "Mr. Dashwood (10)", wholeBook: false }), "Mr. Dashwood");
+  assert.equal(xrayStepName({ entity: "Darcy", wholeBook: false, title: "Mr. Darcy" }), "Mr. Darcy");
+});
+
+test("a sentence picked from the card says who it is about, by which people, and up to where", () => {
+  const trail: XrayStep[] = ["A", "B", "C", "D", "Emilia"].map((entity) => ({ entity, wholeBook: false }));
+  trail[4] = { ...trail[4], title: "Emilia, Iago's wife" };
+  assert.equal(xrayAbout(trail, "Read so far: 34%", "Relationships: Iago"), "B › C › D › Emilia, Iago's wife · Relationships: Iago · Read so far: 34%");
+  assert.equal(xrayAbout([], "Whole book"), "Whole book");
+  // However long the names, the whole line fits what a quote may carry.
+  const long = trail.map((step) => ({ ...step, title: "x".repeat(160) }));
+  const line = xrayAbout(long, "Whole book", "y".repeat(320));
+  assert.ok(line.length <= 600 && line.endsWith(" · Whole book"), line);
+});
+
+test("an order that cannot be told counts as having jumped back", () => {
+  assert.equal(isAtOrPastXrayOrigin("a", "b", () => null), false);
+  assert.equal(isAtOrPastXrayOrigin("a", "a", () => null), true);
+});
+
+test("turning back one page counts, though that page ends where the card's page begins", () => {
+  const starts: Record<string, number> = { "page 10": 100, "page 11": 200, "page 12": 300 };
+  const startToEnd = (origin: string, page: string) => starts[origin] - (starts[page] + 100);
+  assert.equal(isAtOrPastXrayOrigin("page 11", "page 10", startToEnd), false);
+  assert.equal(isAtOrPastXrayOrigin("page 11", "page 11", startToEnd), true);
+  assert.equal(isAtOrPastXrayOrigin("page 11", "page 12", startToEnd), true);
+});
+
+test("a name or a term can have a card, a clause or a sentence cannot", () => {
+  for (const name of ["Mara", "Captain Odell", "Mr. Wren", "J. R. Marsh", "the old keeper", "“Mara Ellery,”", "玛拉", "奥德尔船长", "让-皮埃尔·马尔尚",
+    "Captain\n  Odell", "亚历山大·谢尔盖耶维奇·普希金", "阿历克赛·费多罗维奇·卡拉马佐夫", "Prof. Marsh", "Capt. Odell", "Messrs. Wren", "Tobias Wren, Jr.", "Ines Marsh, M.D."]) {
+    assert.equal(mayNamePerson(name), true, name);
+  }
+  for (const text of ["", "…", "Captain Odell has never met me", "He laughed. Mara", "said Mara, and went", "船长把海图仔细折好放在桌上", "玛拉笑了，没有说话"]) {
+    assert.equal(mayNamePerson(text), false, text);
+  }
+});
+
+test("a name picked in speech is looked up without its punctuation", () => {
+  for (const [picked, name] of [
+    ["“Bingley.”", "Bingley"],
+    ["Mr.\n Darcy,", "Mr. Darcy"],
+    ["Darcy’s", "Darcy’s"],
+    ["「孙悟空」", "孙悟空"],
+    ["“J. P.”", "J. P."],
+    ["Sammy Jr.,", "Sammy Jr."],
+    ["Charlotte!—", "Charlotte"],
+    ["…", "…"],
+  ]) assert.equal(pickedName(picked), name);
 });

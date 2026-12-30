@@ -15,6 +15,7 @@ import {
 } from "./reader-settings";
 import { openSurface } from "./book-open-card-view";
 import BookOpenCard from "./BookOpenCard";
+import { useSettingsPresence } from "../hooks/useSettingsPresence";
 import Toast from "./ui/Toast";
 
 /** Same `settings` table key the Settings → Reading row reads and writes —
@@ -56,6 +57,8 @@ export default function BookOpenGateProvider({ children }: { children: ReactNode
   // A ref, not state: which books got their ✕ pressed this session gates
   // *future* clicks, it never needs to repaint anything on its own account.
   const sessionDismissedRef = useRef<Set<string>>(new Set());
+  // The card never covers Settings: it waits, and comes up when that closes.
+  const settingsOpen = useSettingsPresence().open;
   const [cardState, setCardState] = useState<CardState | null>(null);
   // Just "is the toast up": which book the reader was opening when they turned
   // the feature off says nothing the toast's copy needs.
@@ -131,7 +134,7 @@ export default function BookOpenGateProvider({ children }: { children: ReactNode
   return (
     <GateContext.Provider value={value}>
       {children}
-      <Presence>{cardState ? (
+      <Presence>{cardState && !settingsOpen ? (
         <BookOpenCard
           book={cardState.book}
           onClose={closeCard}

@@ -1,7 +1,7 @@
 use futures::StreamExt;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use tauri::{AppHandle, Runtime};
 
@@ -155,6 +155,57 @@ fn continuing_request_body_for(
     body
 }
 
+fn is_opencode_go(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("opencode.ai"))
+            && (url.path() == "/zen/go" || url.path().starts_with("/zen/go/"))
+    })
+}
+
+fn opencode_go_client() -> &'static reqwest::Client {
+    use std::time::Duration;
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        // reqwest forwards custom headers on redirects, even across hosts.
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30));
+        #[cfg(test)]
+        let builder = builder
+            .no_proxy()
+            .resolve("opencode.ai", ([127, 0, 0, 1], 0).into());
+        builder.build().expect("build OpenCode Go HTTP client")
+    })
+}
+
+fn chat_request(
+    base_url: &str,
+    endpoint: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+) -> reqwest::RequestBuilder {
+    let go = is_opencode_go(base_url);
+    let client = if go {
+        opencode_go_client()
+    } else {
+        crate::ai::http_client()
+    };
+    let mut request = client.post(endpoint).json(body);
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    if go {
+        // OpenCode Go rejects inference without a session ID. Reuse it until the app exits.
+        static SESSION: OnceLock<String> = OnceLock::new();
+        let session = SESSION.get_or_init(|| uuid::Uuid::new_v4().to_string());
+        request = request.header("x-opencode-session", session);
+    }
+    request
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_chat<R: Runtime>(
     app: &AppHandle<R>,
@@ -171,7 +222,6 @@ pub async fn stream_chat<R: Runtime>(
     emitted: Arc<AtomicBool>,
     usage: Arc<Mutex<Option<serde_json::Value>>>,
 ) -> AppResult<()> {
-    let client = crate::ai::http_client();
     let url = crate::ai::compat_endpoint(base_url, "chat/completions");
 
     // "OpenAI-compatible" covers everything from OpenAI itself to a local
@@ -222,29 +272,7 @@ pub async fn stream_chat<R: Runtime>(
             }
         }
 
-        let mut request = client
-            .post(prefix_endpoint.unwrap_or(url.as_str()))
-            .json(&body);
-        if !api_key.is_empty() {
-            request = request.bearer_auth(api_key);
-        }
-        // OpenCode's Go gateway refuses an inference call that carries no
-        // x-opencode-session header (400 MissingSessionID). The value only
-        // has to stay put for one app run, so one id is enough.
-        if let Ok(gateway) = reqwest::Url::parse(base_url) {
-            let host = gateway
-                .host_str()
-                .unwrap_or_default()
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            let is_go = (host == "opencode.ai" || host.ends_with(".opencode.ai"))
-                && gateway.path().contains("/zen/go/");
-            if is_go {
-                static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-                let session = SESSION.get_or_init(|| uuid::Uuid::new_v4().to_string());
-                request = request.header("x-opencode-session", session);
-            }
-        }
+        let request = chat_request(base_url, prefix_endpoint.unwrap_or(&url), api_key, &body);
 
         let response = tokio::time::timeout(crate::ai::FIRST_BYTE_TIMEOUT, request.send())
             .await
@@ -300,7 +328,7 @@ pub async fn stream_chat<R: Runtime>(
         let bytes = tokio::time::timeout(crate::ai::STREAM_IDLE_TIMEOUT, response.bytes())
             .await
             .map_err(|_| AppError::Ai("AI_STREAM_IDLE_TIMEOUT".to_string()))?
-            .map_err(|error| AppError::Ai(format!("AI_STREAM_INTERRUPTED: {error}")))?;
+            .map_err(crate::ai::stream_interrupted)?;
         let payload: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
             AppError::Ai("AI_STREAM_PROTOCOL_ERROR: invalid JSON response".to_string())
         })?;
@@ -315,7 +343,7 @@ pub async fn stream_chat<R: Runtime>(
         .await
         .map_err(|_| AppError::Ai("AI_STREAM_IDLE_TIMEOUT".to_string()))?
     {
-        let chunk = chunk.map_err(|e| AppError::Ai(format!("AI_STREAM_INTERRUPTED: {e}")))?;
+        let chunk = chunk.map_err(crate::ai::stream_interrupted)?;
         for data in decoder.push(&chunk)? {
             if process_data(app, event_name, &data, &emitted, &usage, &mut state)? {
                 return Ok(());
@@ -357,11 +385,10 @@ fn chat_content(value: &serde_json::Value) -> String {
 }
 
 fn validate_chat_completion(state: &ChatStreamState) -> AppResult<()> {
-    if matches!(
-        state.finish_reason.as_deref(),
-        Some("length") | Some("content_filter")
-    ) {
-        return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string()));
+    match state.finish_reason.as_deref() {
+        Some("length") => return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string())),
+        Some("content_filter") => return Err(crate::ai::content_refused()),
+        _ => {}
     }
     if state.saw_text {
         return Ok(());
@@ -603,6 +630,127 @@ fn process_data<R: Runtime>(
 mod tests {
     use super::*;
     use crate::ai::continuation::{ASSISTANT_PREFIX, CONTINUE_INSTRUCTION};
+
+    #[test]
+    fn opencode_go_requires_the_exact_host_and_path_segments() {
+        for base in [
+            "https://opencode.ai/zen/go",
+            "https://OpenCode.AI/zen/go/",
+            "https://opencode.ai:8443/zen/go/v1",
+            "https://opencode.ai/zen/go?region=us",
+        ] {
+            assert!(is_opencode_go(base), "{base}");
+        }
+        for base in [
+            "https://opencode.ai/zen/",
+            "https://opencode.ai/zen/gopher",
+            "https://opencode.ai/zen/Go",
+            "https://opencode.ai/proxy/zen/go/",
+            "https://opencode.ai/zen/?next=/zen/go",
+            "https://example.com/zen/go",
+            "https://evil-opencode.ai/zen/go",
+            "https://opencode.ai.example.com/zen/go",
+            "https://api.opencode.ai/zen/go",
+            "opencode.ai/zen/go",
+        ] {
+            assert!(!is_opencode_go(base), "{base}");
+        }
+    }
+
+    #[test]
+    fn only_opencode_go_requests_share_a_process_session() {
+        let build = |base: &str| {
+            let endpoint = crate::ai::compat_endpoint(base, "chat/completions");
+            chat_request(base, &endpoint, "", &serde_json::json!({}))
+                .build()
+                .unwrap()
+        };
+        let first = build("https://opencode.ai/zen/go");
+        let session = &first.headers()["x-opencode-session"];
+        assert!(uuid::Uuid::try_parse(session.to_str().unwrap()).is_ok());
+        let next = build("https://OpenCode.AI:8443/zen/go/v1/");
+        assert_eq!(next.headers()["x-opencode-session"], *session);
+        for base in [
+            "https://opencode.ai/zen/",
+            "https://evil-opencode.ai/zen/go",
+        ] {
+            assert!(!build(base).headers().contains_key("x-opencode-session"));
+        }
+    }
+
+    async fn capture_post(
+        listener: &tokio::net::TcpListener,
+        request: reqwest::RequestBuilder,
+        response: &str,
+    ) -> (Vec<u8>, reqwest::StatusCode) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                assert_ne!(reader.read_until(b'\n', &mut bytes).await.unwrap(), 0);
+            }
+            // All fixtures send the two-byte JSON object {}.
+            let offset = bytes.len();
+            bytes.resize(offset + 2, 0);
+            reader.read_exact(&mut bytes[offset..]).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            bytes
+        };
+        let (bytes, reply) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(serve, request.send())
+        })
+        .await
+        .unwrap();
+        (bytes, reply.unwrap().status())
+    }
+
+    async fn assert_go_stops_at_redirect(location: impl FnOnce(std::net::SocketAddr) -> String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://opencode.ai:{}/zen/go", addr.port());
+        let endpoint = crate::ai::compat_endpoint(&base, "chat/completions");
+        let request = chat_request(&base, &endpoint, "", &serde_json::json!({}));
+        let location = location(addr);
+        let response = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let (bytes, status) = capture_post(&listener, request, &response).await;
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .contains("x-opencode-session: "));
+        assert_eq!(status, reqwest::StatusCode::TEMPORARY_REDIRECT);
+    }
+
+    #[tokio::test]
+    async fn go_does_not_follow_redirects_to_non_go_paths() {
+        assert_go_stops_at_redirect(|_| "/zen/v1/chat/completions".into()).await;
+    }
+
+    #[tokio::test]
+    async fn go_does_not_follow_redirects_to_another_host() {
+        assert_go_stops_at_redirect(|addr| format!("http://{addr}/other")).await;
+    }
+
+    #[tokio::test]
+    async fn authenticated_non_go_post_preserves_original_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/zen", listener.local_addr().unwrap());
+        let endpoint = crate::ai::compat_endpoint(&base, "chat/completions");
+        let body = serde_json::json!({});
+        let original = crate::ai::http_client()
+            .post(&endpoint)
+            .json(&body)
+            .bearer_auth("placeholder");
+        let current = chat_request(&base, &endpoint, "placeholder", &body);
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (expected, _) = capture_post(&listener, original, ok).await;
+        let (actual, _) = capture_post(&listener, current, ok).await;
+        assert_eq!(actual, expected);
+    }
 
     fn message(role: &str, content: &str) -> ChatMessage {
         ChatMessage {

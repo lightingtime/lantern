@@ -703,3 +703,67 @@ fn there_is_nothing_to_lose_on_a_device_that_has_read_nothing() {
     assert_eq!(preview.manual_words, 0);
     assert_eq!(preview.vocab_words, 0);
 }
+
+/// Coverage runs on the shared job queue: a second request for a book that is
+/// still queued is folded into the first, and the finished row is announced
+/// once and no longer says "running".
+#[test]
+fn computation_runs_through_the_job_queue_once_per_queued_book() {
+    use crate::background_jobs::{BackgroundJobs, JobKind, Priority};
+    use tauri::{Listener, Manager};
+
+    let (_directory, db) = test_db();
+    insert_book(&db, "queued-book", "Queued", 0);
+    let jobs = BackgroundJobs::new(1);
+    let app = tauri::test::mock_app();
+    assert!(app.manage(jobs.clone()));
+    let finished = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let counted = std::sync::Arc::clone(&finished);
+    app.listen(event_name("queued-book"), move |_| {
+        *counted.lock().unwrap() += 1;
+    });
+
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    jobs.submit(JobKind::Index, "blocker", Priority::Waiting, move || {
+        started_tx.send(()).unwrap();
+        let _ = hold.recv();
+    });
+    started.recv().unwrap();
+    mark_running(&db, "queued-book").unwrap();
+    spawn_computation(app.handle().clone(), db.clone(), "queued-book".to_string());
+    spawn_computation(app.handle().clone(), db.clone(), "queued-book".to_string());
+    assert_eq!(jobs.queued(), 1, "the second request folds into the first");
+    release.send(()).unwrap();
+    jobs.wait_idle();
+
+    assert_eq!(*finished.lock().unwrap(), 1);
+    let row = load(&db, "queued-book").unwrap();
+    assert_ne!(row.status, CoverageStatus::Running);
+}
+
+/// A computation lost while queued (quit, kill, panic) leaves its row
+/// `'running'`; launch queues it again and the row finishes.
+#[test]
+fn launch_resumes_coverage_left_running() {
+    use crate::background_jobs::BackgroundJobs;
+    use tauri::Manager;
+
+    let (_directory, db) = test_db();
+    insert_book(&db, "left-running", "Left", 0);
+    mark_running(&db, "left-running").unwrap();
+    assert_eq!(interrupted_book_ids(&db).unwrap(), ["left-running"]);
+
+    let jobs = BackgroundJobs::new(1);
+    let app = tauri::test::mock_app();
+    assert!(app.manage(db.clone()));
+    assert!(app.manage(jobs.clone()));
+    resume_interrupted_book_coverage(app.handle().clone());
+    jobs.wait_idle();
+
+    assert_ne!(
+        load(&db, "left-running").unwrap().status,
+        CoverageStatus::Running
+    );
+    assert!(interrupted_book_ids(&db).unwrap().is_empty());
+}

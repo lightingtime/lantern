@@ -1,3 +1,5 @@
+import { AlertCircle, BookOpen } from "../../components/icons";
+import type { CardChip } from "./answer-fold";
 import { useTranslation } from "react-i18next";
 
 /**
@@ -9,15 +11,40 @@ import { useTranslation } from "react-i18next";
  */
 export default function ReaderBookmarkEar({
   holds,
+  chip,
   writing,
   onOpen,
 }: {
   holds: "conversation" | "cards";
+  chip?: CardChip;
   writing: boolean;
   onOpen: () => void;
 }) {
   const { t } = useTranslation();
   const label = holds === "cards" ? t("reader.side.foldedCards") : t("reader.side.answerWaiting");
+  if (chip) {
+    const status = chip === "pending" ? t("ai.thinking")
+      : chip === "ready" ? t("indexManager.stateShort.ready") : t("indexManager.stateShort.failed");
+    const Icon = chip === "failed" ? AlertCircle : BookOpen;
+    return (
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-label={`${label} · ${status}`}
+        aria-live="polite"
+        title={label}
+        className="motion-pop absolute bottom-4 right-4 z-(--layer-float) flex h-9 cursor-pointer items-center gap-2 rounded-full border border-border bg-bg-surface px-3 shadow-popover transition-colors hover:bg-bg-muted"
+      >
+        <Icon size={16} aria-hidden />
+        <span
+          aria-hidden
+          className={chip === "pending"
+            ? "size-2 animate-pulse rounded-full border border-accent motion-reduce:animate-none"
+            : chip === "ready" ? "size-2 rounded-full bg-accent" : "hidden"}
+        />
+      </button>
+    );
+  }
   return (
     <button
       type="button"

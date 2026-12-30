@@ -25,7 +25,7 @@ import {
 const SAMPLE_LABELS = {
   openInNewWindow: "Open in New Window",
   viewDetails: "About this book",
-  prepareWholeBook: "Prepare whole book",
+  prepareBook: "Prepare this book",
   arrange: "Arrange Books",
   currentlyReading: "Currently Reading",
   markFinished: "Mark as Finished",
@@ -89,7 +89,7 @@ test("buildBookContextMenuNodes constructs status transitions, collections subme
       { id: "c-2", name: "Philosophy" },
     ],
     activeCollectionId: "c-1",
-    hasPrepareWholeBook: true,
+    prepareRows: [[{ id: "prepare:pause", label: "Pause" }], [{ id: "prepare:all", label: "Whole book", hint: "1–364" }]],
     hasArrange: true,
     hasEmbeddingIndex: false,
     labels: SAMPLE_LABELS,
@@ -101,8 +101,15 @@ test("buildBookContextMenuNodes constructs status transitions, collections subme
   assert.equal(nodes[0].title, "Currently Reading");
   assert.deepEqual(
     nodes[0].children?.map((c) => c.id),
-    [BOOK_MENU_ACTION.VIEW_DETAILS, BOOK_MENU_ACTION.PREPARE_WHOLE_BOOK, BOOK_MENU_ACTION.ARRANGE],
+    [BOOK_MENU_ACTION.VIEW_DETAILS, "prepare", BOOK_MENU_ACTION.ARRANGE],
   );
+
+  const prepare = nodes[0].children?.[1];
+  assert.equal(prepare?.inline, undefined, "a submenu, not more lines in the menu");
+  assert.deepEqual(prepare?.children?.map((group) => [group.inline, group.children]), [
+    [true, [{ id: "prepare:pause", title: "Pause", subtitle: undefined }]],
+    [true, [{ id: "prepare:all", title: "Whole book", subtitle: "1–364" }]],
+  ]);
 
   // Reading book offers only Finished and Unread transitions.
   assert.deepEqual(
@@ -166,7 +173,7 @@ test("dispatchBookContextMenuAction handles collection add, new collection text 
   const handlers = {
     onClose: () => events.push("close"),
     onViewDetails: () => events.push("details"),
-    onPrepareWholeBook: () => events.push("prepare"),
+    onPrepareRow: (id: string) => { events.push(id); },
     onArrange: () => events.push("arrange"),
     onMarkReading: () => { events.push("reading"); },
     onMarkFinished: () => { events.push("finished"); },
@@ -186,6 +193,7 @@ test("dispatchBookContextMenuAction handles collection add, new collection text 
   await dispatchBookContextMenuAction(BOOK_MENU_ACTION.COLLECTION_NEW, handlers);
   await dispatchBookContextMenuAction(BOOK_MENU_ACTION.DELETE, handlers);
   await dispatchBookContextMenuAction(BOOK_MENU_ACTION.ARRANGE, handlers);
+  await dispatchBookContextMenuAction("prepare:130-149", handlers);
   await dispatchBookContextMenuAction(BOOK_MENU_ACTION.MARK_FINISHED, handlers);
   await dispatchBookContextMenuAction(null, handlers);
 
@@ -195,6 +203,7 @@ test("dispatchBookContextMenuAction handles collection add, new collection text 
     "close",
     "delete",
     "arrange",
+    "prepare:130-149",
     "finished",
     "close",
   ]);

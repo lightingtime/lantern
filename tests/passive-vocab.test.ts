@@ -598,6 +598,31 @@ test("a gloss that already clears its neighbour is not moved", () => {
   assert.deepEqual(shifts, [0, 0]);
 });
 
+const onLine = (left: number, right: number, column?: { left: number; right: number }) => ({ left, right, top: 10, bottom: 24, column });
+
+test("a gloss stays inside its text column", () => {
+  const column = { left: 100, right: 500 };
+  assert.deepEqual(passiveVocabGlossShifts([onLine(80, 160, column)]), [20]);
+  assert.deepEqual(passiveVocabGlossShifts([onLine(450, 530, column)]), [-30]);
+  assert.deepEqual(passiveVocabGlossShifts([onLine(200, 280, column)]), [0]);
+  // Wider than the column: no side is better than the other.
+  assert.deepEqual(passiveVocabGlossShifts([onLine(80, 160, { left: 100, right: 150 })]), [0]);
+});
+
+test("a gloss held back at the right edge moves its neighbour with it", () => {
+  const column = { left: 100, right: 500 };
+  const shifts = passiveVocabGlossShifts([onLine(380, 445, column), onLine(440, 520, column)]);
+  assert.deepEqual(shifts, [-29, -20]);
+});
+
+test("the edge of one column does not hold back the next", () => {
+  const shifts = passiveVocabGlossShifts([
+    onLine(450, 520, { left: 100, right: 500 }),
+    onLine(530, 600, { left: 550, right: 900 }),
+  ]);
+  assert.deepEqual(shifts, [-20, 20]);
+});
+
 // A fake DOM, or a document being torn down, reports rects with missing
 // coordinates. Centred-and-overlapping is a cosmetic flaw; NaN in a transform
 // is a gloss that vanishes.

@@ -82,8 +82,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 4.2.2
-        CFBundleVersion: "4.2.2"
+        CFBundleShortVersionString: 4.4.1
+        CFBundleVersion: "4.4.1"
         # HTTPS to the user's AI provider is the only encryption, which is
         # exempt; without this key every TestFlight build waits on a manual
         # export-compliance answer in App Store Connect.

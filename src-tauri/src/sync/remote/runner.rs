@@ -122,6 +122,9 @@ enum Command {
     SyncNow,
     /// Like `SyncNow`, and answer when that pass has ended.
     SyncNowWait(oneshot::Sender<PassOutcome>),
+    /// The same for a caller that is not the reader: no pass is made before
+    /// the time a failure (or the drive's `Retry-After`) set.
+    SyncIfHealthyWait(oneshot::Sender<PassOutcome>),
     Foreground(bool),
     UploadBooks(bool),
     TakeOverOwnFiles,
@@ -159,6 +162,16 @@ impl RemoteSyncClient {
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Command::SyncNowWait(reply))
+            .map_err(|_| "REMOTE_NOT_RUNNING".to_string())?;
+        answer.await.map_err(|_| "REMOTE_NOT_RUNNING".to_string())?
+    }
+
+    /// As [`Self::sync_now_wait`], but while passes fail it answers at once
+    /// with an error and leaves the next try to the backoff.
+    pub async fn sync_if_healthy_wait(&self) -> PassOutcome {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Command::SyncIfHealthyWait(reply))
             .map_err(|_| "REMOTE_NOT_RUNNING".to_string())?;
         answer.await.map_err(|_| "REMOTE_NOT_RUNNING".to_string())?
     }
@@ -288,6 +301,12 @@ impl RemoteSyncHandle {
         // The task ends at its next wait; no need to block on it.
         drop(self.task);
     }
+
+    /// Stop now, inside a pass under way too. As safe as the app being
+    /// killed there, which the transfer allows for.
+    pub fn abort(self) {
+        self.task.abort();
+    }
 }
 
 /// Start the task on `runtime`. `after_pass` runs after every pass that
@@ -348,6 +367,15 @@ async fn run<S: RemoteStore>(
                         transfer.list_everything_next_pass();
                         waiters.push(reply);
                         due = Some(now);
+                    }
+                    Some(Command::SyncIfHealthyWait(reply)) => {
+                        if not_before.is_some() {
+                            let _ = reply.send(Err("backing_off".to_string()));
+                        } else {
+                            transfer.list_everything_next_pass();
+                            waiters.push(reply);
+                            due = Some(now);
+                        }
                     }
                     Some(Command::Foreground(front)) => {
                         foreground = front;

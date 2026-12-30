@@ -460,7 +460,7 @@ pub fn list_all_lookup_records(
     query_all_lookup_records(search, book_id, cursor, limit, &db)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_lookup_record(id: String, db: State<'_, Db>) -> AppResult<()> {
     let conn = db
         .conn
@@ -470,7 +470,7 @@ pub fn delete_lookup_record(id: String, db: State<'_, Db>) -> AppResult<()> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_lookup_records(book_id: Option<String>, db: State<'_, Db>) -> AppResult<usize> {
     let conn = db
         .conn

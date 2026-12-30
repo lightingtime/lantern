@@ -18,6 +18,7 @@ import {
   type PresentAlertPayload,
   type PresentContextMenuPayload,
 } from "./core.ts";
+import { isPrepareRow, type PrepareRow } from "../../utils/prepareRows.ts";
 
 export interface NativeMenuResult {
   requestId: string;
@@ -43,13 +44,14 @@ export interface BuildBookContextMenuParams {
   collections: readonly BookMenuCollection[];
   activeCollectionId?: string;
   hasOpenInNewWindow?: boolean;
-  hasPrepareWholeBook?: boolean;
+  /** The lines of 「整理这本书」, in groups; none hides it. */
+  prepareRows?: PrepareRow[][];
   hasArrange?: boolean;
   hasEmbeddingIndex?: boolean;
   labels: {
     openInNewWindow: string;
     viewDetails: string;
-    prepareWholeBook?: string;
+    prepareBook: string;
     arrange: string;
     currentlyReading: string;
     markFinished: string;
@@ -68,7 +70,7 @@ export interface BookContextMenuDispatchHandlers {
   onClose: () => void;
   onOpenInNewWindow?: () => void;
   onViewDetails: () => void;
-  onPrepareWholeBook?: () => void;
+  onPrepareRow?: (rowId: string) => void;
   onArrange?: () => void;
   onMarkReading: () => void | Promise<void>;
   onMarkFinished: () => void | Promise<void>;
@@ -105,7 +107,6 @@ export const NATIVE_SIMPLE_SELECT_MAX_DESCRIPTION_LEN = 60;
 export const BOOK_MENU_ACTION = {
   OPEN_NEW_WINDOW: "open-new-window",
   VIEW_DETAILS: "view-details",
-  PREPARE_WHOLE_BOOK: "prepare-whole-book",
   ARRANGE: "arrange",
   MARK_READING: "mark-reading",
   MARK_FINISHED: "mark-finished",
@@ -312,6 +313,21 @@ export async function presentNativeAlert(
 
 // ── Book Context Menu Tree Builder & Action Dispatcher ───────────────────
 
+/** 「整理这本书」 as a submenu, each line with its numbers under it. */
+export function buildPrepareBookNode(title: string, groups: PrepareRow[][]): MenuNodePayload {
+  return {
+    id: "prepare",
+    title,
+    sfSymbol: "book.closed",
+    children: groups.map((rows, index) => ({
+      id: `prepare-group-${index}`,
+      title: "",
+      inline: true,
+      children: rows.map(({ id, label, hint }) => ({ id, title: label, subtitle: hint })),
+    })),
+  };
+}
+
 export function buildBookContextMenuNodes(
   params: BuildBookContextMenuParams,
 ): MenuNodePayload[] {
@@ -321,7 +337,7 @@ export function buildBookContextMenuNodes(
     collections,
     activeCollectionId,
     hasOpenInNewWindow,
-    hasPrepareWholeBook,
+    prepareRows = [],
     hasArrange,
     hasEmbeddingIndex,
     labels,
@@ -340,12 +356,8 @@ export function buildBookContextMenuNodes(
     title: labels.viewDetails,
     sfSymbol: "info.circle",
   });
-  if (hasPrepareWholeBook && labels.prepareWholeBook) {
-    primaryChildren.push({
-      id: BOOK_MENU_ACTION.PREPARE_WHOLE_BOOK,
-      title: labels.prepareWholeBook,
-      sfSymbol: "book.closed",
-    });
+  if (prepareRows.length > 0) {
+    primaryChildren.push(buildPrepareBookNode(labels.prepareBook, prepareRows));
   }
   if (hasArrange) {
     primaryChildren.push({
@@ -541,6 +553,11 @@ export async function dispatchBookContextMenuAction(
     return;
   }
 
+  if (handlers.onPrepareRow && isPrepareRow(actionId)) {
+    handlers.onPrepareRow(actionId);
+    return;
+  }
+
   switch (actionId) {
     case BOOK_MENU_ACTION.OPEN_NEW_WINDOW:
       if (handlers.onOpenInNewWindow) {
@@ -551,13 +568,6 @@ export async function dispatchBookContextMenuAction(
       return;
     case BOOK_MENU_ACTION.VIEW_DETAILS:
       handlers.onViewDetails();
-      return;
-    case BOOK_MENU_ACTION.PREPARE_WHOLE_BOOK:
-      if (handlers.onPrepareWholeBook) {
-        handlers.onPrepareWholeBook();
-      } else {
-        handlers.onClose();
-      }
       return;
     case BOOK_MENU_ACTION.ARRANGE:
       if (handlers.onArrange) {

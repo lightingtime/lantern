@@ -1,5 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { customFontFamily, setCustomReaderFonts } from "./reader-settings";
+import { useEffect, useSyncExternalStore } from "react";
+import { CJK_UNICODE_RANGE } from "./builtin-fonts.ts";
+import { customCjkFontFamily, customFontFamily, setCustomReaderFonts } from "./reader-settings.ts";
 
 export interface CustomFontRecord {
   id: string;
@@ -18,6 +20,7 @@ export interface CustomFontRecord {
 }
 
 let loadedCustomFonts: CustomFontRecord[] = [];
+let latestLoad: Promise<CustomFontRecord[]> | null = null;
 
 /**
  * Emit `@font-face` only for fonts whose bytes are actually here. A rule
@@ -29,9 +32,11 @@ let loadedCustomFonts: CustomFontRecord[] = [];
  * selection: see the note on `installCustomFontFaces`.
  */
 export function customFontFaceCss(records: CustomFontRecord[] = loadedCustomFonts) {
-  return records.filter((font) => font.file_available !== false).map((font) => (
-    `@font-face { font-family: ${customFontFamily(font.id)}; src: url("${convertFileSrc(font.file_path)}"); font-display: swap; }`
-  )).join("\n");
+  return records.filter((font) => font.file_available !== false).map((font) => {
+    const source = `src: url("${convertFileSrc(font.file_path)}"); font-display: swap;`;
+    return `@font-face { font-family: ${customFontFamily(font.id)}; ${source} }\n`
+      + `@font-face { font-family: ${customCjkFontFamily(font.id)}; ${source} unicode-range: ${CJK_UNICODE_RANGE}; }`;
+  }).join("\n");
 }
 
 /** Install local font faces into a Foliate chapter document. */
@@ -56,6 +61,8 @@ export function installCustomFontFacesInDocument(doc: Document, records: CustomF
  * full list: availability is expressed by `file_available`, not by omission.
  */
 export function installCustomFontFaces(records: CustomFontRecord[]) {
+  // A pushed catalog supersedes every read already in flight.
+  latestLoad = Promise.resolve(records);
   loadedCustomFonts = records;
   setCustomReaderFonts(records);
   const styleId = "lantern-custom-font-faces";
@@ -69,26 +76,36 @@ export function installCustomFontFaces(records: CustomFontRecord[]) {
   window.dispatchEvent(new CustomEvent("custom-font-faces-loaded", { detail: records }));
 }
 
-let firstLoad: Promise<CustomFontRecord[]> | null = null;
-
 export async function loadCustomFonts() {
   const load = invoke<CustomFontRecord[]>("list_custom_fonts").then((records) => {
+    // Opening the picker can start a second read before startup finishes.
+    if (load !== latestLoad) return loadedCustomFonts;
+    if (JSON.stringify(loadedCustomFonts) === JSON.stringify(records)) return loadedCustomFonts;
     installCustomFontFaces(records);
     return records;
   });
-  if (!firstLoad) {
-    firstLoad = load;
-    load.catch(() => { if (firstLoad === load) firstLoad = null; });
-  }
+  latestLoad = load;
+  load.catch(() => { if (latestLoad === load) latestLoad = null; });
   return load;
 }
 
-/**
- * The window's font catalog, installed. Read once per window (`App` starts it
- * at launch) and kept current by the backend's `custom-fonts-changed` event,
- * which `App` installs on arrival — so the reader waits on that first load
- * instead of reading the catalog again for every book it opens.
- */
+function subscribeToFonts(refresh: () => void) {
+  window.addEventListener("custom-font-faces-loaded", refresh);
+  return () => window.removeEventListener("custom-font-faces-loaded", refresh);
+}
+
+const getFontCatalog = () => loadedCustomFonts;
+
+export function useCustomFonts(open: boolean) {
+  // Replay signals changes to available files. A catalog row alone can arrive
+  // without a signal, so check once when the picker opens as well.
+  useEffect(() => {
+    if (open) void loadCustomFonts().catch((error) => console.error("Failed to load custom fonts:", error));
+  }, [open]);
+  return useSyncExternalStore(subscribeToFonts, getFontCatalog, getFontCatalog);
+}
+
+/** Reuse the latest catalog or pending read instead of re-reading on every book open. */
 export function customFontsLoaded(): Promise<CustomFontRecord[]> {
-  return firstLoad ?? loadCustomFonts();
+  return latestLoad ?? loadCustomFonts();
 }

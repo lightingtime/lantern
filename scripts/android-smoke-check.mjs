@@ -4,7 +4,7 @@
  * on the emulator, with real touches (adb input) and the page read back over
  * the WebView's DevTools.
  *
- *   node scripts/android-smoke-check.mjs <out-dir>
+ *   node scripts/android-smoke-check.mjs <out-dir> [<books-dir>]
  *
  * Expects a debug build (only its WebView accepts DevTools) installed, past
  * its first-run guide, with Pride and Prejudice on the shelf —
@@ -20,7 +20,10 @@
  *      app being killed and started again;
  *   7. the book shared to Lantern again from another app (Share, or Open with
  *      where the shell cannot grant a share) opens where it was left, and the
- *      shelf keeps one copy: the same file is never imported twice.
+ *      shelf keeps one copy: the same file is never imported twice;
+ *   8. with <books-dir>: 添一本书 asks for a source once a WebDAV drive
+ *      (android-smoke-drive-server.mjs) is connected, one press of the back key
+ *      closes that sheet and the drive's, and a book comes from the drive.
  * Writes smoke.json and a screenshot per step to <out-dir>; exits non-zero
  * with the failed checks listed. Then, not as a check, screenshots every main
  * page in Chinese, light and dark (gallery-*.png).
@@ -29,8 +32,10 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DRIVE_ACCOUNT, DRIVE_FOLDER, serveDrive } from "./android-smoke-drive-server.mjs";
 
 const OUT = process.argv[2] ?? "android-smoke";
+const BOOKS = process.argv[3];
 mkdirSync(OUT, { recursive: true });
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PKG = "com.klaragraff.lantern";
@@ -486,8 +491,94 @@ async function run() {
   screenshot("smoke-9-shared-again");
   await page(() => window.__smoke.navigate("/"));
 
+  // 8. A book from a drive.
+  if (BOOKS) {
+    // `driveCheck` loads the page again, which takes its list with it.
+    errorsBefore.push(...(await page(() => window.__smoke.errors)));
+    await driveCheck();
+  }
+
   const errors = [...errorsBefore, ...(await page(() => window.__smoke.errors))];
   check("no uncaught page errors", errors.length === 0, errors);
+}
+
+// --- A book from a drive -------------------------------------------------------
+
+async function driveCheck() {
+  const drive = await serveDrive("Moby Dick.epub", readFileSync(join(BOOKS, "herman-melville_moby-dick.epub")));
+  const PREVIEW = "lantern:library-drive-preview"; // src/components/library-drive.ts
+  try {
+    adb("reverse", `tcp:${drive.port}`, `tcp:${drive.port}`);
+    await page((port, account, key) => {
+      localStorage.setItem(key, "1");
+      return window.__smoke.invoke("library_drive_connect", { serverUrl: `http://127.0.0.1:${port}/dav/`, ...account, plainHttpAccepted: true });
+    }, drive.port, DRIVE_ACCOUNT, PREVIEW);
+    // Loaded again, not killed: the web view writes localStorage to disk
+    // seconds later, so a killed app would come back without the key.
+    await page(() => {
+      window.__smoke.navigate("/");
+      setTimeout(() => location.reload(), 500);
+    });
+    await sleep(3000);
+    await connect();
+    await sleep(2500);
+    const ready = await page(async (key) => ({ preview: localStorage.getItem(key), account: Boolean(await window.__smoke.invoke("library_drive_status")) }), PREVIEW);
+    if (ready.preview !== "1" || !ready.account) throw new Error(`the drive is not offered: ${JSON.stringify(ready)}`);
+
+    const sheetShows = (names) => waitFor(() => page((n) => [...document.querySelectorAll('[role="dialog"] button')]
+      .some((b) => b.getClientRects().length && n.includes(b.textContent.trim())), names), names[0], 15_000).then(() => sleep(800));
+    const press = async (names) => {
+      if (!(await clickLabel(names))) throw new Error(`no button ${names[0]}`);
+    };
+    const askSource = async () => {
+      await press(labels("home.import"));
+      await sheetShows(labels("libraryDrive.browse"));
+    };
+    const browse = async () => {
+      await askSource();
+      await press(labels("libraryDrive.browse"));
+      await sheetShows([DRIVE_FOLDER]);
+    };
+    /** Whether a single press closed it, with the app in front and on the shelf still. */
+    const inFront = () => (shell("dumpsys", "window").match(/mCurrentFocus=[^\n]*/) ?? [""])[0].includes(PKG);
+    const oneBack = async (what) => {
+      await closeWithBack(what);
+      const { trace } = report.notes.backTrace.at(-1);
+      check(`one back press closes ${what}`, trace.length === 2 && trace[1].path === "/" && inFront(), trace.map(({ path, layers }) => ({ path, layers })));
+    };
+
+    await askSource();
+    screenshot("smoke-10-add-from");
+    await oneBack("the sheet that asks where from");
+    await browse();
+    screenshot("smoke-11-drive");
+    await oneBack("the drive's sheet");
+
+    await browse();
+    await press([DRIVE_FOLDER]);
+    await sheetShows(labels("libraryDrive.add"));
+    await press(labels("libraryDrive.add"));
+    const added = await waitFor(() => page((n) => n.some((label) => [...document.querySelectorAll('[role="dialog"]')].some((el) => el.innerText.includes(label))), labels("libraryDrive.onShelf")), "the book on the shelf", 60_000).catch(() => false);
+    screenshot("smoke-12-drive-added");
+    const titles = await page(() => window.__smoke.invoke("list_books", { limit: 50 }).then((list) => list.books.map((b) => b.title)));
+    check("a book comes from the drive onto the shelf", added && titles.some((title) => /moby/i.test(title)), titles);
+    await oneBack("the drive's sheet after adding");
+  } finally {
+    // The gallery after this shows the app as readers have it.
+    // A check, not a throw, so what went wrong above stays in the report.
+    const left = await page(async (key) => {
+      localStorage.removeItem(key);
+      await window.__smoke.invoke("library_drive_disconnect");
+      return window.__smoke.invoke("library_drive_status");
+    }, PREVIEW).catch((error) => String(error));
+    check("the drive is disconnected again", left === null, left);
+    try {
+      adb("reverse", "--remove", `tcp:${drive.port}`);
+    } catch {
+      // Never set up: the step above it failed and is in the report.
+    }
+    drive.close();
+  }
 }
 
 // --- The gallery ---------------------------------------------------------------
@@ -519,10 +610,12 @@ async function clickLabel(names, within = "") {
  * is still there.
  */
 async function closeWithBack(what = "") {
+  // The phone's settings page always lies under the shelf, laid out but with
+  // `visibility: hidden`: not an open layer.
   const state = () => page(() => ({
     path: location.pathname,
     layers: [...document.querySelectorAll('[role="dialog"], [role="menu"], [data-sheet-detent]')]
-      .map((el) => `${el.getAttribute("role") ?? ""}${el.dataset.sheetDetent ? `@${el.dataset.sheetDetent}` : ""}${el.getClientRects().length ? "" : "(hidden)"}`),
+      .map((el) => `${el.getAttribute("role") ?? ""}${el.dataset.sheetDetent ? `@${el.dataset.sheetDetent}` : ""}${el.getClientRects().length && getComputedStyle(el).visibility !== "hidden" ? "" : "(hidden)"}`),
   }));
   const before = await state();
   // What the page hears of the press: every keydown (host and book frames)

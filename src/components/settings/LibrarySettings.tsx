@@ -3,19 +3,18 @@ import BookSourcesSettings from "./BookSourcesSettings";
 import LibrarySyncSettings from "./LibrarySyncSettings";
 import CloudDriveSyncSettings from "./CloudDriveSyncSettings";
 import LibraryBackupSection from "./LibraryBackupSection";
-import TransferSection from "./TransferSection";
+import LibraryDriveSettings from "./LibraryDriveSettings";
 import AiConfigSyncSection from "./AiConfigSyncSection";
 import { SyncStatusSettingsBlock } from "../SyncStatus";
+import { libraryDriveOffered } from "../library-drive";
 import { platform } from "../../services/platform";
 import type { SettingsProps } from "./types";
 
 /**
- * 书库与同步 — two blocks that used to be two sibling sections: where books
- * come from, and how the library moves between this device and the others
- * signed into the same iCloud account or the same cloud drive (坚果云 or
- * another WebDAV server). Each channel this platform offers has its own
- * switch (macOS and iOS: both; Windows: the drive); 书籍来源 stays visible
- * either way.
+ * 书库与同步 — where books come from (websites, a WebDAV drive), then two blocks: 「同步」 keeps this
+ * device the same as the others (iCloud, a cloud drive, the AI services with
+ * them), 「备份」 keeps a copy or moves the library as a file. Each channel this
+ * platform offers has its own switch (macOS and iOS: both; Windows: the drive).
  */
 export default function LibrarySettings(props: SettingsProps) {
   const { t } = useTranslation();
@@ -24,45 +23,33 @@ export default function LibrarySettings(props: SettingsProps) {
     <div>
       <h3 className="mb-1 text-callout font-semibold text-text-primary">{t("settings.library.sourcesGroupHeader")}</h3>
       <BookSourcesSettings {...props} />
+      {libraryDriveOffered() && <LibraryDriveSettings />}
 
       {/* One switch per channel this platform offers. On an Apple device
-          both show under one heading, iCloud first; Windows has the cloud
-          drive alone (docs/impls/sync-channel-switches.md). */}
+          both show, iCloud first; Windows has the cloud drive alone
+          (docs/impls/sync-channel-switches.md). */}
       {platform.syncChannels.length > 0 && (
         <h3 className="mt-8 mb-1 text-callout font-semibold text-text-primary">
-          {t(platform.syncChannels.includes("icloud") ? "settings.library.syncGroupHeader" : "settings.library.cloudSyncGroupHeader")}
+          {t("settings.library.syncGroupHeader")}
         </h3>
       )}
       {platform.syncChannels.includes("icloud") && <LibrarySyncSettings {...props} />}
-      {platform.syncChannels.includes("webdav") && (
-        <div className={platform.syncChannels.length > 1 ? "mt-6" : undefined}>
+      {/* The AI services' switch is the drive switch's next sibling, so the two
+          join into one block while the drive has nothing to show between them. */}
+      <div className={platform.syncChannels.length > 1 ? "mt-6" : undefined}>
+        {platform.syncChannels.includes("webdav") && (
           <CloudDriveSyncSettings switchRow={platform.syncChannels.length > 1} />
-        </div>
-      )}
+        )}
+        <AiConfigSyncSection />
+      </div>
       {/* One 立即同步 for every channel, and how the last sync went. */}
       <SyncStatusSettingsBlock />
-      {/* AI services and their keys between devices: a sync setting, kept
-          with the others rather than under the models it carries. */}
-      <AiConfigSyncSection />
 
-      {/* Export / import: merges between devices that share no sync. Desktop
-          for now, like backup, since it saves and opens files with the native
-          dialogs; the phone gets the share sheet with the Android work. */}
+      {/* A copy in a folder the user picks, and export / import as one file.
+          Desktop only (Windows included): both need the native file dialogs. */}
       {platform.hasFileReveal && (
         <>
-          <div className="mt-8 mb-2 text-caption font-medium uppercase tracking-[0.5px] text-text-muted">
-            {t("settings.library.transferGroupHeader")}
-          </div>
-          <TransferSection />
-        </>
-      )}
-
-      {/* A one-way copy to a folder the user picks. Desktop only (Windows
-          included, which has no folder sync): it needs a native folder
-          chooser and a folder the user owns. */}
-      {platform.hasFileReveal && (
-        <>
-          <h3 className="mt-8 mb-1 text-callout font-semibold text-text-primary">{t("settings.library.backupGroupHeader")}</h3>
+          <h3 className="mt-12 mb-1 text-callout font-semibold text-text-primary">{t("settings.library.backupGroupHeader")}</h3>
           <LibraryBackupSection />
         </>
       )}

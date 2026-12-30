@@ -251,7 +251,7 @@ export default function DictionaryContent({ initialView = "all", focusWord }: Di
     setListExpanded(true);
     window.requestAnimationFrame(() => wordListAnchorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
   }, []);
-  const { settings, save: saveSetting } = useSettings();
+  const { settings, loaded: settingsLoaded, save: saveSetting } = useSettings();
   const clearConfirmationTimer = useRef<number | null>(null);
 
   const learningCardSource = settings[LEARNING_CARD_SOURCE_SETTING_KEY];
@@ -283,8 +283,10 @@ export default function DictionaryContent({ initialView = "all", focusWord }: Di
   }, [settings.vocab_primary_definition]);
 
   const setPrimaryRow = useCallback((key: string, rowId: string) => {
+    // One row holds every word's choice: written from an unread map, it would drop the rest.
+    if (!settingsLoaded) return;
     void saveSetting("vocab_primary_definition", JSON.stringify({ ...primaryOverrides, [key]: rowId }));
-  }, [primaryOverrides, saveSetting]);
+  }, [primaryOverrides, saveSetting, settingsLoaded]);
 
   const historySearch = contentTab === "history" ? search.trim() : "";
   const historyBookFilter = contentTab === "history" ? bookFilter ?? undefined : undefined;

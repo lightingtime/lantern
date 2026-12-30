@@ -40,7 +40,7 @@ const releasePageUrl = (version: string) =>
  * covers the page is one nobody reads. When a release has no usable notes the
  * panel is not shown empty; the toast falls back to the one-line prompt.
  *
- * Silent unless it has something to say: the launch check surfaces nothing
+ * Silent unless it has something to say: the automatic check surfaces nothing
  * until an update actually exists. A manual check additionally shows the
  * transient `checking` / `upToDate` / `error` beats, because a click that
  * produces no visible response reads as broken.

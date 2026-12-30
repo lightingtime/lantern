@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight } from "../icons.ts";
 import { useTranslation } from "react-i18next";
+import AiParts, { type AiPart } from "../ai-parts/AiParts";
 import AiMarkdown, { AlertStrip } from "../ai-markdown/AiMarkdown";
 import { leadingAlertTag } from "../ai-markdown/plugins";
 import { getEffectiveDensity, MODULE_DEFINITIONS } from "./config";
@@ -14,11 +15,22 @@ import type {
   LearningModuleId,
 } from "./types";
 
+export interface CardWriting {
+  /** New when the whole card is asked for again: nothing on screen carries over. */
+  key: number;
+  /** Modules asked for and not there yet. */
+  ids: readonly LearningModuleId[];
+}
+
 interface LearningCardModulesProps {
   card: CardKindConfig;
   kind: "word" | "phrase" | "passage";
   content: Partial<Record<LearningModuleId, LearningModuleContent>>;
   loading?: boolean;
+  /** Given for a card whose modules arrive one by one; they then show in card order. */
+  writing?: CardWriting;
+  /** The word or passage, for the status a screen reader hears. */
+  name?: string;
   highlightedModuleId?: string | null;
   animateChanges?: boolean;
 }
@@ -319,6 +331,8 @@ export default function LearningCardModules({
   kind,
   content,
   loading = false,
+  writing,
+  name = "",
   highlightedModuleId,
   animateChanges = false,
 }: LearningCardModulesProps) {
@@ -329,7 +343,9 @@ export default function LearningCardModules({
       (last, module, index) => hasContent(content[module.id]) ? index : last,
       -1,
     );
-    const visibleModules = loading
+    const visibleModules = writing
+      ? enabledModules.filter((module) => hasContent(content[module.id]) || (loading && writing.ids.includes(module.id)))
+      : loading
       ? enabledModules.slice(0, Math.min(enabledModules.length, Math.max(1, lastCompletedIndex + 2)))
       : enabledModules;
     return visibleModules.flatMap((module): RenderedModule[] => {
@@ -348,7 +364,7 @@ export default function LearningCardModules({
         animateEntrance: false,
       }] : [];
     });
-  }, [card, content, kind, loading]);
+  }, [card, content, kind, loading, writing]);
   const [animatedModules, setAnimatedModules] = useState<RenderedModule[]>(currentModules);
   const currentIdsRef = useRef(new Set(currentModules.map((entry) => entry.config.id)));
 
@@ -371,6 +387,26 @@ export default function LearningCardModules({
       return next;
     });
   }, [animateChanges, currentModules]);
+
+  const parts = useMemo((): AiPart[] => writing ? currentModules.map((entry) => ({
+    id: entry.config.id,
+    origin: "ai",
+    status: hasContent(entry.content) ? "ok" : "waiting",
+    render: (phase) => (
+      <ModuleSection
+        config={entry.config}
+        card={card}
+        labelKey={entry.labelKey}
+        content={phase === "content" ? entry.content : undefined}
+        loading={phase !== "content"}
+        highlighted={highlightedModuleId === entry.config.id}
+      />
+    ),
+  })) : [], [card, currentModules, highlightedModuleId, writing]);
+
+  if (writing) {
+    return <AiParts cardKey={String(writing.key)} name={name} parts={parts} tail="next" className="divide-y divide-border/60" />;
+  }
 
   const renderedModules = animateChanges ? animatedModules : currentModules;
 

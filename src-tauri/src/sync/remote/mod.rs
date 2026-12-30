@@ -17,14 +17,18 @@
 // not every handle method inside it) has a caller.
 #![allow(dead_code)] // parts are wired by later packages
 
+pub mod library;
 pub mod paths;
 pub mod relay;
 pub mod runner;
 pub mod state;
 pub mod store;
 pub mod transfer;
+pub mod waiting;
 pub mod webdav;
 
+#[cfg(test)]
+mod library_tests;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]

@@ -505,9 +505,8 @@ pub(crate) async fn acquire_embedding_slot(
     }
     let (_sender, mut cancel) = watch::channel(false);
     let key = crate::ai::rate_limit::service_key(endpoint, api_key.unwrap_or_default(), model);
-    crate::ai::rate_limit::acquire(None, &key, index, &mut cancel)
-        .await
-        .map(Some)
+    let turn = crate::ai::rate_limit::acquire(None, &key, index, &mut cancel);
+    crate::ai::pause::or_paused(turn).await.map(Some)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,6 +696,11 @@ pub struct ServiceFailure {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct RouteFailure {
     kind: String,
+    /// The last service did read the request, and its answer broke off at the
+    /// output limit. The other `protocol` failures may be no model at all,
+    /// but the page of a wrong address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cut_off: bool,
     services: Vec<ServiceFailure>,
 }
 
@@ -758,6 +762,8 @@ impl RouteFailures {
         }
         let failure = RouteFailure {
             kind: kind.to_string(),
+            cut_off: kind == AiErrorKind::Protocol.as_str()
+                && error.to_string().contains("AI_RESPONSE_INCOMPLETE"),
             services: self.0,
         };
         match serde_json::to_string(&failure) {
@@ -845,6 +851,7 @@ pub(crate) fn next_service(db: &Db, purpose: AiRequestPurpose) -> Option<Service
 pub(crate) fn unreachable_error(service: Option<ServiceFailure>) -> AppError {
     let failure = RouteFailure {
         kind: AiErrorKind::Network.as_str().to_string(),
+        cut_off: false,
         services: service.into_iter().collect(),
     };
     match serde_json::to_string(&failure) {
@@ -1078,6 +1085,22 @@ fn classify_error(error: &AppError) -> AiErrorKind {
 
 fn is_cancelled(error: &AppError) -> bool {
     error.to_string().contains("AI_REQUEST_CANCELLED")
+}
+
+/// Whether the service turned down what this one request says or how long it
+/// is: sending it again gets the same answer, and other requests are fine.
+pub(crate) fn is_about_this_request(error: &AppError) -> bool {
+    matches!(
+        classify_error(error),
+        AiErrorKind::Policy | AiErrorKind::ContextTooLong
+    )
+}
+
+/// Whether a model has had this one request and asking again would most
+/// likely come to the same: it was refused, or the answer broke off at the
+/// output limit.
+pub(crate) fn is_about_this_answer(error: &AppError) -> bool {
+    is_about_this_request(error) || route_failure(error).is_some_and(|failure| failure.cut_off)
 }
 
 /// Whether a failed background request means the rest of its batch would
@@ -1973,7 +1996,14 @@ fn lantern_effort(level: &str) -> String {
 ///   OpenRouter's level names; `null` means no allowlist, so nothing is
 ///   stored. https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties
 ///
-/// OpenAI, DeepSeek, Ollama and LM Studio list no levels (checked 12-07).
+/// - DeepSeek: `effort.supported_levels` (`none` is left out of the list but
+///   turns thinking off). https://api-docs.deepseek.com/api/list-models
+///
+/// Ollama states levels per model in `/api/show` `thinking.values`
+/// (`probe_ollama_capabilities`). LM Studio states them in its own
+/// `/api/v1/models` (`capabilities.reasoning.allowed_options`), which Lantern
+/// does not read yet; its OpenAI-shaped `/v1/models` has none. OpenAI's list
+/// has none either (checked 12-22).
 #[cfg(test)]
 fn effort_reports(provider: &str, value: &serde_json::Value) -> Vec<(String, Vec<String>, bool)> {
     effort_reports_for(provider, None, value)
@@ -1990,6 +2020,10 @@ fn effort_reports_for(
     let Some(items) = value.get("data").and_then(serde_json::Value::as_array) else {
         return crate::ai::reasoning::gemini_native_effort_reports(base_url, value);
     };
+    let is_deepseek = provider == "deepseek"
+        || base_url
+            .map(|url| crate::ai::reasoning::base_url_host(Some(url)))
+            .is_some_and(|host| host == "deepseek.com" || host.ends_with(".deepseek.com"));
     let mut reports = Vec::new();
     for item in items.iter().take(2_000) {
         let Some(id) = item
@@ -2022,6 +2056,35 @@ fn effort_reports_for(
                 }
             }
             reports.push((id.to_string(), options, supported));
+        } else if let Some(levels) = item
+            .pointer("/effort/supported_levels")
+            .and_then(serde_json::Value::as_array)
+            .filter(|_| is_deepseek)
+        {
+            // DeepSeek leaves `none` out of the list; it turns thinking off.
+            let mut options = vec!["none".to_string()];
+            for level in levels.iter().filter_map(serde_json::Value::as_str) {
+                let level = level.trim().to_ascii_lowercase();
+                if level.is_empty()
+                    || level.len() > 32
+                    || !level
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    continue;
+                }
+                let level = lantern_effort(&level);
+                if !options.contains(&level) {
+                    options.push(level);
+                }
+            }
+            options.sort_by_key(|level| {
+                ["none", "minimal", "low", "medium", "high", "x-high", "max"]
+                    .iter()
+                    .position(|known| known == level)
+                    .unwrap_or(usize::MAX)
+            });
+            reports.push((id.to_string(), options, true));
         } else if let Some(levels) = item
             .get("reasoning")
             .and_then(|value| value.get("supported_efforts"))
@@ -3275,7 +3338,8 @@ async fn stream_once_with_effort_fallback<R: Runtime>(
     let mut timeout_retried = false;
     let mut quick_retried = false;
     loop {
-        let permit = crate::ai::rate_limit::acquire(Some(db), &key, background, cancel).await?;
+        let turn = crate::ai::rate_limit::acquire(Some(db), &key, background, cancel);
+        let permit = crate::ai::pause::or_paused(turn).await?;
         let (result, near_ceiling) = crate::ai::rate_limit::watching_headers(within_deadlines(
             send!(cancel),
             &emitted,
@@ -3976,6 +4040,7 @@ pub async fn complete_with_failover_cached<R: Runtime>(
     // routing every caller had before this parameter existed.
     pinned_profile_id: Option<&str>,
 ) -> AppResult<AiCompletion> {
+    crate::ai::pause::check()?;
     let cache_mode = cache_mode.into();
     let event_name = format!("ai-internal-completion-{}", uuid::Uuid::new_v4());
     let output = Arc::new(Mutex::new(String::new()));
@@ -4283,6 +4348,7 @@ pub async fn complete_with_profile<R: Runtime>(
     origin: &str,
     feature: &str,
 ) -> AppResult<AiCompletion> {
+    crate::ai::pause::check()?;
     let event_name = format!("ai-internal-profile-completion-{}", uuid::Uuid::new_v4());
     let output = Arc::new(Mutex::new(String::new()));
     let listener_output = Arc::clone(&output);
@@ -4670,11 +4736,78 @@ pub fn active_profile_view(db: &Db) -> AppResult<AiProfileView> {
     Ok(active_profile(db)?.view)
 }
 
-/// Return the active API-key profile as an OpenAI-compatible embedding source.
+/// Whether this service could serve search, given a key.
+fn can_search_with_a_key(profile: &AiProfileView) -> bool {
+    profile.auth_mode == "api_key" && matches!(profile.provider.as_str(), "openai" | "custom")
+}
+
+/// The service search uses when the reader has not set up a search model: the
+/// first enabled one. An entry without a key is passed over, or the one every
+/// library starts with would hide the service that works. But a service that has
+/// had a key keeps its place when the key is removed: the books must not go on
+/// to the next service unasked.
+fn first_profile_for_search(db: &Db) -> AppResult<Option<AiProfile>> {
+    for profile in profiles(db, true)? {
+        if authenticates_without_keys(&profile.view)
+            || !all_credentials_for(db, &profile.view.id)?.is_empty()
+            || had_a_key(db, &profile.view.id)?
+        {
+            return Ok(Some(profile));
+        }
+    }
+    Ok(None)
+}
+
+/// A service leaves a row here when it is asked for vectors, and when one of
+/// its keys is removed (migration 106).
+fn had_a_key(db: &Db, profile_id: &str) -> AppResult<bool> {
+    Ok(db.reader().query_row(
+        "SELECT EXISTS(SELECT 1 FROM ai_embedding_capabilities WHERE profile_id = ?1)",
+        params![profile_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// The service the settings page names: `first_profile_for_search`.
+pub(crate) fn search_service_id(db: &Db) -> AppResult<Option<String>> {
+    Ok(first_profile_for_search(db)?.map(|profile| profile.view.id))
+}
+
+/// Whether all that service lacks is a key on this device.
+pub(crate) fn search_service_lacks_key(db: &Db, secrets: &Secrets) -> AppResult<bool> {
+    let Some(profile) = first_profile_for_search(db)? else {
+        return Ok(false);
+    };
+    let mut key_missing = can_search_with_a_key(&profile.view);
+    for credential in all_credentials_for(db, &profile.view.id)? {
+        // A key that cannot be read is an error, not a missing key.
+        key_missing &= secrets.get(&credential.secret_ref)?.is_none();
+    }
+    Ok(key_missing)
+}
+
+/// Return the first service as an OpenAI-compatible embedding source.
 /// Anthropic and OAuth/CLI routes do not provide a compatible embeddings API.
 pub(crate) fn embedding_source(
     db: &Db,
     secrets: &Secrets,
+) -> AppResult<Option<crate::ai::grounding::vector::EmbeddingSource>> {
+    embedding_source_at(db, secrets, now_ms())
+}
+
+/// The service the reader has chosen, whether or not its key is resting after
+/// a failed request: what tells a change of service from a short cooldown.
+pub(crate) fn chosen_embedding_source(
+    db: &Db,
+    secrets: &Secrets,
+) -> AppResult<Option<crate::ai::grounding::vector::EmbeddingSource>> {
+    embedding_source_at(db, secrets, i64::MAX)
+}
+
+fn embedding_source_at(
+    db: &Db,
+    secrets: &Secrets,
+    cutoff: i64,
 ) -> AppResult<Option<crate::ai::grounding::vector::EmbeddingSource>> {
     let explicit = {
         let conn = db.reader();
@@ -4703,17 +4836,13 @@ pub(crate) fn embedding_source(
             dimensions,
         }));
     }
-    let profile = match active_profile(db) {
-        Ok(profile) => profile,
-        Err(AppError::Other(code)) if code == "AI_NOT_CONFIGURED" => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(profile) = first_profile_for_search(db)? else {
+        return Ok(None);
     };
-    if profile.view.auth_mode != "api_key"
-        || !matches!(profile.view.provider.as_str(), "openai" | "custom")
-    {
+    if !can_search_with_a_key(&profile.view) {
         return Ok(None);
     }
-    let Some(credential) = credentials_for(db, &profile.view.id, now_ms())?
+    let Some(credential) = credentials_for(db, &profile.view.id, cutoff)?
         .into_iter()
         .next()
     else {
@@ -6718,6 +6847,25 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_model_list_states_levels() {
+        let list = serde_json::json!({"object": "list", "data": [
+            {"id": "deepseek-v4-flash", "object": "model", "owned_by": "deepseek",
+             "effort": {"supported_levels": ["max", "high", "low"], "default_level": "high"}},
+            {"id": "deepseek-chat", "object": "model", "owned_by": "deepseek"}
+        ]});
+        assert_eq!(
+            effort_reports("deepseek", &list),
+            vec![(
+                "deepseek-v4-flash".to_string(),
+                vec!["none".to_string(), "low".into(), "high".into(), "max".into()],
+                true
+            )]
+        );
+        // Another service's `effort` field is not read as DeepSeek's.
+        assert!(effort_reports("custom", &list).is_empty());
+    }
+
+    #[test]
     fn what_the_service_states_decides_which_levels_are_sent() {
         let dir = tempfile::TempDir::new().unwrap();
         let db = Db::init(dir.path()).unwrap();
@@ -7731,6 +7879,185 @@ mod tests {
             requests
         });
         (format!("http://{address}"), handle)
+    }
+
+    fn search_library() -> (tempfile::TempDir, Db, Secrets) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        (dir, db, Secrets::init_in_memory().unwrap())
+    }
+
+    fn give_key(db: &Db, secrets: &Secrets, id: &str) -> AiCredentialView {
+        add_credential(
+            db,
+            secrets,
+            id.to_string(),
+            "Key".to_string(),
+            format!("key-{id}"),
+        )
+        .unwrap()
+    }
+
+    /// Who gets the book's text, and what the settings page is told.
+    fn search_choice(db: &Db, secrets: &Secrets) -> (Option<String>, Option<String>, String) {
+        let known = crate::ai::grounding::vector::availability(db, secrets).unwrap();
+        (
+            chosen_embedding_source(db, secrets)
+                .unwrap()
+                .map(|source| source.profile_id),
+            known.service_id,
+            known.reason.unwrap_or_default(),
+        )
+    }
+
+    fn found(id: &str) -> (Option<String>, Option<String>, String) {
+        (Some(id.to_string()), Some(id.to_string()), String::new())
+    }
+
+    fn held(id: &str, reason: &str) -> (Option<String>, Option<String>, String) {
+        (None, Some(id.to_string()), reason.to_string())
+    }
+
+    /// The entry a library starts with: DeepSeek now, OpenAI up to v2.11.2.
+    /// Neither, nor a relay added without a key, hides the service that works.
+    #[test]
+    fn an_entry_that_never_had_a_key_does_not_hide_the_service_that_can_search() {
+        for provider in ["deepseek", "openai", "custom"] {
+            let (_dir, db, secrets) = search_library();
+            ensure_default_ai_profile(&db).unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE ai_profiles SET provider = ?1,
+                         base_url = CASE ?1 WHEN 'custom' THEN 'https://unset.example/v1' END",
+                    params![provider],
+                )
+                .unwrap();
+            assert_eq!(
+                search_choice(&db, &secrets),
+                (None, None, "requires_compatible_provider".to_string()),
+                "{provider}"
+            );
+            let working = model_list_test_profile(&db, "https://a.example/v1".to_string());
+            give_key(&db, &secrets, &working.id);
+            assert_eq!(
+                search_choice(&db, &secrets),
+                found(&working.id),
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_service_whose_key_is_gone_keeps_its_place_in_search() {
+        let (_dir, db, secrets) = search_library();
+        let first = model_list_test_profile(&db, "https://first.example/v1".to_string());
+        let second = model_list_test_profile(&db, "https://second.example/v1".to_string());
+        let key = give_key(&db, &secrets, &first.id);
+        give_key(&db, &secrets, &second.id);
+        assert_eq!(search_choice(&db, &secrets), found(&first.id));
+
+        for change in [
+            "state = 'invalid'",
+            "state = 'active', enabled = 0",
+            "enabled = 1, cooldown_until = 9000000000000",
+        ] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    &format!("UPDATE ai_credentials SET {change} WHERE id = ?1"),
+                    params![key.id],
+                )
+                .unwrap();
+            assert!(embedding_source(&db, &secrets).unwrap().is_none());
+            let (_, service, reason) = search_choice(&db, &secrets);
+            assert_eq!(service.as_ref(), Some(&first.id), "{change}");
+            assert_eq!(reason, "requires_compatible_provider", "{change}");
+        }
+
+        // The row is here and the key is not: another device, or a backup.
+        let secret_ref = credential_by_id(&db, &key.id).unwrap().secret_ref;
+        secrets.delete(&secret_ref).unwrap();
+        assert_eq!(
+            search_choice(&db, &secrets),
+            held(&first.id, "service_key_missing")
+        );
+        delete_credential(&db, &secrets, &key.id).unwrap();
+        assert_eq!(
+            search_choice(&db, &secrets),
+            held(&first.id, "service_key_missing")
+        );
+
+        // A service that cannot search had its place too, and does not hand it
+        // on either.
+        let set_provider = |provider: &str| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE ai_profiles SET provider = ?1 WHERE id = ?2",
+                    params![provider, first.id],
+                )
+                .unwrap()
+        };
+        set_provider("deepseek");
+        assert_eq!(
+            search_choice(&db, &secrets),
+            held(&first.id, "requires_compatible_provider")
+        );
+        set_provider("custom");
+
+        // The reader's own steps still change the service.
+        reorder_profiles(&db, &[second.id.clone(), first.id.clone()]).unwrap();
+        assert_eq!(search_choice(&db, &secrets), found(&second.id));
+        reorder_profiles(&db, &[first.id.clone(), second.id.clone()]).unwrap();
+        set_profile_enabled(&db, &first.id, false).unwrap();
+        assert_eq!(search_choice(&db, &secrets), found(&second.id));
+        set_profile_enabled(&db, &first.id, true).unwrap();
+        give_key(&db, &secrets, &first.id);
+        assert_eq!(search_choice(&db, &secrets), found(&first.id));
+    }
+
+    #[test]
+    fn a_key_store_that_cannot_be_read_is_not_a_missing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init(&dir.path().to_path_buf()).unwrap();
+        ensure_default_ai_profile(&db).unwrap();
+        let working = model_list_test_profile(&db, "https://a.example/v1".to_string());
+        give_key(&db, &secrets, &working.id);
+        rusqlite::Connection::open(dir.path().join("secrets.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE secrets")
+            .unwrap();
+        let known = crate::ai::grounding::vector::availability(&db, &secrets).unwrap();
+        assert_eq!(known.reason.as_deref(), Some("key_store_unreadable"));
+        assert_eq!(known.service_id, Some(working.id));
+        assert!(chosen_embedding_source(&db, &secrets).is_err());
+    }
+
+    /// A local service needs no key, so having none does not pass it over: the
+    /// settings page asks it which vectors it makes when the switch goes on.
+    #[test]
+    fn a_local_service_keeps_its_place_in_search_without_a_key() {
+        for provider in ["ollama", "lmstudio"] {
+            let (_dir, db, secrets) = search_library();
+            let local = model_list_test_profile(&db, "http://127.0.0.1:9".to_string());
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE ai_profiles SET provider = ?1", params![provider])
+                .unwrap();
+            let cloud = model_list_test_profile(&db, "https://a.example/v1".to_string());
+            give_key(&db, &secrets, &cloud.id);
+            assert_eq!(
+                search_choice(&db, &secrets),
+                held(&local.id, "requires_compatible_provider"),
+                "{provider}"
+            );
+        }
     }
 
     fn model_list_test_profile(db: &Db, base_url: String) -> AiProfileView {
@@ -9117,6 +9444,8 @@ mod tests {
     /// reader as its own kind, with the status the service sent.
     #[tokio::test]
     async fn each_failure_a_service_sends_reaches_the_reader_as_its_own_kind() {
+        const CUT_OFF: &str =
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
         let json = "application/json";
         let cases: Vec<(&str, &str, String, &str, Option<u16>)> = vec![
             // OpenAI: a key that is not a key.
@@ -9141,6 +9470,8 @@ mod tests {
             ("200 OK", "text/html", "<!doctype html><html><body><h1>Welcome</h1></body></html>".into(), "protocol", None),
             // A few words, then the stream ends without saying it is done.
             ("200 OK", "text/event-stream", format!("{}{}", sse_delta("这是"), sse_delta("一个")), "interrupted", None),
+            // The same, stopped by the output limit.
+            ("200 OK", "text/event-stream", format!("{}{CUT_OFF}", sse_delta("这是")), "protocol", None),
         ];
         for (status, content_type, body, kind, wire_status) in cases {
             let directory = tempfile::TempDir::new().unwrap();
@@ -9160,6 +9491,7 @@ mod tests {
             assert_eq!(failure.services[0].kind, kind, "{status} {body}");
             assert_eq!(failure.services[0].status, wire_status, "{status} {body}");
             assert_eq!(failure.services[0].label, "Auto");
+            assert_eq!(failure.cut_off, body.contains(CUT_OFF), "{status} {body}");
         }
     }
 

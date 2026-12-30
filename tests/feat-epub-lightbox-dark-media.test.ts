@@ -31,7 +31,7 @@ async function loadBundledModule<T>(entryPoint: string): Promise<T> {
             const noop = () => null;
             export default noop;
             export const useTranslation = () => ({ t: (k) => k });
-            export const arch = () => "aarch64";
+            export const arch = () => "aarch64"; export const version = () => "26.1";
             export const platform = () => "macos";
             export const invoke = async () => null;
             export const emit = async () => {};
@@ -780,6 +780,19 @@ test("[I5-footnote-word-tap] clicking a plain word in FootnotePopover Shadow DOM
     assert.equal(callbackDetails.length, 1);
     assert.equal(dispatched.length, 1);
 
+    // The same words where only getComposedRanges sees them (WebKit)
+    shadow.getSelection = undefined;
+    const ends = { collapsed: false, startContainer: text3, startOffset: 0, endContainer: text3, endOffset: 3 };
+    Object.assign(shadow, { contains: () => true });
+    Object.assign(doc, {
+      getSelection: () => ({ isCollapsed: true, toString: () => "", getComposedRanges: () => [ends] }),
+      createRange: () => ({ setStart() {}, setEnd() {}, toString: () => "earlier cartographic ledger" }),
+    });
+    body.dispatchEvent("click", { button: 0, clientX: 160, clientY: 218, target: em, defaultPrevented: false });
+    assert.equal(callbackDetails.length, 1);
+    assert.equal(dispatched.length, 1);
+    Object.assign(doc, { getSelection: undefined });
+
     // 4. Fallback to document.caretRangeFromPoint when shadowRoot lacks caretPositionFromPoint
     shadow.getSelection = () => ({ isCollapsed: true, toString: () => "" });
     shadow.caretPositionFromPoint = undefined;
@@ -898,4 +911,29 @@ test("[S9-lookahead] SectionAidCache yields older prefetch chain cleanly when re
   assert.deepEqual(api.calls.slice(-1), ["fill:22"]);
   await api.give("fill:22", [{ quote: "ch22" }]);
   assert.deepEqual(cache.get(22), [{ quote: "ch22" }]);
+});
+
+test("words selected in a footnote are read through either WebKit form of getComposedRanges", async () => {
+  const { selectedRangeInShadow } = await loadBundledModule<{ selectedRangeInShadow(root: ShadowRoot): unknown }>("src/components/FootnotePopover.tsx");
+  const text = {};
+  const root = { contains: (node: unknown) => node === text } as unknown as ShadowRoot;
+  const picked = { collapsed: false, startContainer: text, startOffset: 2, endContainer: text, endOffset: 9 };
+  const forms = [
+    (arg: unknown) => (arg as { shadowRoots?: unknown[] }).shadowRoots?.[0] === root ? [picked] : [],
+    (arg: unknown) => { if (arg !== root) throw new TypeError("not a ShadowRoot"); return [picked]; },
+  ];
+  const before = globalThis.document;
+  try {
+    for (const getComposedRanges of forms) {
+      const ends: unknown[] = [];
+      globalThis.document = {
+        getSelection: () => ({ getComposedRanges }),
+        createRange: () => ({ setStart: (...at: unknown[]) => ends.push(at), setEnd: (...at: unknown[]) => ends.push(at) }),
+      } as unknown as Document;
+      assert.ok(selectedRangeInShadow(root));
+      assert.deepEqual(ends, [[text, 2], [text, 9]]);
+    }
+  } finally {
+    globalThis.document = before;
+  }
 });

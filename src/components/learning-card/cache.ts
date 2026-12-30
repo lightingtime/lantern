@@ -12,7 +12,7 @@ const CACHE_REVISION = 3;
  * Everything that changes what the model is asked for. A stored card is only
  * reusable when the card design that produced it still matches today's.
  */
-export function learningCardCacheSignature(card: CardKindConfig): string {
+export function learningCardCacheSignature(card: CardKindConfig, assistSignature = ""): string {
   const modules = card.modules
     .filter((module) => module.enabled)
     .map((module) => `${module.id}:${module.density}`)
@@ -29,6 +29,7 @@ export function learningCardCacheSignature(card: CardKindConfig): string {
     card.keyTermCount,
     modules,
     customModules,
+    ...(assistSignature ? [assistSignature] : []),
   ].join("|");
 }
 

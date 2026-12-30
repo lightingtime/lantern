@@ -1,11 +1,15 @@
 //! The book index and its summaries: building it, reporting its state, and the
 //! commands that let the reader inspect and edit what was written.
 
+mod ask_book;
+pub use ask_book::*;
+
 use rusqlite::OptionalExtension;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::ai::grounding::{self, IndexStatus};
 use crate::background_jobs::{BackgroundJobs, JobKind, Priority, Submitted};
+use crate::commands::shelf_auto_status::on_index_ready;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
@@ -15,8 +19,9 @@ use crate::secrets::Secrets;
 /// concurrent build. A second press while the first is still queued answers
 /// `Building`; the queued rebuild is the one that runs.
 #[tauri::command]
-pub async fn ai_reindex_book(
+pub async fn ai_reindex_book<R: tauri::Runtime>(
     book_id: String,
+    app: AppHandle<R>,
     db: State<'_, Db>,
     jobs: State<'_, BackgroundJobs>,
 ) -> AppResult<IndexStatus> {
@@ -25,7 +30,16 @@ pub async fn ai_reindex_book(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let id = book_id.clone();
     let submitted = jobs.submit(JobKind::ForcedIndex, &id, Priority::Waiting, move || {
-        let _ = sender.send(grounding::index::force_reindex(&db, &book_id));
+        let status = grounding::index::announcing_language(
+            &app,
+            &db,
+            &book_id,
+            grounding::index::force_reindex,
+        );
+        if matches!(status, Ok(IndexStatus::Ready)) {
+            on_index_ready(&app, &db, &book_id);
+        }
+        let _ = sender.send(status);
     });
     if submitted != Submitted::Queued {
         return Ok(IndexStatus::Building);
@@ -57,12 +71,19 @@ pub async fn ai_reindex_converted_books<R: tauri::Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let book_ids = crate::commands::books::conversion_book_ids(&db)?;
         for book_id in &book_ids {
-            match grounding::index::ensure_index(&db, book_id) {
+            let status = grounding::index::announcing_language(
+                &app,
+                &db,
+                book_id,
+                grounding::index::ensure_index,
+            );
+            match status {
                 // A build already under way may have read the switch before
                 // it flipped. Queue one more behind it rather than trust it.
                 Ok(IndexStatus::Building) => {
                     grounding::index::schedule_index(app.clone(), book_id.clone(), Priority::Batch)
                 }
+                Ok(IndexStatus::Ready) => on_index_ready(&app, &db, book_id),
                 Ok(_) => {}
                 Err(error) => log::warn!("grounding index failed for {book_id}: {error}"),
             }
@@ -98,7 +119,14 @@ pub fn ai_prepare_book(
     {
         return Err(AppError::Other("BOOK_SUMMARY_AUTO_DISABLED".to_string()));
     }
-    let origin = if automatic { "auto" } else { "user" };
+    let run = if automatic {
+        grounding::summarize::Run::Follow(
+            grounding::summarize::Turn::now(&book_id)
+                .ok_or_else(|| AppError::Other("BOOK_SUMMARY_UNDER_WAY".to_string()))?,
+        )
+    } else {
+        grounding::summarize::Run::Fill
+    };
     crate::ai::router::register_request(&request_id);
     let db = db.inner().clone();
     let secrets = secrets.inner().clone();
@@ -110,8 +138,7 @@ pub fn ai_prepare_book(
             &secrets,
             &book_id,
             &request_id,
-            false,
-            origin,
+            run,
         )
         .await
         {
@@ -119,7 +146,10 @@ pub fn ai_prepare_book(
                 let event_name = format!("ai-summary-progress-{book_id}");
                 let _ = task_app.emit(
                     &event_name,
-                    serde_json::json!({ "done": 0, "total": 0, "phase": "error" }),
+                    serde_json::json!({
+                        "done": 0, "total": 0, "phase": "error",
+                        "refused": crate::ai::router::is_about_this_request(&error),
+                    }),
                 );
                 log::warn!("book overview generation failed for {book_id}: {error}");
             }
@@ -456,7 +486,7 @@ fn enter_phase<R: tauri::Runtime>(app: &AppHandle<R>, book_id: &str, phase: Inde
     emit_index_progress(app, book_id, IndexProgress::running(phase, 0, 0));
 }
 
-fn background_setup_failed(error: &AppError) -> bool {
+pub(crate) fn background_setup_failed(error: &AppError) -> bool {
     let message = error.to_string();
     message.contains("AI_BACKGROUND_NOT_CONFIGURED") || message.contains("AI_PROFILE_NOT_AVAILABLE")
 }
@@ -900,11 +930,17 @@ async fn run_index_update(
     enter_phase(app, book_id, IndexPhase::Chunk);
     let db_owned = db.clone();
     let book_owned = book_id.to_string();
+    let app_owned = app.clone();
     // Chunking is CPU and SQLite, not network, and it holds the write
     // connection for the whole pass — `spawn_blocking` keeps it off the async
     // runtime's worker threads, which the three phases after it need.
     let status = tauri::async_runtime::spawn_blocking(move || {
-        grounding::index::ensure_index(&db_owned, &book_owned)
+        grounding::index::announcing_language(
+            &app_owned,
+            &db_owned,
+            &book_owned,
+            grounding::index::ensure_index,
+        )
     })
     .await
     .map_err(|error| AppError::Other(error.to_string()))
@@ -913,6 +949,7 @@ async fn run_index_update(
     let mut embeddings_updated = false;
     let mut background_setup_failure = None;
     if status == grounding::index::IndexStatus::Ready {
+        on_index_ready(app, db, book_id);
         // One reporter per phase, built from the phase it belongs to, so the
         // two long loops below cannot end up publishing under each other's
         // step number.
@@ -1005,7 +1042,9 @@ async fn run_index_update(
         enter_phase(app, book_id, IndexPhase::Summarize);
         let fail = IndexRunFailure::at(IndexPhase::Summarize);
         let state = grounding::summarize::get_book_ai_state(db, book_id).map_err(&fail)?;
-        if !state.has_summaries || state.summaries_stale {
+        let unfinished =
+            grounding::summarize::unfinished(&db.reader(), book_id).map_err(&fail)?;
+        if !state.has_summaries || state.summaries_stale || unfinished {
             let request_id = format!("index-update-{}", uuid::Uuid::new_v4());
             crate::ai::router::register_request(&request_id);
             // Held across the await so that a stop, which drops that future
@@ -1018,13 +1057,15 @@ async fn run_index_update(
                     secrets,
                     book_id,
                     &request_id,
-                    false,
-                    "user",
+                    grounding::summarize::Run::Fill,
                 )
                 .await
                 .map_err(&fail)
             };
-            race_stop(stop, IndexPhase::Summarize, summaries).await?;
+            let left = race_stop(stop, IndexPhase::Summarize, summaries).await?;
+            if let Some(error) = left {
+                log::warn!("some chapters of {book_id} went without a summary: {error}");
+            }
             true
         } else {
             false
@@ -1140,7 +1181,7 @@ fn update_summary_content(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_overview(
     book_id: String,
     content: String,
@@ -1150,7 +1191,7 @@ pub fn update_book_overview(
     update_summary_content(&db, &sync, &book_id, None, content)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_section_summary(
     book_id: String,
     section_index: i64,
@@ -1187,12 +1228,13 @@ pub async fn ai_regenerate_book_summaries(
         &secrets,
         &book_id,
         &request_id,
-        overwrite_edited.unwrap_or(false),
-        "user",
+        grounding::summarize::Run::Rewrite {
+            overwrite_edited: overwrite_edited.unwrap_or(false),
+        },
     )
     .await;
     crate::ai::router::finish_request(&request_id);
-    result
+    result.and_then(|left| left.map_or(Ok(()), Err))
 }
 
 /// What the context-lines row in settings should show. `None` means "nothing

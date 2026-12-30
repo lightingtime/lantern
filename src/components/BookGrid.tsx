@@ -1,4 +1,5 @@
 import { memo, useCallback, useState, useEffect, useRef } from "react";
+import ShelfWindow from "./ShelfWindow";
 import { Presence } from "./presence";
 import { isReadingOnlyBook } from "./reader-settings";
 import { AlertCircle } from "./icons.ts";
@@ -17,11 +18,10 @@ import { useShelfCoverage } from "../hooks/useShelfCoverage";
 import {
   showsShelfAutoLine,
   useShelfAutoStatus,
-  wholeBookMissingFileNotice,
-  wholeBookNoModelNotice,
-  wholeBookUnavailableNotice,
 } from "../hooks/useShelfAutoStatus";
 import ShelfAutoStatusLine from "./ShelfAutoStatusLine";
+import { usePrepareBook } from "../hooks/usePrepareBook";
+import PrepareRangeSheet from "./PrepareRangeSheet";
 import Toast from "./ui/Toast";
 import { useLongPress } from "../hooks/useLongPress";
 import { SortableBookItem } from "./BookSort";
@@ -63,9 +63,11 @@ function CoverImage({ src, alt, title }: { src: string | null; alt: string; titl
 
 const BookCard = memo(function BookCard({
   book, index, staggerEntrance, entranceSize, sortable, located, columns,
-  titleClass, authorClass, autoLine, coverage, onOpen, onContextMenu, onLongPress, onRetry,
+  titleClass, authorClass, autoLine, coverage, onOpen, onContextMenu, onLongPress, actions, onPrepare,
 }: BookCardMemoProps) {
   const { t } = useTranslation();
+  // A virtualized card can mount again during the same shelf visit.
+  const [animate] = useState(() => staggerEntrance && !shelfEntranceSpent && index < (entranceSize ?? 0));
   const longPressCover = useRef<HTMLElement | null>(null);
   const longPress = useLongPress((x, y) => onLongPress(book, x, y, longPressCover.current));
   const pending = isPendingPreparation(book);
@@ -82,8 +84,8 @@ const BookCard = memo(function BookCard({
         data-press="none"
         data-haptic={book.file_missing || pending ? undefined : "light"}
         data-located={located ? "" : undefined}
-        className={`block w-full min-w-0 text-left group ${sortable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${staggerEntrance && index < (entranceSize ?? 0) ? "motion-stagger-in" : ""} ${pending ? "cursor-wait" : ""}`}
-        style={staggerEntrance ? ({ "--motion-stagger-index": Math.min(index, STAGGER_CAP) } as React.CSSProperties) : undefined}
+        className={`block w-full min-w-0 select-none text-left group ${sortable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${animate ? "motion-stagger-in" : ""} ${pending ? "cursor-wait" : ""}`}
+        style={animate ? ({ "--motion-stagger-index": Math.min(index, STAGGER_CAP) } as React.CSSProperties) : undefined}
       >
         {/* An unavailable book dims its cover, not its title and author. */}
         <div
@@ -154,7 +156,8 @@ const BookCard = memo(function BookCard({
           view={autoLine}
           title={book.title}
           compact={columns === 3}
-          onRetry={() => onRetry(book.id)}
+          actions={actions}
+          onPrepare={(chapters) => onPrepare(book, chapters)}
           className="mt-1"
         />
       )}
@@ -187,6 +190,7 @@ const STAGGER_CAP = 12;
 
 interface BookGridProps {
   books: Book[];
+  total: number;
   hasMore?: boolean;
   loadMore?: () => void;
   loadingMore?: boolean;
@@ -203,21 +207,19 @@ interface BookGridProps {
    */
   columns?: 2 | 3;
   sortable?: boolean;
-  /** Touch: the book menu's 整理顺序, which turns on the shelf's arranging mode. */
+  /** Touch: the book menu's 调整顺序, which turns on the shelf's arranging mode. */
   onArrange?: () => void;
   /** A book an import found already on the shelf: it wears its hover look
    *  (`data-located`) while `Home` scrolls to it. */
   locatedBookId?: string | null;
 }
 
-export default function BookGrid({ books, hasMore, loadMore, loadingMore, activeCollectionId, onBooksChanged, columns, trailing, sortable = false, onArrange, locatedBookId }: BookGridProps) {
-  const { t, i18n } = useTranslation();
+export default function BookGrid({ books, total, hasMore, loadMore, loadingMore, activeCollectionId, onBooksChanged, columns, trailing, sortable = false, onArrange, locatedBookId }: BookGridProps) {
   const requestOpen = useBookOpenGate();
   const navigate = useNavigate();
   const coverageOf = useShelfCoverage();
   const autoStatus = useShelfAutoStatus();
-  const [notice, setNotice] = useState<string | null>(null);
-  const noticeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const { prepare, notice, chooser } = usePrepareBook(autoStatus.actions);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -227,33 +229,6 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
   const [editBook, setEditBook] = useState<Book | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Book | null>(null);
   const [indexBookId, setIndexBookId] = useState<string | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-    };
-  }, []);
-
-  const showNotice = (message: string) => {
-    setNotice(message);
-    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-    noticeTimerRef.current = setTimeout(() => setNotice(null), 3200);
-  };
-
-  const handlePrepareWholeBook = (book: Book) => {
-    if (book.available === false) {
-      showNotice(wholeBookUnavailableNotice(t, i18n.language));
-      return;
-    }
-    if (book.file_missing) {
-      showNotice(wholeBookMissingFileNotice(t, i18n.language));
-      return;
-    }
-    const outcome = autoStatus.prepareWholeBook(book.id);
-    if (outcome === "no_background_model") {
-      showNotice(wholeBookNoModelNotice(t, i18n.language));
-    }
-  };
 
   // The staggered entrance, decided once at mount and never revisited.
   const [staggerEntrance] = useState(() => !shelfEntranceSpent);
@@ -334,8 +309,8 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
 
   return (
     <>
-      <div className={gridClass}>
-        {books.map((book, index) => {
+      <ShelfWindow books={books} total={total} className={gridClass} locatedBookId={locatedBookId} trailing={trailing}>
+        {(book, index) => {
           // Background work getting a new book ready takes the progress
           // line's place until it is done and the book has been opened.
           const auto = autoStatus.statusOf(book.id);
@@ -356,11 +331,11 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
             onOpen={clickBook}
             onContextMenu={handleContextMenu}
             onLongPress={handleLongPress}
-            onRetry={autoStatus.retry}
+            actions={autoStatus.actions}
+            onPrepare={prepare}
           />;
-        })}
-        {trailing}
-      </div>
+        }}
+      </ShelfWindow>
 
       <Presence>{contextMenu && (
         <BookContextMenu
@@ -384,15 +359,20 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
             setContextMenu(null);
             navigate(`/book/${id}`);
           }}
-          onPrepareWholeBook={
-            isPendingPreparation(contextMenu.book)
-              ? undefined
-              : () => {
-                const book = contextMenu.book;
-                setContextMenu(null);
-                handlePrepareWholeBook(book);
-              }
-          }
+          prepare={isPendingPreparation(contextMenu.book) ? undefined : {
+            view: autoStatus.statusOf(contextMenu.book.id),
+            actions: autoStatus.actions,
+            onPrepare: (chapters) => {
+              const book = contextMenu.book;
+              setContextMenu(null);
+              prepare(book, chapters);
+            },
+            onChoose: (choice) => {
+              const book = contextMenu.book;
+              setContextMenu(null);
+              chooser.ask(book, choice);
+            },
+          }}
           onMarkFinished={async () => {
             await markFinished(contextMenu.book.id);
             setContextMenu(null);
@@ -457,6 +437,7 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
 
       {hasMore && <LoadMoreSentinel loadMore={loadMore} loadingMore={loadingMore} />}
 
+      <PrepareRangeSheet chooser={chooser} />
       <Presence>{notice && (
         <Toast icon={<AlertCircle size={14} className="shrink-0 text-text-muted" />}>
           {notice}

@@ -638,7 +638,7 @@ fn prefers_silent_e(stem: &str) -> bool {
     // Single-vowel + single-consonant ending (not `w`, `x`, `y`): an un-doubled
     // consonant before `-ing`/`-ed`/`-er`/`-est` almost always marks a dropped `-e`
     // (`hoping` → `hope`, `hesitated` → `hesitate`, `dining` → `dine`).
-    if is_consonant(last) && !matches!(last, b'w' | b'x' | b'y') && is_vowel(prev) {
+    if is_consonant(last) && !matches!(last, b'w'..=b'y') && is_vowel(prev) {
         let preceded_by_vowel = len >= 3 && is_vowel(bytes[len - 3]);
         if !preceded_by_vowel {
             return true;
@@ -659,7 +659,7 @@ fn ends_with_doubleable_cvc(lemma: &str) -> bool {
     let c2 = bytes[len - 1];
     let v = bytes[len - 2];
     let c1 = bytes[len - 3];
-    is_consonant(c2) && !matches!(c2, b'w' | b'x' | b'y') && is_vowel(v) && is_consonant(c1)
+    is_consonant(c2) && !matches!(c2, b'w'..=b'y') && is_vowel(v) && is_consonant(c1)
 }
 
 fn push_unique(out: &mut Vec<String>, candidate: String) {
@@ -694,7 +694,7 @@ fn push_stem_variants(out: &mut Vec<String>, stem: &str) {
         push_unique(out, stem.to_string());
     } else {
         push_unique(out, stem.to_string());
-        if is_consonant(last) && !matches!(last, b'w' | b'x' | b'y') {
+        if is_consonant(last) && !matches!(last, b'w'..=b'y') {
             push_unique(out, format!("{stem}e"));
         }
     }

@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import { useCoarsePointer } from "../../hooks/useCoarsePointer";
+import type { FoliateView } from "../../pages/reader/foliate-types";
+import type { CardChip } from "../../pages/reader/answer-fold";
 import type { PanelSelectionSource } from "../../hooks/usePanelTextSelection";
 import { COPIED_FEEDBACK_MS } from "../../utils/clipboard";
-import { createUuid } from "../../utils/randomUuid";
 import { enqueueByKey, noteQueueKey } from "../../utils/write-queue";
 import { aiFailureSentence, type AiFailure } from "../../utils/aiFailure";
 import {
@@ -23,9 +23,10 @@ import {
   learningCardCacheEnvelope,
   learningCardCacheSignature,
 } from "./cache";
+import { readingAssistReplacementsOf } from "../../services/aiHandoff";
 import { getResponsiveLearningCardWidth, learningCardFailure } from "./config";
 import { useIsFrontMobileCard } from "./mobileCardStack";
-import { cardPosition, clampCardPoint, type CardPoint } from "./placement";
+import { cardPosition, clampCardPoint, measureCardPage, spreadSlot, type CardPage, type CardPoint } from "./placement";
 import { NO_INSETS } from "../anchored-placement";
 import { readWindowInsets } from "../viewport-bounds";
 import { cardVocabFields, moduleText, projection } from "./projection.ts";
@@ -36,14 +37,16 @@ import type {
   LearningCardActionId,
   LearningCardNote,
   LearningCardResult,
+  LearningModuleId,
   WordMemoryHint,
 } from "./types";
 import LearningCardView from "./LearningCardView";
+import type { CardWriting } from "./LearningCardModules";
 import { useRouteSwitch } from "../../hooks/useRouteSwitch";
-import { LearningCardStreamParser, settleCard } from "./streaming";
+import { answersByModel, askCard, enabledModuleIds, type CardAnswer } from "./requests";
+import { cardTransport } from "./transport";
 import {
   anotherModelToTry,
-  answeringModelOf,
   noteCardAnswer,
   type AnsweringModel,
 } from "./formatMisses";
@@ -51,14 +54,6 @@ import type { AiProfile } from "../settings/ai-profile";
 import { isProfileConfigComplete } from "../settings/ai-draft-profiles";
 import { getSetting } from "../../hooks/useSettings";
 import { getFocusableElements, trapTabKey } from "../focus-trap";
-
-interface LearningCardResponse extends LearningCardResult {
-  provenance?: {
-    profileId?: string;
-    provider?: string;
-    model?: string;
-  };
-}
 
 interface BackendNote {
   id: string;
@@ -82,9 +77,7 @@ interface LearningCardControllerProps {
   chapter?: string;
   config: CardDesignConfigV1;
   readerRect?: SerializableRect | DOMRect | null;
-  /** The page area, in viewport coordinates — read once, when the card opens.
-   *  Lets the card stand in a blank margin instead of over the text. */
-  getTextRect?: () => SerializableRect | null;
+  viewRef?: React.RefObject<FoliateView | null>;
   stackIndex?: number;
   elevated?: boolean;
   /**
@@ -95,7 +88,7 @@ interface LearningCardControllerProps {
    */
   folded?: boolean;
   /** Told whenever the answer starts or finishes being written. */
-  onLoadingChange?: (loading: boolean) => void;
+  onLoadingChange?: (loading: boolean, chip?: CardChip) => void;
   onClose: () => void;
   onFocus?: () => void;
   onLookupWord?: (event: ReactMouseEvent<HTMLElement>) => void;
@@ -121,14 +114,6 @@ interface LearningCardControllerProps {
   vocabSourceLabel?: string;
 }
 
-interface LearningCardStreamChunk {
-  delta: string;
-  reasoning_delta?: string;
-  done: boolean;
-  error?: string;
-}
-
-
 export default function LearningCardController({
   interaction,
   bookId,
@@ -137,7 +122,7 @@ export default function LearningCardController({
   chapter,
   config,
   readerRect,
-  getTextRect,
+  viewRef,
   stackIndex = 0,
   elevated = false,
   folded = false,
@@ -185,16 +170,15 @@ export default function LearningCardController({
    * try once when there is one.
    */
   const [formatHint, setFormatHint] = useState<{ tryModel: AnsweringModel | null } | null>(null);
-  const [result, setResult] = useState<LearningCardResponse>({
+  const [result, setResult] = useState<CardAnswer>({
     version: 1,
     kind: interaction.kind,
     sourceText: interaction.text,
     modules: {},
   });
   const [loading, setLoading] = useState(true);
-  useEffect(() => {
-    onLoadingChange?.(loading);
-  }, [loading, onLoadingChange]);
+  /** What is still being written, and a key that is new when the whole card is asked for again. */
+  const [writing, setWriting] = useState<CardWriting>({ key: 0, ids: [] });
   const [thinking, setThinking] = useState(false);
   const [reasoning, setReasoning] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -211,6 +195,12 @@ export default function LearningCardController({
    * instead of replacing them.
    */
   const [partial, setPartial] = useState(false);
+  /** What the last answer lost, and what the card already has beside it. */
+  const lostRef = useRef<{
+    ids: LearningModuleId[];
+    modules: LearningCardResult["modules"];
+    question: string;
+  } | null>(null);
   const [fromCache, setFromCache] = useState(false);
   const [model, setModel] = useState<string | null>(null);
   /** The running card's stream, for the line when another model wrote it. */
@@ -251,30 +241,37 @@ export default function LearningCardController({
     setResult({ version: 1, kind: interaction.kind, sourceText: interaction.text, modules: {} });
     setLoading(true);
     setThinking(false);
-    setReasoning("");
     setError(null);
     setAiFailure(null);
     setPartial(false);
     setFromCache(false);
     setModel(null);
     setFormatHint(null);
-    const requestId = createUuid();
-    setStreamEvent(`ai-learning-card-chunk-${requestId}`);
-    const card = (JSON.parse(configJson) as CardDesignConfigV1).cards[interaction.kind];
-    const cacheSignature = learningCardCacheSignature(card);
-    const allowedModuleIds = new Set(
-      card.modules
-        .filter((module) => module.enabled)
-        .map((module) => module.id),
+    setStreamEvent(null);
+    const design = JSON.parse(configJson) as CardDesignConfigV1;
+    const card = design.cards[interaction.kind];
+    const replacements = readingAssistReplacementsOf(interaction);
+    // Saved cards are also found by passage, so a word that stands in it twice
+    // is told apart here.
+    const occurrence = interaction.sentenceContext?.occurrence;
+    const cacheSignature = learningCardCacheSignature(
+      card,
+      [replacements && JSON.stringify(replacements), occurrence].filter(Boolean).join("|"),
     );
-    const parser = new LearningCardStreamParser(allowedModuleIds);
-    let active = true;
-    // The modules that finished streaming. A card that failed after showing
-    // eight modules is not a blank card, and clearing the eight to print one
-    // error is the reader losing work that arrived; nor may the finished card
-    // take back a module the reader already watched arrive.
-    const shown: LearningCardResult["modules"] = {};
-    let unlisten: UnlistenFn | undefined;
+    // A retry after part of the card was lost asks for that part alone; what
+    // the reader already has stays. Trying another model asks it for the whole
+    // card, so its answer is not patched into the one that disappointed.
+    const question = JSON.stringify([cacheSignature, interaction.text, interaction.context ?? null, pinnedProfileId]);
+    const kept = lostRef.current?.question === question ? lostRef.current : null;
+    const ids = kept?.ids ?? enabledModuleIds(design, interaction.kind);
+    if (kept) {
+      setResult((current) => ({ ...current, modules: kept.modules }));
+    } else {
+      setReasoning("");
+    }
+    setWriting(({ key }) => ({ key: kept ? key : key + 1, ids }));
+    const controller = new AbortController();
+    const { signal } = controller;
     // Reasoning arrives token by token. Coalescing a frame's worth of it into
     // one update keeps a model that thinks for a minute from re-rendering the
     // card thousands of times, exactly as the chat stream does.
@@ -282,7 +279,7 @@ export default function LearningCardController({
     let reasoningFrame: number | null = null;
     const flushReasoning = () => {
       reasoningFrame = null;
-      if (!active || !pendingReasoning) return;
+      if (signal.aborted || !pendingReasoning) return;
       const delta = pendingReasoning;
       pendingReasoning = "";
       setReasoning((current) => current + delta);
@@ -297,154 +294,132 @@ export default function LearningCardController({
         invoke<AiProfile[]>("ai_list_profiles"),
         getSetting("ai_reading_profile_id"),
       ]).catch((): [AiProfile[], null] => [[], null]);
-      if (!active) return;
+      if (signal.aborted) return;
       const other = anotherModelToTry(profiles, discussionProfileId, by, isProfileConfigComplete);
       setFormatHint({ tryModel: other ? { profileId: other.id, model: other.model } : null });
     };
 
     const run = async () => {
-      try {
-        // The lookup cache is keyed by book, so a bookless card asks the model
-        // every time rather than reading somebody else's cached answer.
-        if (retry === 0 && bookId) {
-          const cached = await invoke<{ result_json?: string | null } | null>("get_cached_lookup", {
-            bookId,
-            lookupText: interaction.text,
-            cfi: interaction.location || null,
-            contextSentence: interaction.context || null,
-          }).catch(() => null);
-          const reusable = cachedLearningCardResult(
-            cached?.result_json,
-            interaction.kind,
-            cacheSignature,
-          );
-          if (!active) return;
-          if (reusable) {
-            setResult(reusable);
-            setLoading(false);
-            setFromCache(true);
-            if (interaction.kind === "word") onLookupSuccessRef.current?.(interaction);
-            return;
-          }
-        }
-
-        // A cache miss is the point where an AI request actually begins. Show
-        // the reasoning region immediately, even when this provider has not
-        // emitted its first reasoning token yet.
-        setThinking(true);
-        unlisten = await listen<LearningCardStreamChunk>(
-          `ai-learning-card-chunk-${requestId}`,
-          (event) => {
-            if (!active || event.payload.done) return;
-            if (!event.payload.delta) {
-              // A model that reasons before it answers sends nothing but
-              // reasoning for as long as it thinks — up to a minute on some.
-              // Showing that beats a spinner indistinguishable from a hang.
-              if (event.payload.reasoning_delta) {
-                setThinking(true);
-                pendingReasoning += event.payload.reasoning_delta;
-                if (reasoningFrame === null) {
-                  reasoningFrame = requestAnimationFrame(flushReasoning);
-                }
-              }
-              return;
-            }
-            flushReasoning();
-            setThinking(false);
-            const streamedModules = parser.push(event.payload.delta);
-            if (Object.keys(streamedModules).length === 0) return;
-            Object.assign(shown, streamedModules);
-            setResult((current) => ({
-              ...current,
-              modules: { ...current.modules, ...streamedModules },
-            }));
-          },
-        );
-        if (!active) {
-          unlisten();
-          unlisten = undefined;
-          return;
-        }
-
-        const response = await invoke<LearningCardResponse>("ai_learning_card", {
-          text: interaction.text,
-          context: interaction.context,
-          kind: interaction.kind,
-          bookTitle: opened.bookTitle || null,
-          bookAuthor: opened.bookAuthor || null,
-          chapter: opened.chapter || null,
-          cardConfig: configJson,
-          requestId,
-          // A hand-pressed retry means "try anyway": the route stops treating
-          // a resting model as out of play for this one request.
-          retry: retry > 0,
-          profileId: pinnedProfileId,
-        });
-        if (!active) return;
-        const finished = settleCard(response, shown);
-        setResult(finished);
-        setModel(response.provenance?.model || null);
-        if (response.provenance?.profileId) {
-          void countAnswer(
-            { profileId: response.provenance.profileId, model: response.provenance.model ?? "" },
-            response.complete === false,
-          );
-        }
-        setLoading(false);
-        setThinking(false);
-        if (interaction.kind === "word") onLookupSuccessRef.current?.(interaction);
-        // Part of the card never reached the reader. What did is worth
-        // showing, but it must not become the cached answer for the next lookup.
-        if (response.complete === false) {
-          setError(t("learningCard.sectionsMissing"));
-          setPartial(true);
-          return;
-        }
-        // Same reason as the read above: a lookup record belongs to a book.
-        if (!bookId) return;
-        const projected = projection(finished);
-        invoke("save_lookup_record", {
+      // The lookup cache is keyed by book, so a bookless card asks the model
+      // every time rather than reading somebody else's cached answer.
+      if (retry === 0 && bookId) {
+        const cached = await invoke<{ result_json?: string | null } | null>("get_cached_lookup", {
           bookId,
           lookupText: interaction.text,
-          contextSentence: interaction.context || null,
-          chapter: opened.chapter || null,
           cfi: interaction.location || null,
-          definition: projected.definition,
-          contextExplanation: projected.contextExplanation,
-          resultJson: learningCardCacheEnvelope(finished, cacheSignature),
-          providerProfileId: response.provenance?.profileId || null,
-          model: response.provenance?.model || null,
-        }).then(() => {
-          window.dispatchEvent(new CustomEvent("lookup-record-changed", { detail: { bookId, cfi: interaction.location, word: interaction.text } }));
-        }).catch(() => {});
-      } catch (reason) {
-        if (!active) return;
-        const message = reason instanceof Error ? reason.message : String(reason);
-        const { key, aiFailure: failure } = learningCardFailure(message);
-        setAiFailure(failure);
-        setError(failure ? aiFailureSentence(failure, t) : key ? t(key) : message);
-        // A card the model wrote but nothing of which could be read.
-        const missedBy = answeringModelOf(message);
-        if (missedBy) void countAnswer(missedBy, true);
-        // Nothing is written to the lookup cache on this path — `save_lookup_record`
-        // only ever runs on the success branch above — so a salvaged card is
-        // shown once and never reused as if it were whole.
-        setPartial(Object.keys(shown).length > 0);
-        setLoading(false);
-        setThinking(false);
-      } finally {
-        unlisten?.();
-        unlisten = undefined;
+          contextSentence: interaction.context || null,
+        }).catch(() => null);
+        const reusable = cachedLearningCardResult(
+          cached?.result_json,
+          interaction.kind,
+          cacheSignature,
+        );
+        if (signal.aborted) return;
+        if (reusable) {
+          setResult(reusable);
+          setLoading(false);
+          setFromCache(true);
+          if (interaction.kind === "word") onLookupSuccessRef.current?.(interaction);
+          return;
+        }
       }
+
+      // A cache miss is the point where an AI request actually begins. Show
+      // the reasoning region immediately, even when this provider has not
+      // emitted its first reasoning token yet. Not when only the lost parts are
+      // asked for: it would push down the text the reader is in.
+      setThinking(!kept);
+      const { card: answered, missing, failure, answers } = await askCard(cardTransport, {
+        question: {
+          text: interaction.text,
+          context: interaction.context,
+          occurrence,
+          weaveReplacements: replacements,
+          kind: interaction.kind,
+          bookTitle: opened.bookTitle,
+          bookAuthor: opened.bookAuthor,
+          chapter: opened.chapter,
+          config: design,
+        },
+        ids,
+        signal,
+        // A hand-pressed retry means "try anyway": the route stops treating
+        // a resting model as out of play for this one request.
+        retry: retry > 0,
+        profileId: pinnedProfileId,
+        onStream: setStreamEvent,
+        onReasoning: kept ? undefined : (delta) => {
+          // A model that reasons before it answers sends nothing but
+          // reasoning for as long as it thinks — up to a minute on some.
+          // Showing that beats a spinner indistinguishable from a hang.
+          pendingReasoning += delta;
+          if (reasoningFrame === null) reasoningFrame = requestAnimationFrame(flushReasoning);
+        },
+        onAnswering: () => {
+          flushReasoning();
+          setThinking(false);
+        },
+        onWaiting: (waiting) => setWriting(({ key }) => ({ key, ids: waiting })),
+        onModules: (arrived) => {
+          setResult((current) => ({ ...current, modules: { ...current.modules, ...arrived } }));
+        },
+      });
+      if (signal.aborted) return;
+      for (const { by, lost } of answersByModel(answers)) void countAnswer(by, lost);
+      const finished: CardAnswer = {
+        ...answered,
+        modules: { ...kept?.modules, ...answered.modules },
+      };
+      const partial = Object.keys(finished.modules).length > 0;
+      setLoading(false);
+      setThinking(false);
+      if (partial) {
+        setResult(finished);
+        setModel(finished.provenance?.model || null);
+      }
+      // Part of the card never reached the reader. What did is worth showing,
+      // but it must not become the cached answer for the next lookup, and a
+      // retry asks for the rest alone.
+      lostRef.current = partial && missing.length > 0
+        ? { ids: missing, modules: finished.modules, question }
+        : null;
+      if (missing.length > 0 || failure !== null) {
+        if (failure === null) {
+          setError(t("learningCard.sectionsMissing"));
+        } else {
+          const message = failure instanceof Error ? failure.message : String(failure);
+          const { key, aiFailure: routeFailure } = learningCardFailure(message);
+          setAiFailure(routeFailure);
+          setError(routeFailure ? aiFailureSentence(routeFailure, t) : key ? t(key) : message);
+        }
+        setPartial(partial);
+        if (partial && failure === null && interaction.kind === "word") onLookupSuccessRef.current?.(interaction);
+        return;
+      }
+      if (interaction.kind === "word") onLookupSuccessRef.current?.(interaction);
+      // Same reason as the read above: a lookup record belongs to a book.
+      if (!bookId) return;
+      const projected = projection(finished);
+      invoke("save_lookup_record", {
+        bookId,
+        lookupText: interaction.text,
+        contextSentence: interaction.context || null,
+        chapter: opened.chapter || null,
+        cfi: interaction.location || null,
+        definition: projected.definition,
+        contextExplanation: projected.contextExplanation,
+        resultJson: learningCardCacheEnvelope(finished, cacheSignature),
+        providerProfileId: finished.provenance?.profileId || null,
+        model: finished.provenance?.model || null,
+      }).then(() => {
+        window.dispatchEvent(new CustomEvent("lookup-record-changed", { detail: { bookId, cfi: interaction.location, word: interaction.text } }));
+      }).catch(() => {});
     };
 
-    run();
+    void run();
     return () => {
-      active = false;
       if (reasoningFrame !== null) cancelAnimationFrame(reasoningFrame);
-      unlisten?.();
-      unlisten = undefined;
-      invoke("ai_cancel", { requestId }).catch(() => {});
+      controller.abort();
     };
   }, [bookId, configJson, interaction, opened, pinnedProfileId, retry, t]);
 
@@ -478,9 +453,17 @@ export default function LearningCardController({
   // effect would arm nothing and never run again: no focus, no Escape, no Tab
   // trap, for as long as the sheet is open.
   const mounted = !coarsePointer || isFrontMobileCard;
+  // `folded` is in the list for the same reason: a card the ear brings back
+  // must take focus again, or its Escape listener never hears a key.
+  // `onClose` is not: the reader passes a new one on every render, and taking
+  // focus back then pulls it out of a note being typed beside the card.
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
   useEffect(() => {
     const wrapper = wrapperRef.current;
-    if (!wrapper) return;
+    if (!wrapper || folded) return;
     // The card itself takes focus, not its first control.
     //
     // Focusing the first control (the pronounce button, as it happens) drew a
@@ -493,7 +476,7 @@ export default function LearningCardController({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -503,24 +486,48 @@ export default function LearningCardController({
     };
     wrapper.addEventListener("keydown", onKeyDown);
     return () => wrapper.removeEventListener("keydown", onKeyDown);
-  }, [onClose, mounted]);
+  }, [mounted, folded]);
 
   const bounds = readerRect ?? null;
-  const availableWidth = bounds?.width ?? window.innerWidth;
+  const [textRect, setTextRect] = useState<CardPage | null>(null);
+  const placed = useRef(false);
+  const lastPage = useRef(textRect);
+  // A paginator reflow can finish after the pane has resized. Coalesce its
+  // relocates and let a turn fold the card before resolving another CFI.
+  useLayoutEffect(() => {
+    const view = viewRef?.current;
+    if (!view || coarsePointer || folded) return;
+    let frame = 0;
+    const refresh = () => {
+      const next = measureCardPage(view, interaction, lastPage.current);
+      if (!next) return;
+      lastPage.current = next;
+      setTextRect(next);
+    };
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(refresh);
+    };
+    refresh();
+    if (!lastPage.current || view.renderer?.scrolled) return;
+    view.addEventListener("relocate", schedule);
+    return () => {
+      cancelAnimationFrame(frame);
+      view.removeEventListener("relocate", schedule);
+    };
+  }, [viewRef, coarsePointer, folded, interaction, bounds]);
+  const readerWidth = bounds?.width ?? window.innerWidth;
+  const slot = spreadSlot(textRect, readerWidth);
+  const chip = !slot ? undefined : loading ? "pending" : error ? "failed" : "ready";
+  useEffect(() => {
+    onLoadingChange?.(loading, chip);
+  }, [loading, chip, onLoadingChange]);
+  const availableWidth = slot ?? readerWidth;
   const width = getResponsiveLearningCardWidth(
     interaction.kind,
     config.cards[interaction.kind],
     availableWidth,
   );
-  // Measured once, on the frame the card opens. Where the card stands is a
-  // decision, not a live binding: re-reading it every render would have the
-  // card jump sides when a panel opens under it, and it can be dragged anyway.
-  //
-  // Coarse pointer skips this pixel geometry entirely. `BottomSheet` pins
-  // itself to the viewport with plain CSS, not `cardPosition`'s desktop
-  // cascade math, so there is nothing here for a touch session to read —
-  // `textRect` is never measured and `cardPosition` is never called.
-  const [textRect] = useState(() => (coarsePointer ? null : (getTextRect?.() ?? null)));
   // The window's own chrome (macOS traffic lights, a phone's status bar): the
   // reader pane runs underneath it, so the card has to be told to stay off it.
   const [insets] = useState(() => (coarsePointer ? NO_INSETS : readWindowInsets()));
@@ -571,6 +578,13 @@ export default function LearningCardController({
       window.removeEventListener("resize", clampCurrent);
     };
   }, [coarsePointer, updatePosition]);
+
+  // A drag belongs to this layout. A new spread or a reopened card gets its own slot.
+  useLayoutEffect(() => {
+    if (folded || !textRect || (placed.current && !slot)) return;
+    placed.current = true;
+    updatePosition({ left: initialPosition.left, top: initialPosition.top });
+  }, [folded, textRect, slot, initialPosition.left, initialPosition.top, updatePosition]);
 
   const onDragPointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (event.button !== 0) return;
@@ -724,6 +738,7 @@ export default function LearningCardController({
       availableWidth={availableWidth}
       maxHeight={coarsePointer ? undefined : initialPosition.maxHeight}
       loading={loading}
+      writing={writing}
       thinking={thinking}
       reasoning={reasoning}
       error={error}
@@ -788,7 +803,7 @@ export default function LearningCardController({
     // `useLearningCards` exists for exactly this kind of accumulation.
     if (!isFrontMobileCard) return null;
     return (
-      <BottomSheet open onClose={onClose} manageFocus={false} scroll={false}>
+      <BottomSheet inline open onClose={onClose} manageFocus={false} scroll={false}>
         <div
           ref={wrapperRef}
           tabIndex={-1}
@@ -808,9 +823,10 @@ export default function LearningCardController({
       // Folding goes toward the ear on the right edge: a short fade and a few
       // pixels' drift, and the same way back.
       className={[
-        "motion-pop fixed outline-none transition-[opacity,translate,visibility] duration-[var(--motion-fast)] ease-[var(--ease-out-soft)] motion-reduce:transition-none",
+        "motion-pop fixed outline-none transition-[opacity,translate,scale,visibility] duration-[var(--motion-fast)] ease-[var(--ease-out-soft)] motion-reduce:transition-none",
         // The card last touched sits one above its siblings on the float layer.
         elevated ? "z-[calc(var(--layer-float)+1)]" : "z-(--layer-float)",
+        folded && slot ? "scale-90 origin-bottom-right" : "",
         folded ? "invisible pointer-events-none translate-x-3 opacity-0" : "",
       ].join(" ")}
       style={{ left: position.left, top: position.top }}

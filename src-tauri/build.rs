@@ -6,7 +6,9 @@ use std::process::Command;
 const PDFIUM_VERSION: &str = "chromium/7857";
 
 fn main() {
+    guard_sync_repair_test_cfg();
     emit_build_metadata();
+    emit_test_build_name();
     // Must run before `tauri_build::build()` — Tauri validates that any
     // `bundle.macOS.frameworks` / `bundle.resources` paths exist at config
     // load time, and `tauri.<platform>.conf.json` overlays point at the
@@ -59,6 +61,30 @@ fn emit_build_metadata() {
     println!("cargo:rustc-env=LANTERN_BUILD_DATE={date}");
     println!("cargo:rustc-env=LANTERN_BUILD_CHANNEL={channel}");
     println!("cargo:rustc-env=LANTERN_UPSTREAM_BASELINE={upstream}");
+}
+
+/// The name `scripts/tauri.mjs` gave this build, or `release`, and the
+/// identifier it is packaged under. Both arrive in the config the Tauri CLI
+/// passes on, the one channel that also reaches the cargo run Xcode starts for
+/// the iPhone.
+fn emit_test_build_name() {
+    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
+    let config = env::var("TAURI_CONFIG")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .unwrap_or_default();
+    let text = |pointer: &str, default: &str| {
+        let value = config.pointer(pointer).and_then(|value| value.as_str());
+        value.unwrap_or(default).to_string()
+    };
+    println!(
+        "cargo:rustc-env=LANTERN_BUILD_NAME={}",
+        text("/plugins/lantern/testBuild", "release")
+    );
+    println!(
+        "cargo:rustc-env=LANTERN_IDENTIFIER={}",
+        text("/identifier", "com.klaragraff.lantern")
+    );
 }
 
 fn git_value<const N: usize>(args: [&str; N]) -> Option<String> {
@@ -207,5 +233,17 @@ fn cleanup_empty_parents(extracted: &Path, stop_at: &Path) {
             break;
         }
         cur = p.parent();
+    }
+}
+
+/// `--cfg lantern_sync_repair_test` turns `sync::SYNC_REPAIR_ENABLED` on for
+/// test builds only (CI job `Sync repair on`). A release build with it would
+/// write sync data that shipped versions cannot read, so it fails here.
+fn guard_sync_repair_test_cfg() {
+    println!("cargo::rustc-check-cfg=cfg(lantern_sync_repair_test)");
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    let on = env::var("CARGO_CFG_LANTERN_SYNC_REPAIR_TEST").is_ok();
+    if on && env::var("PROFILE").as_deref() == Ok("release") {
+        panic!("lantern_sync_repair_test is for test builds only; remove it from RUSTFLAGS");
     }
 }

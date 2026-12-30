@@ -264,17 +264,21 @@ export interface PassiveVocabGlossBox {
   right: number;
   top: number;
   bottom: number;
+  /** The sides of the text column the word stands in: the page cuts off what goes far past them. */
+  column?: { left: number; right: number };
 }
 
 /**
- * How far right each gloss has to move so it stops sitting on its neighbour.
+ * How far each gloss has to move sideways so it stops sitting on its neighbour
+ * and stays within the text column. Positive is to the right.
  *
  * A gloss is centred on its word and allowed to be wider than it, so two
  * annotated words close together on the same line overlap. Boxes are grouped
  * into rows by vertical overlap — the only reliable way to tell "same line"
  * apart from "the line below" without knowing the line height — then each row
  * is swept left to right, nudging any box that starts before the previous one
- * ended.
+ * ended, and then back from the right edge of the column. A gloss wider than
+ * its column stays centred.
  *
  * Pure and index-aligned with its input: `shifts[i]` belongs to `boxes[i]`. A
  * box with a non-finite coordinate (a document mid-teardown, a fake DOM that
@@ -288,8 +292,6 @@ export function passiveVocabGlossShifts(boxes: readonly PassiveVocabGlossBox[], 
       Number.isFinite(box.left) && Number.isFinite(box.right)
       && Number.isFinite(box.top) && Number.isFinite(box.bottom)
     ));
-  if (usable.length < 2) return shifts;
-
   usable.sort((left, right) => left.box.top - right.box.top || left.box.left - right.box.left);
   const rows: { top: number; bottom: number; items: typeof usable }[] = [];
   for (const entry of usable) {
@@ -309,12 +311,25 @@ export function passiveVocabGlossShifts(boxes: readonly PassiveVocabGlossBox[], 
     row.items.sort((left, right) => left.box.left - right.box.left);
     let occupiedRight = -Infinity;
     for (const { box, index } of row.items) {
-      const shift = Math.max(0, occupiedRight + gap - box.left);
+      const shift = Math.max(0, occupiedRight + gap - box.left, (columnFor(box)?.left ?? box.left) - box.left);
       shifts[index] = shift;
       occupiedRight = box.right + shift;
     }
+    let freeRight = Infinity;
+    for (const { box, index } of row.items.slice().reverse()) {
+      const limit = Math.min(freeRight, columnFor(box)?.right ?? Infinity);
+      const over = box.right + shifts[index] - limit;
+      if (over > 0) shifts[index] -= over;
+      // Glosses of the column to the left end long before this one starts.
+      freeRight = box.left + shifts[index] - gap;
+    }
   }
   return shifts;
+}
+
+/** The column a gloss has to stay in, or nothing when it could not fit there anyway. */
+function columnFor({ left, right, column }: PassiveVocabGlossBox) {
+  return column && right - left <= column.right - column.left ? column : undefined;
 }
 
 export interface PassiveVocabSettingsMutation {
@@ -743,20 +758,12 @@ export function passiveVocabRubyCss() {
 }
 
 /**
- * Nudge glosses that would sit on top of each other. Measured once, after every
+ * Nudge glosses that would sit on top of each other or run off the page. Measured once, after every
  * annotation in the document is in place — measuring as each one is inserted
  * would read positions that the next insertion invalidates.
  */
 export function spreadGlosses(wrappers: HTMLElement[]) {
-  if (wrappers.length < 2) {
-    // Nothing left to keep apart: a gloss that lost its neighbour re-centres.
-    for (const wrapper of wrappers) {
-      if (wrapper.style.getPropertyValue("--lantern-passive-vocab-shift")) {
-        wrapper.style.removeProperty("--lantern-passive-vocab-shift");
-      }
-    }
-    return;
-  }
+  if (wrappers.length === 0) return;
   let boxes: PassiveVocabGlossBox[];
   try {
     boxes = glossBoxes(wrappers);
@@ -769,7 +776,8 @@ export function spreadGlosses(wrappers: HTMLElement[]) {
   // no new layout. A gloss whose nudge did not change is not touched, so a
   // lookup restyles only the line it changed.
   shifts.forEach((shift, index) => {
-    const value = shift > 0 ? `${Math.round(shift)}px` : "";
+    const pixels = Math.round(shift);
+    const value = pixels ? `${pixels}px` : "";
     const style = wrappers[index].style;
     if (style.getPropertyValue("--lantern-passive-vocab-shift") === value) return;
     if (value) style.setProperty("--lantern-passive-vocab-shift", value);
@@ -826,11 +834,41 @@ function glossBoxes(wrappers: HTMLElement[]): PassiveVocabGlossBox[] {
         right: centre + width / 2,
         top: rect.top - height,
         bottom: rect.top,
+        column: columnOf(wrapper, rect),
       };
     });
   } finally {
     for (const { probe } of styles) probe?.remove();
   }
+}
+
+const TEXT_BLOCK = "p, li, dd, dt, blockquote, td, th, h1, h2, h3, h4, h5, h6, figcaption, div, section, article, body";
+
+/** The part of the word's own paragraph in the column where the word stands. */
+function columnOf(wrapper: HTMLElement, word: DOMRect): PassiveVocabGlossBox["column"] {
+  const parts = wrapper.closest?.(TEXT_BLOCK)?.getClientRects?.() ?? [];
+  const centre = (word.left + word.right) / 2;
+  const part = Array.from(parts).find((rect) => (
+    rect.left <= centre && centre <= rect.right && rect.top < word.bottom && word.top < rect.bottom
+  ));
+  return part && { left: part.left, right: part.right };
+}
+
+const layoutWatchers = new WeakMap<Document, ResizeObserver>();
+
+/** A page of another width breaks its lines elsewhere, so words come to and leave its edges. */
+function respreadOnResize(doc: Document) {
+  const view = doc.defaultView;
+  if (!view?.ResizeObserver || !doc.body || layoutWatchers.has(doc)) return;
+  let frame = 0;
+  const watcher = new view.ResizeObserver(() => {
+    view.cancelAnimationFrame(frame);
+    frame = view.requestAnimationFrame(() => {
+      spreadGlosses(Array.from(doc.querySelectorAll<HTMLElement>(`ruby[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}]`)));
+    });
+  });
+  watcher.observe(doc.body);
+  layoutWatchers.set(doc, watcher);
 }
 
 /** Last-resort width for a gloss, in the same font the `::before` rule sets. */
@@ -1262,6 +1300,7 @@ export function installPassiveVocabAnnotations(options: PassiveVocabDomInstallOp
       }
     }
     spreadGlosses(rubies);
+    respreadOnResize(doc);
   }
   // Only pay for the stylesheet and the two listeners on pages that actually
   // carry a marker.
@@ -1348,6 +1387,7 @@ export function updatePassiveVocabAnnotations(options: PassiveVocabDomInstallOpt
   // `spreadGlosses` measures without the shifts (they only move the gloss
   // sideways) and rewrites just the ones that changed.
   spreadGlosses(rubies);
+  if (rubies.length > 0) respreadOnResize(doc);
   return true;
 }
 

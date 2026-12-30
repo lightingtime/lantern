@@ -58,3 +58,10 @@ test("the standalone reader book mark opens the main library", async () => {
     "every standalone header variant must expose the return action",
   );
 });
+
+test("a passage handed over from the page puts the cursor in the composer", async () => {
+  const panel = await readRepo("src/components/AiPanel.tsx");
+
+  assert.match(panel, /if \(!coarsePointer\) composerRef\.current\?\.focus\(/);
+  assert.equal(panel.match(/onContextConsumed\?\.\(\);\s*focusComposer\(\);/g)?.length, 2);
+});

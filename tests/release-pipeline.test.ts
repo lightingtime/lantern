@@ -347,6 +347,9 @@ test("the expected asset list is the seven files releases carry today", () => {
 // Wiring
 // ---------------------------------------------------------------------------
 
+/** release.yml's answer to "does this run include the iPhone". */
+const IPHONE_SWITCH = "github.event_name == 'push' || inputs.testflight == true";
+
 test("release.yml reads the notes file and no longer carries placeholder bodies", () => {
   const workflow = repoFile(".github/workflows/release.yml");
   assert.doesNotMatch(workflow, /的安装包已准备完成/);
@@ -403,7 +406,8 @@ test("release-tag.yml checks everything before it tags, then runs release.yml on
   assert.match(release, /TAG: \$\{\{ github\.ref_type == 'tag' && github\.ref_name \|\| inputs\.tag \}\}/);
   assert.match(release, /REHEARSAL: \$\{\{ github\.ref_type != 'tag' \}\}/);
   assert.match(release, /SIGN_MAC: \$\{\{ github\.ref_type != 'tag' && inputs\.sign_mac == true \}\}/);
-  assert.doesNotMatch(release, /github\.event_name/);
+  // Only the iPhone switch may ask how the run started (next test).
+  assert.doesNotMatch(release.replaceAll(IPHONE_SWITCH, ""), /github\.event_name/);
   // Auto-publish: release-tag.yml asks for it by default; release.yml
   // publishes only a notarized, complete stable release on a tag.
   assert.match(workflow, /inputs\[publish\]=\$PUBLISH/);
@@ -421,6 +425,58 @@ test("release-tag.yml checks everything before it tags, then runs release.yml on
   ]) assert.ok(publish.slice(0, 600).includes(gate), `publish waits for ${gate}`);
   // It comes after the asset check, so a failed check stops it.
   assert.ok(release.indexOf("- name: Publish the release") > release.indexOf("node scripts/release-assets.mjs"));
+});
+
+/** Run a workflow expression that is also plain JavaScript. */
+const evaluate = (expression: string, github: object, inputs: object, needs: object = {}) =>
+  new Function("github", "inputs", "needs", `return ${expression};`)(github, inputs, needs);
+
+test("the iPhone goes to TestFlight only when asked for, and a lost answer means no", () => {
+  const tagging = repoFile(".github/workflows/release-tag.yml");
+  const release = repoFile(".github/workflows/release.yml");
+  const input = (workflow: string) => /^      testflight:\n        description: .*\n        type: boolean\n        default: (\w+)$/m.exec(workflow)?.[1];
+
+  // On by default for the person starting a release; handed over by name.
+  assert.equal(input(tagging), "true");
+  assert.match(tagging, /^      TESTFLIGHT: \$\{\{ inputs\.testflight \}\}$/m);
+  assert.match(tagging, /-f "inputs\[testflight\]=\$TESTFLIGHT"/);
+  // Off by default where it is received, so nothing passed is nothing uploaded.
+  assert.equal(input(release), "false");
+
+  // One expression decides, for the job and for the notes.
+  assert.equal(release.split(`\${{ ${IPHONE_SWITCH} }}`).length - 1, 2);
+  const decide = (event_name: string, inputs: object) => evaluate(IPHONE_SWITCH, { event_name }, inputs);
+  assert.equal(decide("push", {}), true);
+  assert.equal(decide("workflow_dispatch", { testflight: true }), true);
+  assert.equal(decide("workflow_dispatch", { testflight: false }), false);
+  assert.equal(decide("workflow_dispatch", { testflight: false, testflight_public: true }), false);
+  assert.equal(decide("workflow_dispatch", {}), false);
+
+  // The only job that calls the iPhone workflow waits for that answer.
+  assert.equal(release.split("ios-testflight.yml\n").length - 1, 1);
+  const job = release.slice(release.indexOf("\n  testflight:\n"));
+  const condition = /^    if: (.+)$/m.exec(job)![1];
+  const runs = (testflight: string) => evaluate(condition, {}, {}, { prepare: { outputs: { testflight } } });
+  assert.deepEqual([runs("true"), runs("false"), runs("")], [true, false, false]);
+
+  // Publishing doesn't wait for the iPhone job, skipped or not.
+  assert.match(release, /^  release-notes:\n    needs: \[prepare, build-macos, build-windows, build-android\]$/m);
+  assert.doesNotMatch(release, /needs\.testflight/);
+
+  // Every rendering of the release page is told.
+  const bodies = release.match(/release-notes\.mjs body .*/g)!;
+  assert.equal(bodies.length, 3);
+  for (const line of bodies) assert.match(line, /--iphone "\$IPHONE"/);
+});
+
+test("a release without the iPhone doesn't mention one, on its page or in the update prompt", () => {
+  const body = renderReleaseBody(SOURCE, { tag: "v4.1.0", repo: "o/r", build: BUILD, iphone: false });
+  assert.doesNotMatch(body, /iPhone|iOS|TestFlight|浮动栏|floating bar/);
+  assert.match(body, /红绿灯/);
+  assert.match(body, /`Lantern_4\.1\.0_aarch64\.dmg`/);
+  assert.doesNotMatch(notesForUpdater(body)!, /iPhone|浮动栏/);
+  // At build time too, which is what latest.json first carries.
+  assert.doesNotMatch(renderReleaseBody(SOURCE, { tag: "v4.1.0", repo: "o/r", iphone: false }), /iPhone|浮动栏/);
 });
 
 test("android-build.yml signs with the release key only when release.yml asks", () => {

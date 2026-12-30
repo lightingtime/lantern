@@ -74,10 +74,6 @@ const TTS_SETTING_KEYS: &[&str] = &[
     "tts_voice_uk",
     "tts_voice_us",
     "tts_speed",
-    "tts_protocol",
-    "tts_mimo_voice",
-    "tts_mimo_style",
-    "tts_clone_sample",
 ];
 const TTS_SECRET: &str = "tts_api_key";
 
@@ -1088,6 +1084,14 @@ pub fn reconcile(
     store: &dyn RecordStore,
     device: &str,
 ) -> AppResult<Outcome> {
+    // Checked again here, under the run lock and after any network the
+    // caller did first (the drive's `prepare`): the switch can be turned off
+    // while a pass waits on the Keychain or the drive, and the window no
+    // longer blocks meanwhile. Reading local state after that would send an
+    // edit or a deletion made "only on this device" to every other one.
+    if !is_enabled(db) {
+        return Ok(Outcome::default());
+    }
     let store_name = store.name();
     let now = crate::time::now_ms();
 
@@ -1453,6 +1457,10 @@ pub fn run_once(app: &AppHandle, with_drive: bool) {
     let Ok(_guard) = RUN_LOCK.lock() else {
         return;
     };
+    // Switched off while this pass waited for the lock.
+    if !is_enabled(&db) {
+        return;
+    }
     let mut changed_here = false;
 
     if crate::platform::keychain::on_this_platform() {
@@ -1590,6 +1598,21 @@ pub fn ai_config_sync_set_enabled(
     db: tauri::State<'_, Db>,
     secrets: tauri::State<'_, Secrets>,
 ) -> AppResult<()> {
+    set_enabled(&db, secrets.inner().clone(), enabled).map(drop)
+}
+
+/// Write the switch, then forget what was synced on a thread of its own.
+///
+/// Forgetting waits for [`RUN_LOCK`], which a pass holds through the whole
+/// Keychain and drive round (a drive request may take minutes to time out).
+/// This command runs on the main thread, so waiting here froze the window
+/// for as long as the pass took. The order is kept: the forget still lands
+/// after the running pass and before the pass the nudge asks for.
+fn set_enabled(
+    db: &Db,
+    secrets: Secrets,
+    enabled: bool,
+) -> AppResult<std::thread::JoinHandle<()>> {
     db.conn
         .lock()
         .map_err(|e| AppError::Other(e.to_string()))?
@@ -1598,16 +1621,25 @@ pub fn ai_config_sync_set_enabled(
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![ENABLED_SETTING, if enabled { "true" } else { "false" }],
         )?;
-    // Turning it back on later is then a fresh join: nothing is deleted,
-    // and where both sides have a version the later edit wins.
-    let _guard = RUN_LOCK
-        .lock()
-        .map_err(|e| AppError::Other(e.to_string()))?;
-    forget_synced(&secrets, None)?;
-    if enabled {
-        nudge();
-    }
-    Ok(())
+    std::thread::Builder::new()
+        .name("ai-config-sync-switch".into())
+        .spawn(move || {
+            // Turning it back on later is then a fresh join: nothing is
+            // deleted, and where both sides have a version the later edit
+            // wins.
+            let Ok(_guard) = RUN_LOCK.lock() else {
+                log::warn!("credential sync: run lock poisoned; switch not applied");
+                return;
+            };
+            if let Err(error) = forget_synced(&secrets, None) {
+                log::warn!("credential sync: could not reset after the switch: {error}");
+                return;
+            }
+            if enabled {
+                nudge();
+            }
+        })
+        .map_err(|e| AppError::Other(e.to_string()))
 }
 
 #[tauri::command]

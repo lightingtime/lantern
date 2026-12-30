@@ -75,12 +75,14 @@ pub use convert_prepare::{
     book_conversion_available, get_converted_book_path, resume_interrupted_book_conversions,
     retry_book_conversion, schedule_pending_book_conversions,
 };
-pub(crate) use format::source_sha256;
+pub(crate) use format::{source_sha256, source_sha256_cached};
 pub(crate) use source_hash_backfill::spawn_on_start as spawn_source_hash_backfill;
+pub(crate) use source_hash_backfill::verify_legacy_hash;
 #[allow(unused_imports)]
 pub(crate) use import::{
     announce_open_request, do_import_epub, do_import_from_path, do_import_pdf, do_import_text,
-    import_external_paths, import_received_files, open_external_paths, Imported,
+    import_downloaded_book, import_external_paths, import_received_files, is_importable_book_path,
+    normalize_book_title, open_external_paths, ImportBatchResult, Imported,
 };
 #[doc(hidden)]
 pub use mutate::{
@@ -223,6 +225,10 @@ pub struct Book {
     pub preparation_state: String,
     #[serde(default)]
     pub preparation_error: Option<String>,
+    /// The language the file names, or the one its text turned out to be in
+    /// (`ai::grounding::index`). `None` until one of them is known.
+    #[serde(default)]
+    pub language: Option<String>,
     pub genre: Option<String>,
     pub pages: Option<i32>,
     pub status: String,

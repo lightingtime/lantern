@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { HALF_FRACTION, resolveSheetRelease, sheetRecedeProgress } from "../src/components/ui/bottom-sheet-drag.ts";
+import { HALF_FRACTION, halfStopHeight, resolveSheetRelease, sheetDetentZone, sheetDragGeometry, sheetRecedeProgress } from "../src/components/ui/bottom-sheet-drag.ts";
 
 const base = { containerHeight: 800, velocity: 0 };
 const halfHeight = 800 * 0.55;
@@ -45,4 +45,24 @@ test("the page behind recedes by how far the sheet has risen, following the fing
   assert.equal(sheetRecedeProgress("full", { startHeight: 700, visibleHeight: 900 }), 1);
   const midway = sheetRecedeProgress("full", { startHeight: 700, visibleHeight: 350 });
   assert.ok(midway > 0.4 && midway < 0.6, `midway ${midway}`);
+});
+
+test("only a sheet being typed in, in a short window, raises its half stop", () => {
+  assert.equal(halfStopHeight(375, false), 375 * HALF_FRACTION);
+  assert.equal(halfStopHeight(800, true), halfHeight);
+  assert.equal(halfStopHeight(363, true), 232);
+  assert.equal(halfStopHeight(200, true), 188);
+});
+
+test("touching the grabber over a keyboard leaves the raised half stop where it is", () => {
+  for (const container of [240, 280, 363, 407]) {
+    const half = halfStopHeight(container, true);
+    const drag = { startHeight: half, container, dy: 0, half };
+    assert.deepEqual(sheetDragGeometry(drag, true), { height: half, shift: 0 });
+    assert.equal(sheetDetentZone(half, container, half), "half");
+    assert.equal(
+      resolveSheetRelease({ detents: true, detent: "half", startHeight: half, dy: 0, velocity: 0, containerHeight: container, half }),
+      "half",
+    );
+  }
 });

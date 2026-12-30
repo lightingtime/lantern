@@ -4,7 +4,7 @@
 //   node scripts/e2e-backup-restore.mjs <lantern.exe> <lib-test.exe> <book.epub>
 //
 // Same flow as scripts/e2e-backup-restore.sh (macOS). <lantern.exe> is a debug
-// build (`npx tauri build --debug --no-bundle`); <lib-test.exe> is the lib's
+// build (`npm run tauri build -- --debug --no-bundle`); <lib-test.exe> is the lib's
 // test binary, which runs the ignored test `e2e_backup_reset_restore_phase`
 // between launches to seed a book with a highlight, a note, a word and reading
 // progress, back up, ask for a reset, then stage a restore. The reset and the

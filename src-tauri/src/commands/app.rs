@@ -1,12 +1,14 @@
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
+use crate::commands::remote_sync;
 use crate::commands::sync::{stop_for_reset, SyncState};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::platform::paths::resolve_log_dir;
+use crate::sync::device::DeviceIdentity;
 use crate::sync::writer::SyncWriter;
-use crate::{reset, sync, LocalDir};
+use crate::{reset, LocalDir};
 
 const MAX_WEBVIEW_LOG_SCOPE_CHARS: usize = 96;
 // Wide enough for a reader diagnostic line to carry a JS stack or the runtime
@@ -20,6 +22,8 @@ pub struct BuildInfo {
     pub commit: String,
     pub built_at: String,
     pub channel: String,
+    /// 「测试版 4.3.0 (2154)」 in a test build, nothing in a release.
+    pub test_build: Option<String>,
     pub bundle_identifier: String,
     pub repository: String,
     pub upstream_repository: String,
@@ -33,7 +37,8 @@ pub fn app_build_info() -> BuildInfo {
         commit: env!("LANTERN_BUILD_COMMIT").to_string(),
         built_at: env!("LANTERN_BUILD_DATE").to_string(),
         channel: env!("LANTERN_BUILD_CHANNEL").to_string(),
-        bundle_identifier: "com.klaragraff.lantern".to_string(),
+        test_build: crate::platform::update::test_build().map(str::to_string),
+        bundle_identifier: crate::platform::paths::bundle_identifier().to_string(),
         repository: "https://github.com/OA-Creation/lantern".to_string(),
         upstream_repository: "https://github.com/yicheng47/quill".to_string(),
     }
@@ -93,13 +98,18 @@ pub fn log_webview_warning(scope: String, message: String) {
 #[serde(rename_all = "camelCase")]
 pub struct ResetDataSummary {
     pub book_count: i64,
-    pub sync_enabled: bool,
+    /// See [`remote_sync::sync_channels`].
+    pub sync: Option<&'static str>,
+    /// What has not reached the drive and would be lost.
+    pub unsent: Option<remote_sync::Unsent>,
 }
 
 /// What the first 重置全部数据 step lists: how many books go, and whether
-/// to explain that sync is switched off first.
-#[tauri::command]
+/// to explain that sync is switched off first, which copy stays, and what
+/// is not in it yet. `async` keeps the file checks off the main thread.
+#[tauri::command(async)]
 pub fn reset_data_summary(
+    device: State<'_, DeviceIdentity>,
     db: State<'_, Db>,
     local: State<'_, LocalDir>,
 ) -> AppResult<ResetDataSummary> {
@@ -108,7 +118,8 @@ pub fn reset_data_summary(
         .query_row("SELECT COUNT(*) FROM books", [], |row| row.get(0))?;
     Ok(ResetDataSummary {
         book_count,
-        sync_enabled: sync::migration::is_sync_enabled(&local.0),
+        sync: remote_sync::sync_channels(&local.0),
+        unsent: remote_sync::unsent_before_reset(&local.0, &device.device_uuid, &db),
     })
 }
 
@@ -117,6 +128,7 @@ pub fn reset_data_summary(
 /// relaunches the app as soon as this returns.
 #[tauri::command(async)]
 pub fn reset_all_data(
+    app: AppHandle,
     confirmation: String,
     local: State<'_, LocalDir>,
     sync_writer: State<'_, SyncWriter>,
@@ -130,5 +142,6 @@ pub fn reset_all_data(
     log::warn!("reset: 重置全部数据 requested");
     let _transition = sync_writer.begin_transition()?;
     stop_for_reset(&local.0, &sync_writer, &sync_state)?;
+    remote_sync::stop_for_reset(&app);
     reset::request(&local.0)
 }

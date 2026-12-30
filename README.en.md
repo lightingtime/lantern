@@ -4,7 +4,7 @@
 
 # Lantern
 
-**An e-reader for English originals, with instant lookup, translation and AI help.**
+**An e-reader for English originals, with instant lookup, translation, character relationships and AI help.**
 
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-555?style=flat-square)](#download)
 [![Release](https://img.shields.io/github/v/release/OA-Creation/lantern?style=flat-square&color=1f6feb&label=release)](https://github.com/OA-Creation/lantern/releases/latest)
@@ -14,17 +14,32 @@
 
 </div>
 
-Lantern is a reader for people reading English books in a second language. It marks the words and sentences you probably don't know before you reach them; select anything and an explanation appears beside the sentence, written for your English level, with citations that jump back to the text. Every lookup and every bit of feedback makes later marks and explanations fit you better. Reads EPUB, PDF and TXT, and runs on your own AI service (OpenAI-compatible APIs, Anthropic, Ollama).
+Lantern is a reader for people reading English books in a second language. It marks the words and sentences you probably don't know before you reach them; select anything and an explanation appears beside the sentence, written for your English level, with citations that jump back to the text. Select a name to see how the characters are related. Every lookup and every bit of feedback makes later marks and explanations fit you better. Reads EPUB, PDF and TXT, and runs on your own AI service (OpenAI-compatible APIs, Anthropic, Ollama).
 
 The interface and explanations are currently tuned for Chinese-speaking readers; explanations can also be all in English.
 
-![Reader: explanation card beside the sentence, and a chat about the book](assets/screenshots/hero.png)
+<a href="https://www.bilibili.com/video/BV1Rf2wzYESh/"><img src="assets/promo-cover.jpg" width="100%" alt="Watch the Lantern film"></a>
+<p align="center">▶ Lantern in 85 seconds (in Chinese): <a href="https://www.bilibili.com/video/BV1Rf2wzYESh/">Bilibili</a></p>
 
 ## How AI fits into reading
 
 <table>
 <tr>
+<td colspan="2" valign="top">
+<b>Character relationships: keep track of who is who</b><br><br>
+Select a name to see who it is and how they are connected to others. Choose View graph to see the people around them drawn as one picture, where the lines tell what the book states from what a character only says. Every relationship comes with the book's own sentence, one click away. By default it goes only as far as you have read.<br><br>
+<img src="assets/screenshots/people-graph.png" alt="Relationship graph: the people around Elizabeth" width="58%"> <img src="assets/screenshots/person-card.png" alt="Person card: who this is and how they are connected" width="40%">
+</td>
+</tr>
+<tr>
 <td width="46%" valign="top">
+<b>Stuck on a sentence? Select it and ask</b><br><br>
+Select a sentence you don't understand, choose Discuss this and type your question. The answer appears beside the book, with that sentence and its context in mind, and you can keep asking. Sentences in translations, explanations, person cards and your own notes work the same way.
+</td>
+<td><img src="assets/screenshots/ask-select.png" alt="Select a sentence and choose Discuss this" width="49%"> <img src="assets/screenshots/ask-answer.png" alt="The answer appears beside the book" width="49%"></td>
+</tr>
+<tr>
+<td valign="top">
 <b>Before you get stuck: pre-annotation</b><br><br>
 When you open a chapter, Lantern estimates which words are beyond your vocabulary and writes their meaning above them in advance, including rare senses of common words and idioms. The few sentences clearly above your level get a translation line, with the original kept. Tap "I know this" once and the word is never marked again, in any book.
 </td>
@@ -74,6 +89,8 @@ The profile is a page the AI reads before every answer: you write the top half, 
 | **AI lookup and explanation** | Words, phrases and whole passages; translation and follow-up chat inside the book. Explanations in Chinese, bilingual or all English |
 | **Explained at your level** | Set a CEFR level, or convert from IELTS, TOEFL or CET scores; wording and length follow it |
 | **Pre-annotation** | Hard words and hard sentences in English books; English words woven into Chinese books. Done per chapter and cached on the device, so rereading costs nothing |
+| **Character relationships** | Select a name for who it is, their relationships and the sentences behind them; drag and zoom the graph, or see how two people are connected |
+| **Ask about anything on screen** | Select a sentence in a translation, an explanation, a person card, a footnote or your own notes and discuss it |
 | **Citations back to the text** | Answers carry footnote markers that jump to the sentence, across books too. Full-book index; asking with a Chinese name still finds the English text |
 | **No spoilers** | Answers use only what you have read, unless you ask for the whole book |
 | **Vocabulary and review** | Looked-up words are saved; mastery updates as you read; review blanks the word in its original sentence, scheduled with FSRS |
@@ -85,7 +102,7 @@ The profile is a page the AI reads before every answer: you write the top half, 
 | **Typography** | Paper and dark themes, separate Chinese and Latin fonts, size, spacing and margins, scrolled or paginated |
 | **Customisation** | Reorder or hide menu actions and card modules; add your own with prompts; bind shortcuts, double-click and triple-click |
 | **Profile** | Your own notes plus preferences the AI summarises from your questions, read before every answer; inspectable, editable, can be turned off |
-| **Sync and backup** | iCloud sync between Mac and iPhone; backup and restore; export to Markdown, CSV and Anki |
+| **Sync and backup** | iCloud sync between Mac and iPhone; WebDAV sync across Windows, Android and Apple devices; backup and restore; export to Markdown, CSV and Anki |
 | **Scanned PDFs** | On-device OCR; start reading while it runs |
 | **Reading stats** | Reading time, calendar and learning history |
 | **MCP** | Built-in MCP server so Claude Code, Codex and others can read your library and vocabulary |
@@ -94,7 +111,7 @@ The profile is a page the AI reads before every answer: you write the top half, 
 
 ## Screenshots
 
-https://github.com/user-attachments/assets/b9c2a311-f394-4341-a3f7-2e71f5605f38
+![Reader: explanation card beside the sentence, and a chat about the book](assets/screenshots/hero.png)
 
 <table>
 <tr>

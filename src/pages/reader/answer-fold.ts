@@ -25,7 +25,10 @@ export function canFoldWithPage(interaction: ReaderInteraction): boolean {
   return interaction.source === "foliate" && Boolean(interaction.location);
 }
 
+export type CardChip = "pending" | "ready" | "failed";
+
 export interface FoldableCard {
+  chip?: CardChip;
   id: string;
   folded?: boolean;
   loading?: boolean;
@@ -35,7 +38,22 @@ export interface FoldableCard {
  * What the ear shows for the folded cards: whether there are any, and whether
  * one of them is still being written (the dot breathes until it is done).
  */
-export function foldedEar(cards: readonly FoldableCard[]): { count: number; writing: boolean } {
+export function foldedEar(cards: readonly FoldableCard[]): {
+  count: number;
+  writing: boolean;
+  chip?: CardChip;
+} {
   const folded = cards.filter((card) => card.folded);
-  return { count: folded.length, writing: folded.some((card) => card.loading) };
+  const writing = folded.some((card) => card.loading || card.chip === "pending");
+  const ear = { count: folded.length, writing };
+  if (!folded.some((card) => card.chip)) return ear;
+  // One chip restores the whole stack. Never signal success on error.
+  const failed = folded.some((card) => card.chip === "failed");
+  return { ...ear, chip: writing ? "pending" : failed ? "failed" : "ready" };
+}
+
+export function cardsForLookup<T extends FoldableCard>(cards: T[], id: string): T[] {
+  // Retire the old spread chip and its request together. A lookup of the
+  // same location can still restore its existing card without starting over.
+  return cards.filter((card) => card.id === id || !card.folded || !card.chip);
 }

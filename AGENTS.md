@@ -11,11 +11,11 @@ Find the row for your change and read those docs before writing code. You do not
 | Anything: where does it live? | [`docs/arch/map.md`](docs/arch/map.md) | `npm run check:docs` (the map covers every directory) |
 | How the parts fit (runtime, data model, sync, AI) | [`docs/arch/overview.md`](docs/arch/overview.md) | — |
 | Anything a reader sees: a new screen, dialog, menu, button, a new style | [`docs/design/ui.md`](docs/design/ui.md) (tokens, shared components, same kind same look, and «a style the spec does not cover»: ask maple with pictures first) | `npm run check:design` |
-| Colours, light and dark | [`docs/design/ui.md`](docs/design/ui.md#colour); CLAUDE.md "Light and dark are scopes"; [`docs/impls/color-scheme-scope.md`](docs/impls/color-scheme-scope.md) | `npm run check:design`; `scripts/check-color-scheme.mjs`; `npm run smoke:ci` (contrast) |
-| Font sizes | CLAUDE.md "Font sizes"; [`docs/impls/type-scale.md`](docs/impls/type-scale.md); [`docs/design/ui.md`](docs/design/ui.md#type) | `scripts/check-type-scale.mjs` |
+| Colours, light and dark | [`docs/design/ui.md`](docs/design/ui.md#colour); [`.claude/rules/ui.md`](.claude/rules/ui.md) "Light and dark are scopes"; [`docs/impls/color-scheme-scope.md`](docs/impls/color-scheme-scope.md) | `npm run check:design`; `scripts/check-color-scheme.mjs`; `npm run smoke:ci` (contrast) |
+| Font sizes | [`.claude/rules/ui.md`](.claude/rules/ui.md) "Font sizes"; [`docs/impls/type-scale.md`](docs/impls/type-scale.md); [`docs/design/ui.md`](docs/design/ui.md#type) | `scripts/check-type-scale.mjs` |
 | Radius, shadows, spacing, menus, dialogs, page headers | [`docs/design/ui.md`](docs/design/ui.md) | `npm run check:design` |
 | Motion: entrances, exits, selection, page changes | [`docs/design/motion.md`](docs/design/motion.md) | `npm run check:design` |
-| Settings screens | CLAUDE.md "Settings rows"; [`docs/impls/settings-redesign.md`](docs/impls/settings-redesign.md) | `scripts/check-settings-selection.mjs`; `npm run smoke:ci` (hint overflow) |
+| Settings screens | [`.claude/rules/ui.md`](.claude/rules/ui.md) "Settings rows"; [`docs/impls/settings-redesign.md`](docs/impls/settings-redesign.md) | `scripts/check-settings-selection.mjs`; `npm run smoke:ci` (hint overflow) |
 | Icons | `src/components/icons.ts` | ESLint (`no-restricted-imports`) |
 | User-facing text, names of things | [`docs/design/copy.md`](docs/design/copy.md); "Engineering Conventions" below | `npm run check:design`; `tests/i18n-keys.test.ts` |
 | Code that differs by OS | "Platform differences" below; `src/services/platform.ts`; `src-tauri/src/platform/mod.rs` | ESLint; `scripts/check-platform-cfg.mjs` |
@@ -55,7 +55,7 @@ Frontend: React 19, TypeScript, Tailwind CSS 4, Vite, React Router. Backend: Tau
 
 ## Working Copy
 
-- Local sessions on maple's Mac: canonical clone `/Users/OA/Creation/lantern`; other clones there are stale — if running elsewhere on that Mac, say so and stop. Cloud sessions work in their own container clone and land by branch + PR. The shared-worktree rules below apply to local sessions only.
+- Local sessions on maple's Mac: one worktree per task, created from `origin/main`; never edit code in the main clone. Cloud sessions work in their own container clone. Both land by branch + PR. The shared-worktree rules below apply when a local session finds itself in a clone others use.
 - Start every session with `git fetch origin && git status`; another agent may have moved `main`.
 - Working-tree changes you did not make are another agent's in-flight work: inspect and preserve them; never revert, stash, or commit them as your own.
 - **Unrelated-change triage:** do not stop at a dirty worktree. First list each changed or untracked path, summarize its diff and overlap with the task, then recommend the safer path: continue with only owned files, use an isolated worktree for a release, or pause only when the changes make correctness impossible to establish. State that recommendation before asking for input. For release work, never include unowned changes; when a clean build is required, prefer an isolated worktree over asking the user to clean or classify another agent's work.
@@ -64,22 +64,6 @@ Frontend: React 19, TypeScript, Tailwind CSS 4, Vite, React Router. Backend: Tau
   2. Run `git status --short` before every commit. Files you didn't touch are another session's in-flight work — leave them alone: no stash, no checkout, no restore. They are uncommitted on purpose, pending human review.
   3. `src/i18n/zh.json` and `src/i18n/en.json` are the highest-risk files — several sessions add keys to them at once. Edit them only with targeted in-place replacements (never rewrite the whole file), and before committing run `git diff --cached src/i18n/` to confirm every staged key is yours; `git restore --staged` anything that isn't. (Staging these files whole has twice swept a concurrent session's keys into an unrelated commit.)
 
-## Subagent Dispatch
-
-Codex sessions only. Claude sessions choose models by the project instructions (Sonnet for checks, Haiku for mechanical subtasks, Opus for the one independent review).
-
-- Explicitly set both model and reasoning effort for every subagent; do not inherit the parent session's settings by default.
-- Default to `gpt-6.1-sol` for delegated work. Use the following task-based reasoning defaults and minimums; do not use `gpt-6-luna`.
-
-| Task | Model | Reasoning effort |
-| --- | --- | --- |
-| Read-only code search, call-chain summaries, information gathering, existing test execution | `gpt-6.1-sol` minimum | `low` minimum |
-| Implementation, bug fixes, refactoring, optimization, test changes | `gpt-6.1-sol` minimum | `high` minimum |
-| Review, design, tradeoff analysis, complex diagnosis or high-risk implementation | `gpt-6.1-sol` | `high` minimum |
-
-- Use `xhigh` only when the task's risk or lack of machine-verifiable acceptance justifies it. Enable `gpt-6-astra` only when the user explicitly requests it or when a specific task cannot progress with `gpt-6.1-sol`; do not make Astra the default. Escalate an individual task when needed instead of assigning every subagent the most expensive configuration. Keep cross-source synthesis and final judgment in the main conversation.
-- Subagents must not stage, commit, push, or publish. The main agent reviews their changes and validation results, requests follow-up work as needed, and handles focused commits under this guide.
-
 ## Commands
 
 | Task | Command |
@@ -87,11 +71,11 @@ Codex sessions only. Claude sessions choose models by the project instructions (
 | Install · frontend dev · app dev | `npm ci` · `npm run dev` · `npm run tauri dev` |
 | Frontend checks | `npx tsc --noEmit` · `npm run lint` · `npm run test:unit` |
 | Rust checks | `cd src-tauri && cargo check` / `cargo test` / `cargo clippy -- -D warnings` |
-| Build · package | `npm run build` · `npm run package` |
+| Build · package a test build | `npm run build` · `npm run package` (named 「Lantern 测试版 …」; never `npx tauri build` — [`verification.md`](docs/guide/verification.md) § Test builds) |
 
-Run the smallest check that covers the change: typecheck + lint for frontend, the relevant `cargo test` target for Rust, sync-focused tests first for sync changes.
+While developing, run the smallest check that covers the change: typecheck + lint for frontend, the relevant `cargo test` target for Rust, sync-focused tests first for sync changes. Before handing a pull request over, run the full unit suites of the side you changed on the final commit and put the totals in the PR.
 
-**Verification cadence.** Daily development runs in parallel local worktrees with incremental builds and headless unit tests via `mac-ci-turn` (1–5 min, no external downloads, never steal foreground focus), then PRs pass GitHub Linux/Windows fast checks (`ci.yaml`, Reader marks gate where it applies, and Windows/Linux/Android queue checks; `MAC_CI_ENABLED` is off by default so GitHub runs zero Mac CI) and auto-merge to `main`. Real-window macOS/iOS UI tests are paused until Tart VMs are ready (resume with `MAC_CI_ENABLED=true`); the legacy `macci` self-hosted runners are decommissioned. Independent review is for sync, data-structure (migrations, backup, import/export) and credential/privacy changes only, one round. Official releases always run on GitHub Actions from a tag (`release-tag.yml` → `release.yml` / `ios-testflight.yml`, unaffected by `MAC_CI_ENABLED`) to build, sign, notarize, and ship all four platforms — never build release packages locally. See `docs/guide/verification.md` and `docs/guide/mac-runner.md`.
+**Verification cadence.** Daily development runs in parallel local worktrees with incremental builds and headless unit tests via `mac-ci-turn` (1–5 min, no external downloads, never steal foreground focus), then PRs pass GitHub Linux/Windows fast checks (`ci.yaml`, Reader marks gate where it applies, and Windows/Linux/Android queue checks; `MAC_CI_ENABLED` is off by default so GitHub runs zero Mac CI) and auto-merge to `main`. Tests that open real macOS windows or take the mouse, keyboard or foreground run only inside Tart VMs, never on the Mac's own desktop; the legacy `macci` self-hosted runners are decommissioned. Official releases always run on GitHub Actions from a tag (`release-tag.yml` → `release.yml` / `ios-testflight.yml`, unaffected by `MAC_CI_ENABLED`) to build, sign, notarize, and ship all four platforms — never build release packages locally. See `docs/guide/verification.md` and `docs/guide/mac-runner.md`.
 
 **iOS runtime checks.** `tauri ios dev` embeds the frontend into the Rust binary at compile time, so a cached `lantern` crate ships the *old* bundle no matter how many times the app reinstalls — the app runs, opens books, and logs normally, just from stale code. After changing frontend code, run `cd src-tauri && cargo clean -p lantern` before rebuilding, and confirm what actually shipped with `strings -a <installed>/Lantern.app/Lantern | grep -o 'index-[A-Za-z0-9_-]*\.js'` — it must match the hash in `dist/assets/`. Logs live in the simulator's `Library/Logs/com.klaragraff.lantern-dev/lantern.log`, which is **shared across reinstalls**: always read only past the last `lantern start` marker.
 
@@ -111,7 +95,8 @@ Understand the problem first — read the task and the code it touches, trace th
 
 - Follow existing local patterns; keep changes scoped to the request; no unrelated refactors.
 - Use structured APIs and parsers over ad hoc string manipulation. Comments: rare, intent-only.
-- Keep `src/i18n/en.json` and `zh.json` in sync; never hardcode user-facing strings.
+- Keep `src/i18n/en.json` and `zh.json` in sync, inserting new keys at their alphabetical position; never hardcode user-facing strings.
+- Only one session edits `src/pages/Reader.tsx` at a time; topics that touch the same file run one after another.
 - Use `ROW_CONTROL_WIDTH` / `ROW_CONTROL_WIDTH_COMPACT` for settings row controls, not local width literals.
 - Sync and file-copy changes are data-safety sensitive: never repoint storage or disable sync until required local files are actually reachable.
 - **Platform differences live in one place per side.** Frontend: only `src/services/platform.ts` reads the OS (plugin-os, `navigator.userAgent`/`platform`); everything else asks it for a capability such as `platform.syncMethod` (ESLint enforces it). Rust: per-OS branches (`cfg(target_os …)`, `target_vendor`, `unix`, `windows`, `desktop`, `mobile`) go in `src-tauri/src/platform/` behind ordinary functions; `scripts/check-platform-cfg.mjs` (in `npm run lint`) fails a new one elsewhere, and `scripts/platform-cfg-allowlist.json` lists the older files still to move, with counts that only go down.
@@ -140,7 +125,7 @@ Understand the problem first — read the task and the code it touches, trace th
 
 ## Commits & Releases
 
-- **Every change lands through a pull request and the merge queue.** `main` refuses direct pushes (ruleset `protect-main`). Push a branch, open a PR, and once the PR's fast checks pass enable auto-merge (`PUT repos/OA-Creation/lantern/pulls/<n>/ccr/auto_merge -f merge_method=squash`): the queue runs the slow checks once on what is about to land and merges. Don't merge `main` into a PR just to catch up; only to resolve a real conflict. See `docs/guide/verification.md` § Merge queue.
+- **Every change lands through a pull request and the merge queue.** `main` refuses direct pushes (ruleset `protect-main`). Push a branch, open a PR, and once its review is done enable auto-merge (`PUT repos/OA-Creation/lantern/pulls/<n>/ccr/auto_merge -f merge_method=squash`): the queue runs the slow checks once on what is about to land and merges. Don't merge `main` into a PR just to catch up; only to resolve a real conflict. See `docs/guide/verification.md` § Merge queue.
 - Focused commits, imperative subject, scoped like `fix(sync): keep status reads off the webview thread`. Scopes: `sync`, `commands`, `reader`, `library`, `settings`, `ai`, `mcp`, `ui`, `docs`, `release`. No tool-specific co-author trailers unless asked, except the attribution lines the platform or the project requires on commits and pull requests.
 - **A release starts only after maple confirms it in words** in the chat (`确认发布 v<version>`); no other message, review or Claude session stands in for that. With the confirmation, either push the `v<version>` tag from maple's Mac, or — from anywhere, cloud sessions included — run the one-click release `release-tag.yml` on `main` with the version and the full commit SHA (`gh api -X POST repos/OA-Creation/lantern/actions/workflows/release-tag.yml/dispatches -f ref=main -f 'inputs[version]=<version>' -f 'inputs[sha]=<sha>'`; add `-f 'inputs[dry_run]=true'` to check without tagging). It refuses a commit not on `main` or without green `CI ok` / `Queue ok`, version files that disagree, missing notes and an existing tag, then creates the tag and starts `release.yml` on it, which publishes the release by itself once the macOS build is confirmed notarized and stapled and every asset checks out (`inputs[publish]=false` keeps it a draft). One confirmation is the whole release; anything short of that leaves a draft and the rest follows the `release` skill.
 - **Never reuse a published version number.** Once a tag's artifacts were downloadable the number is burned — bump patch even to replace a broken release. (Identically named artifacts with different contents cost a full debugging round on 2026-07-17.)

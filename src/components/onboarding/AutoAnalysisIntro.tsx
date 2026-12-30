@@ -31,9 +31,8 @@ export default function AutoAnalysisIntro({ onDone }: { onDone: () => void }) {
       .then((data) => {
         if (!disposed) setJobs(data.jobs.filter((job) => job.enabled).map((job) => job.id));
       })
-      .catch(() => {
-        if (!disposed) setJobs([]);
-      });
+      // Not known is not "nothing": say nothing now, and ask again next time.
+      .catch(() => {});
     return () => { disposed = true; };
   }, []);
 
@@ -46,7 +45,7 @@ export default function AutoAnalysisIntro({ onDone }: { onDone: () => void }) {
   if (jobs === null || jobs.length === 0) return null;
 
   return (
-    <div>
+    <div className="mb-5 rounded-field border border-accent-bg bg-accent-bg px-4 py-4">
       <h3 className="text-subhead font-semibold text-text-primary">{t("onboarding.autoAnalysis.title")}</h3>
       <p className="mt-2 text-body leading-[1.65] text-text-secondary">
         {t("onboarding.autoAnalysis.why")}

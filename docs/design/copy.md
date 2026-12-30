@@ -73,13 +73,13 @@ file.
 | 解释 | Explain | the one-tap explanation of a word or sentence, separate from 讨论 | — |
 | 不提前透露后文 | No spoilers | answering only from what the reader has already read (per book, and in the composer's + menu) | 阅读思考保护、Reading thought protection |
 | 离线词典 | Offline dictionary | the downloadable ECDICT dictionary; a reader's own .mdx is 导入的词典 | — |
-| 后台整理 | Background work | the automatic jobs that get a book ready on their own (自动分析), and the shelf line under a new book's title that says how far they are (整理中 / 等待整理 / 整理好了 / 整理停下了) | — |
+| 后台整理 | Background work | the automatic jobs that get a book ready on their own (自动分析), and the shelf line under a new book's title that says how far they are (整理中 / 等待整理 / 稍后接着整理 / 整理好了 / 整理停下了) | — |
 | 阅读记录 | Reading history | the reading stats workspace; one sitting is 一次阅读 / 阅读次数 | 历程、有效会话、Journey |
 <!-- /generated -->
 
 ## Settings hints
 
-Rule S2 in `CLAUDE.md`: a hint is one line in every language (on the desktop
+Rule S2 in `.claude/rules/ui.md`: a hint is one line in every language (on the desktop
 about 36 Chinese or 75 Latin characters), sits under the title and control, and
 has no full stop. Skip it when the title already says it. `npm run smoke:ci`
 fails a hint that wraps.

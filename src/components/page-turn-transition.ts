@@ -40,6 +40,52 @@ function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
+/** Animation waits that `finishActivePageTurn` may end early, per viewport. */
+const finishableWaits = new WeakMap<HTMLElement, Set<() => void>>();
+/** Viewports whose current turn was asked to finish; its later steps skip their waits too. */
+const finishingViewports = new WeakSet<HTMLElement>();
+
+/** Waits out an animation step unless the reader has already asked for the next page. */
+function animationWait(viewport: HTMLElement, milliseconds: number): Promise<void> {
+  if (finishingViewports.has(viewport)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let waits = finishableWaits.get(viewport);
+    if (!waits) {
+      waits = new Set();
+      finishableWaits.set(viewport, waits);
+    }
+    const done = () => {
+      window.clearTimeout(timer);
+      waits.delete(done);
+      resolve();
+    };
+    const timer = window.setTimeout(done, milliseconds);
+    waits.add(done);
+  });
+}
+
+/** Viewports with a page turn running right now. */
+const turningViewports = new Set<HTMLElement>();
+
+/**
+ * Lands whatever page turn is running on its target page now: foliate's own
+ * slide, cover or curl (`finishTurn` on the paginator) and the CSS
+ * transitions this module runs for fixed-layout pages. The text reader's
+ * smooth scroll is left to finish, since its next turn measures from where
+ * that scroll stops.
+ */
+export function finishActivePageTurn(): void {
+  for (const viewport of turningViewports) {
+    const view = viewport.querySelector("foliate-view") as (Element & {
+      renderer?: { finishTurn?: () => void } | null;
+    }) | null;
+    view?.renderer?.finishTurn?.();
+    finishingViewports.add(viewport);
+    const waits = finishableWaits.get(viewport);
+    if (waits) for (const done of [...waits]) done();
+  }
+}
+
 async function runManualSlide(
   viewport: HTMLElement,
   direction: "previous" | "next",
@@ -52,11 +98,11 @@ async function runManualSlide(
     ? turnMs(viewport, "--page-turn-light", MOTION_TOKENS.reader.pageTurnLightMs)
     : turnMs(viewport, "--page-turn", MOTION_TOKENS.reader.pageTurnMs);
   viewport.classList.add(outClass);
-  await wait(total / 3);
+  await animationWait(viewport, total / 3);
   await turn();
   viewport.classList.remove(outClass);
   viewport.classList.add(inClass);
-  await wait((total * 2) / 3);
+  await animationWait(viewport, (total * 2) / 3);
 }
 
 async function performPageTurnTransition({
@@ -70,6 +116,8 @@ async function performPageTurnTransition({
   viewport: HTMLElement | null;
   turn: () => void | Promise<void>;
 }): Promise<void> {
+  // A finish request belongs to the turn that was running when it came.
+  if (viewport) finishingViewports.delete(viewport);
   const reducedMotion = prefersReducedMotion(viewport?.ownerDocument.defaultView ?? window);
   if (!viewport || reducedMotion || animation === "none") {
     await turn();
@@ -111,7 +159,7 @@ async function performPageTurnTransition({
       await turn();
       const cls = direction === "next" ? "reader-page-cover-next" : "reader-page-cover-previous";
       viewport.classList.add(cls);
-      await wait(turnMs(viewport, "--page-turn-cover", MOTION_TOKENS.reader.pageTurnCoverMs));
+      await animationWait(viewport, turnMs(viewport, "--page-turn-cover", MOTION_TOKENS.reader.pageTurnCoverMs));
       return;
     }
     if (animation === "light") {
@@ -136,7 +184,14 @@ export function runPageTurnTransition(options: {
   const previous = pageTurnQueues.get(viewport) ?? Promise.resolve();
   const scheduled = previous
     .catch(() => {})
-    .then(() => performPageTurnTransition(options));
+    .then(async () => {
+      turningViewports.add(viewport);
+      try {
+        await performPageTurnTransition(options);
+      } finally {
+        turningViewports.delete(viewport);
+      }
+    });
   pageTurnQueues.set(viewport, scheduled);
   void scheduled.finally(() => {
     if (pageTurnQueues.get(viewport) === scheduled) pageTurnQueues.delete(viewport);

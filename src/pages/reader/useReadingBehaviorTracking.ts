@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   browserScreenExposureClock,
+  chapterOfLocation,
   ScreenExposureTracker,
   type FinalizedScreen,
   type ReadingOperationKind,
@@ -87,7 +88,7 @@ export function useReadingBehaviorTracking({
         const text = range ? visibleTextOfRange(range) : undefined;
         if (!text) return;
         tracker.noteRelocate({
-          chapter: chapterRef.current,
+          chapter: chapterOfLocation(location),
           cfi: typeof location?.cfi === "string" ? location.cfi : null,
           visibleText: text,
         });

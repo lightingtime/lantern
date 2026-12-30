@@ -520,7 +520,7 @@ fn record_feedback(db: &Db, sync: &SyncWriter, input: &FeedbackInput) -> AppResu
 /// Records "I know this" / "I don't know this". Pins this word (this sense)
 /// for every book on every device, which also moves the internal estimate.
 /// Never touches the reader's declared level.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn pregloss_feedback(
     input: FeedbackInput,
     db: State<'_, Db>,

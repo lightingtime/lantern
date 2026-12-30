@@ -109,6 +109,23 @@ const GLASS_TINT: Record<ColorScheme, string> = {
   dark: "rgba(29, 26, 23, 0.3)",
 };
 
+/**
+ * A panel pulled up over the book (`.sheet-frosted`) is part of its page: its
+ * glass is tinted with the paper's `--color-bg-muted`, the ground the notes and
+ * people panels paint themselves and the one the desktop's side card has. Not
+ * the surface tone, which is what an answer in the discussion is filled with.
+ * Almost solid, unlike the app's `--menu-tint`: the page behind is dimmed, and at
+ * 0.96 it still left light panels a visible step darker than what they hold.
+ */
+const SHEET_ALPHA = 0.99;
+
+function sheetTint(ground: string): string | undefined {
+  const match = /^#([0-9a-f]{6})$/i.exec(ground);
+  if (!match) return undefined;
+  const n = parseInt(match[1], 16);
+  return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${SHEET_ALPHA})`;
+}
+
 function isDarkHex(hex: string): boolean {
   const match = /^#?([0-9a-f]{6})/i.exec(hex);
   if (!match) return false;
@@ -121,10 +138,13 @@ export function getReaderThemeVars(theme: string, customTheme?: ReaderCustomThem
   const raw = readerThemeColorVars(theme, customTheme);
   if (!raw) return undefined;
   const vars = readableTones(raw);
+  const scheme = isDarkHex(vars["--color-bg-page"]) ? "dark" : "light";
+  const tint = sheetTint(vars["--color-bg-muted"]);
   return {
     ...vars,
     ...progressVars(vars["--color-text-primary"]),
-    "--glass-tint": GLASS_TINT[isDarkHex(vars["--color-bg-page"]) ? "dark" : "light"],
+    "--glass-tint": GLASS_TINT[scheme],
+    ...(tint ? { "--sheet-tint": tint } : {}),
   };
 }
 

@@ -57,7 +57,7 @@
 //! written over, and a file iCloud has not downloaded yet waits.
 //!
 //! **Cost.** A quiet pass lists `logs/` and `devices/` only (two requests).
-//! The four content folders are listed as well when a device file moved on
+//! The content folders are listed as well when a device file moved on
 //! the drive (and for a few passes after, since a peer's new book or cover may
 //! land a little after its log), when local content changed, after a pass that
 //! did not finish, on "sync now", and every [`CONTENT_RELIST_EVERY_PASSES`]
@@ -78,6 +78,7 @@ use super::paths::{classify, Classified, FileKind, Owner, MAX_UPLOAD_BYTES, SYNC
 use super::relay::{self, Home, Newer, RelayCandidate};
 use super::state::{Failure, LocalStamp, StateFile, Synced};
 use super::store::{ChunkSink, Expect, RemoteEntry, RemoteError, RemoteResult, RemoteStore, UploadBody};
+use crate::sync::ai_notes;
 use crate::sync::log::MAX_LOG_EVENTS;
 
 /// Content folders are listed at least this often even when nothing suggests
@@ -108,6 +109,7 @@ pub const FILE_RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 /// extension the engine's watcher does not react to.
 const DOWNLOAD_SUFFIX: &str = ".lantern-dl";
 
+/// Besides `ai-notes/` ([`TransferConfig::content_dirs`]).
 const CONTENT_DIRS: [&str; 4] = ["covers", "imported-fonts", "books", "sources"];
 
 /// Says whether files named after another device id are written by this
@@ -131,7 +133,7 @@ impl AlsoOwned {
         AlsoOwned(Arc::new(owns), None)
     }
 
-    fn uncertain(&self) -> bool {
+    pub(super) fn uncertain(&self) -> bool {
         self.1.as_ref().is_some_and(|uncertain| uncertain())
     }
 }
@@ -160,6 +162,8 @@ pub struct TransferConfig {
     pub also_owned: Option<AlsoOwned>,
     /// Relay between iCloud and the drive; `data_dir` is the iCloud folder.
     pub relay: Option<RelayConfig>,
+    /// Mirror `ai-notes/` too ([`ai_notes::ENABLED`]).
+    pub ai_notes: bool,
 }
 
 /// This device, as its relay heartbeat names it.
@@ -182,12 +186,27 @@ impl TransferConfig {
     /// whatever [`TransferConfig::also_owned`] claims.
     pub fn classify(&self, dir: &str, name: &str) -> Option<Classified> {
         let mut class = classify(dir, name, &self.device_uuid)?;
+        if class.kind == FileKind::AiNotes && !self.ai_notes {
+            return None;
+        }
         if let (Owner::Peer(id), Some(AlsoOwned(owns, _))) = (&class.owner, &self.also_owned) {
             if owns(id) {
                 class.owner = Owner::Me;
             }
         }
         Some(class)
+    }
+
+    fn with_ai_notes(&self, dirs: &'static [&'static str]) -> impl Iterator<Item = &'static str> {
+        dirs.iter().copied().chain(self.ai_notes.then_some(ai_notes::DIR))
+    }
+
+    pub(super) fn sync_dirs(&self) -> impl Iterator<Item = &'static str> {
+        self.with_ai_notes(&SYNC_DIRS)
+    }
+
+    fn content_dirs(&self) -> impl Iterator<Item = &'static str> {
+        self.with_ai_notes(&CONTENT_DIRS)
     }
 
     fn classify_rel(&self, rel: &str) -> Option<Classified> {
@@ -265,6 +284,10 @@ enum Action {
     /// is only on the drive): read both copies and carry the one from the
     /// owner's home over the other if it has got further.
     RelayCompare(Home),
+    /// An `ai-notes/` file whose two copies may differ: its owner rewrites it
+    /// under one name, so neither its size nor which side changed says which
+    /// is later. Read both and keep the higher revision.
+    CompareAiNotes,
     /// Both sides already agree; just record it.
     Adopt,
     Forget,
@@ -310,7 +333,7 @@ impl Planned {
             FileKind::Cover | FileKind::Font => 0,
             FileKind::Snapshot => 1,
             FileKind::Log => 2,
-            FileKind::Manifest => 3,
+            FileKind::Manifest | FileKind::AiNotes => 3,
             FileKind::Book | FileKind::Source => 4,
         }
     }
@@ -334,6 +357,8 @@ pub struct Transfer<S: RemoteStore> {
     config: TransferConfig,
     state: StateFile,
     layout_ready: bool,
+    /// This pass has listed part of the drive.
+    looked: bool,
     passes: u64,
     content_follow_up: u32,
     /// List every folder on the next pass: set at start and after a pass
@@ -385,6 +410,7 @@ impl<S: RemoteStore> Transfer<S> {
             config,
             state,
             layout_ready: false,
+            looked: false,
             passes: 0,
             content_follow_up: 0,
             full_listing_due: true,
@@ -739,7 +765,7 @@ impl<S: RemoteStore> Transfer<S> {
             return Ok(());
         }
         self.store.ensure_dir("").await?;
-        for dir in SYNC_DIRS {
+        for dir in self.config.sync_dirs() {
             self.store.ensure_dir(dir).await?;
         }
         self.layout_ready = true;
@@ -747,7 +773,7 @@ impl<S: RemoteStore> Transfer<S> {
     }
 
     fn local_content_changed(&self, local: &BTreeMap<String, (Classified, LocalStamp)>) -> bool {
-        let in_content = |rel: &str| CONTENT_DIRS.iter().any(|dir| rel.starts_with(&format!("{dir}/")));
+        let in_content = |rel: &str| self.config.content_dirs().any(|dir| rel.starts_with(&format!("{dir}/")));
         let synced: BTreeSet<&String> = self
             .state
             .state
@@ -798,6 +824,55 @@ impl<S: RemoteStore> Transfer<S> {
     /// connection or account failure ends the pass early; the caller retries
     /// later.
     pub async fn run_pass(&mut self) -> RemoteResult<PassReport> {
+        self.looked = false;
+        let result = self.pass().await;
+        let before = self.state.state.in_doubt;
+        let in_doubt = match &result {
+            // Whatever the listing showed before the error went unrecorded.
+            Err(_) => before || self.looked,
+            Ok(report) => {
+                let complete = report.listed_dirs.len() == self.config.sync_dirs().count()
+                    && !self.config.also_owned.as_ref().is_some_and(AlsoOwned::uncertain);
+                self.own_conflict.is_some()
+                    || report.failed.iter().any(|(rel, _)| {
+                        let local = LocalStamp::of(&self.config.data_dir.join(rel)).ok();
+                        self.config.classify_rel(rel).is_some_and(|class| self.reads_as_sent(rel, &class, local))
+                    })
+                    || (before && !complete)
+            }
+        };
+        let missing = self.state.state.missing_on_drive.clone();
+        let saved = self.note_drive(in_doubt, missing);
+        match (result, saved) {
+            (Ok(_), Err(e)) => Err(e.into()),
+            (result, _) => result,
+        }
+    }
+
+    /// Whether the record alone says this file, which only this device may
+    /// have, is on the drive as it stands here.
+    fn reads_as_sent(&self, rel: &str, class: &Classified, local: Option<LocalStamp>) -> bool {
+        !matches!(class.owner, Owner::Peer(_))
+            && class.kind != FileKind::Manifest
+            && local.is_some()
+            && self.state.state.synced.get(rel).map(|s| s.local) == local
+    }
+
+    /// Record what a pass learned, for `waiting.rs`. Undone when it cannot be
+    /// saved, so that the next pass tries again.
+    fn note_drive(&mut self, in_doubt: bool, missing: BTreeSet<String>) -> std::io::Result<()> {
+        let state = &mut self.state.state;
+        if state.in_doubt == in_doubt && state.missing_on_drive == missing {
+            return Ok(());
+        }
+        let before = (state.in_doubt, std::mem::replace(&mut state.missing_on_drive, missing));
+        state.in_doubt = in_doubt;
+        self.state.save().inspect_err(|_| {
+            (self.state.state.in_doubt, self.state.state.missing_on_drive) = before;
+        })
+    }
+
+    async fn pass(&mut self) -> RemoteResult<PassReport> {
         let mut report = PassReport::default();
         self.config.upload_books = self.books_up.load(std::sync::atomic::Ordering::SeqCst);
         // Standby, right after joining iCloud: only this device's own files,
@@ -830,6 +905,7 @@ impl<S: RemoteStore> Transfer<S> {
         // content folders are worth listing this pass.
         for dir in ["logs", "devices"] {
             self.list_into(dir, &mut remote, &mut missing, &mut leftovers, &mut report).await?;
+            self.looked = true;
         }
         let devices_moved = remote.iter().any(|(rel, (_, entry))| {
             self.state.state.synced.get(rel).map(|s| s.remote.as_str()) != Some(entry.fingerprint().as_str())
@@ -838,8 +914,8 @@ impl<S: RemoteStore> Transfer<S> {
             || devices_moved
             || !missing.is_empty()
             || self.content_follow_up > 0
-            || !self.state.state.partial.is_empty()
-            || !self.state.state.pending_deletes.is_empty()
+            || self.state.state.partial.keys().any(|rel| self.config.classify_rel(rel).is_some())
+            || self.state.state.pending_deletes.iter().any(|rel| self.config.classify_rel(rel).is_some())
             || self.passes.is_multiple_of(CONTENT_RELIST_EVERY_PASSES)
             || self.local_content_changed(&local_all);
         self.passes += 1;
@@ -847,7 +923,7 @@ impl<S: RemoteStore> Transfer<S> {
         // Stays set unless this pass gets to the end.
         self.full_listing_due = true;
         if list_content {
-            for dir in CONTENT_DIRS {
+            for dir in self.config.content_dirs() {
                 self.list_into(dir, &mut remote, &mut missing, &mut leftovers, &mut report).await?;
             }
         }
@@ -943,6 +1019,16 @@ impl<S: RemoteStore> Transfer<S> {
             }
         }
 
+        // Saved before anything runs, in case the app is closed meanwhile.
+        let in_doubt = self.state.state.in_doubt
+            || plan.iter().any(|item| self.reads_as_sent(&item.rel, &item.class, item.local));
+        let missing = if list_content {
+            report.removed_on_drive.iter().cloned().collect()
+        } else {
+            self.state.state.missing_on_drive.clone()
+        };
+        self.note_drive(in_doubt, missing)?;
+
         if relaying {
             // Reported until the caller queues them (once the library no
             // longer uses the file), they come back, or they leave the drive.
@@ -971,9 +1057,11 @@ impl<S: RemoteStore> Transfer<S> {
                 })
             })
             .collect();
-        let on_drive = remote.len();
-        let too_many = deletions.len() > MAX_DELETES_WITHOUT_CONFIRMATION
-            || (on_drive >= DELETE_SHARE_MIN_FILES && deletions.len() * 100 > on_drive * MAX_DELETE_SHARE_PERCENT);
+        // `ai-notes/` files neither trip the brake nor loosen it.
+        let on_drive = remote.values().filter(|(class, _)| class.kind != FileKind::AiNotes).count();
+        let counted = deletions.iter().filter(|item| item.class.kind != FileKind::AiNotes).count();
+        let too_many = counted > MAX_DELETES_WITHOUT_CONFIRMATION
+            || (on_drive >= DELETE_SHARE_MIN_FILES && counted * 100 > on_drive * MAX_DELETE_SHARE_PERCENT);
         // Queued paths are never fetched back or re-sent, held or not.
         let queued = self.state.state.pending_deletes.clone();
         plan.retain(|item| !queued.contains(&item.rel));
@@ -1162,7 +1250,7 @@ impl<S: RemoteStore> Transfer<S> {
             return Ok(());
         }
         if self.config.relay.is_some()
-            && matches!(item.action, Action::Upload(_) | Action::VerifyOwn(_) | Action::RelayUp | Action::RelayCompare(_))
+            && matches!(item.action, Action::Upload(_) | Action::VerifyOwn(_) | Action::RelayUp | Action::RelayCompare(_) | Action::CompareAiNotes)
             && item.local.is_some()
         {
             let path = self.config.data_dir.join(rel);
@@ -1175,6 +1263,7 @@ impl<S: RemoteStore> Transfer<S> {
         }
         match &item.action {
             Action::Forget => self.forget(rel)?,
+            Action::CompareAiNotes => self.compare_ai_notes(&item, report).await?,
             Action::RelayUp => self.relay_up(&item, report).await?,
             Action::RelayCompare(home) => self.relay_compare(&item, *home, report).await?,
             Action::Adopt => {
@@ -1312,6 +1401,34 @@ impl<S: RemoteStore> Transfer<S> {
                 self.record(rel, fingerprint, stamp)?;
                 Ok(())
             }
+        }
+    }
+
+    /// Two copies of an `ai-notes/` file, not known to be in step: the later
+    /// one replaces the other, a broken one gives way to a whole one.
+    async fn compare_ai_notes(&mut self, item: &Planned, report: &mut PassReport) -> RemoteResult<()> {
+        let rel = item.rel.as_str();
+        let path = self.config.data_dir.join(rel);
+        let (Some(remote), Some((here, stamp))) = (&item.remote, read_device_file(&path, item.class.kind)?) else {
+            return Ok(());
+        };
+        let fingerprint = remote.fingerprint();
+        let cap = item.class.kind.max_bytes();
+        let mut there = MemorySink::default();
+        match self.store.get(rel, 0, Some(&fingerprint), cap, &mut there).await {
+            Ok(_) => {}
+            // Gone or replaced since the listing: the next pass looks again.
+            Err(RemoteError::NotFound) | Err(RemoteError::Precondition(_)) => return Ok(()),
+            Err(RemoteError::TooLarge { size, .. }) => {
+                return self.refuse(rel, &fingerprint, size, report).map_err(Into::into);
+            }
+            Err(error) => return Err(error),
+        }
+        // `None`, a broken file, sorts before any revision.
+        match ai_notes::revision(&here).cmp(&ai_notes::revision(&there.bytes)) {
+            std::cmp::Ordering::Greater => self.upload(item, Expect::Fingerprint(fingerprint), false, report).await,
+            std::cmp::Ordering::Less => self.relay_down(item, &path, Some(stamp), &there.bytes, fingerprint, report),
+            std::cmp::Ordering::Equal => Ok(self.record(rel, fingerprint, stamp)?),
         }
     }
 
@@ -1602,9 +1719,15 @@ impl<S: RemoteStore> Transfer<S> {
                 if self.state.state.partial.remove(rel).is_some() {
                     self.state.save()?;
                 }
-                if item.class.owner == Owner::Me {
+                if item.class.owner == Owner::Me || item.class.kind == FileKind::AiNotes {
                     // Restoring a missing own file: never over one the
-                    // engine wrote meanwhile.
+                    // engine wrote meanwhile. Nor over an `ai-notes/` file
+                    // that has landed since the pass looked, which may be the
+                    // later one: the next pass compares the two.
+                    if item.class.kind == FileKind::AiNotes && crate::platform::icloud::exists_or_placeholder(&dest) {
+                        let _ = fs::remove_file(&temp);
+                        return Ok(());
+                    }
                     if !place_new(&temp, &dest)? {
                         return Ok(());
                     }
@@ -1766,6 +1889,10 @@ fn decide_shared(
         (Some(_), None, None) => upload(Expect::Absent),
 
         // On both sides.
+        (Some(l), Some(r), _) if class.kind == FileKind::AiNotes => {
+            let in_step = synced.is_some_and(|s| l == s.local && r.fingerprint() == s.remote);
+            (!in_step).then_some(Action::CompareAiNotes)
+        }
         (Some(l), Some(r), None) => {
             if l.size == r.size {
                 Some(Action::Adopt)
@@ -1808,7 +1935,7 @@ fn scan_local(
 ) -> std::io::Result<(BTreeMap<String, (Classified, LocalStamp)>, BTreeSet<String>)> {
     let mut out = BTreeMap::new();
     let mut evicted = BTreeSet::new();
-    for dir in SYNC_DIRS {
+    for dir in config.sync_dirs() {
         let entries = match fs::read_dir(config.data_dir.join(dir)) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

@@ -14,6 +14,7 @@ import {
 import { useHighlights } from "../hooks/useBookmarks";
 import { useAutoHighlights } from "../hooks/useAutoHighlights";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
+import { usePanelTextSelection } from "../hooks/usePanelTextSelection";
 import { loadReaderNotes } from "../pages/reader/load-reader-notes";
 import { loadFoliateModules, type CfiModule } from "../pages/reader/foliate-modules";
 import { savedHighlightColor } from "./mark-palette";
@@ -32,7 +33,9 @@ import {
   type ReaderNote,
   type ReaderNoteAnchor,
 } from "./reader-mark-rows";
+import SelectablePress from "./SelectablePress";
 import Spinner from "./ui/Spinner";
+import { quoted } from "../utils/quoted";
 
 export type { ReaderNoteAnchor } from "./reader-mark-rows";
 
@@ -159,6 +162,7 @@ function ReaderNotesPanel({
 }: ReaderNotesPanelProps) {
   const { t } = useTranslation();
   const coarsePointer = useCoarsePointer();
+  const { rootRef: listRef, selectionProps } = usePanelTextSelection<HTMLDivElement>();
   const { highlights, refresh: refreshHighlights, remove: removeHighlight, updateColor } = useHighlights(bookId);
   const { autoHighlights, undoable, dismiss, undo, promote } = useAutoHighlights(bookId);
   const [notes, setNotes] = useState<ReaderNote[]>([]);
@@ -542,7 +546,7 @@ function ReaderNotesPanel({
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={listRef} {...selectionProps} className="min-h-0 flex-1 overflow-y-auto">
         {editing?.key === "new" && (
           <div className="border-b border-border px-3 py-2.5">
             {editing.anchor.selectedText && (
@@ -764,21 +768,23 @@ function MarkRowView({
             {chapter || t("notes.keptPlace")}
           </button>
         ) : quote ? (
-          <button
-            type="button"
-            onClick={() => row.location && onNavigate(row.location)}
-            className="block w-full text-left"
-          >
-            <span className="line-clamp-2 text-body leading-5 text-text-primary">&ldquo;{quote}&rdquo;</span>
-          </button>
+          <SelectablePress onPress={() => row.location && onNavigate(row.location)} className="block w-full text-left">
+            <span className="line-clamp-2 text-body leading-5 text-text-primary">{quoted(quote)}</span>
+          </SelectablePress>
         ) : null}
 
         {editing ? (
           editor()
         ) : row.kind === "auto" ? null : body ? (
-          <button type="button" onClick={onWrite} className="mt-1 block w-full text-left">
-            <span className="line-clamp-3 whitespace-pre-wrap break-words text-caption leading-5 text-text-secondary">{body}</span>
-          </button>
+          <SelectablePress onPress={onWrite} className="mt-1 block w-full text-left">
+            <span
+              data-ai-surface="reader_note"
+              data-ai-about={quote || undefined}
+              className="line-clamp-3 whitespace-pre-wrap break-words text-caption leading-5 text-text-secondary"
+            >
+              {body}
+            </span>
+          </SelectablePress>
         ) : (
           <button type="button" onClick={onWrite} className="mt-1 block text-left text-caption text-text-muted hover:text-accent-text">
             {t("notes.writeSomething")}
@@ -787,14 +793,16 @@ function MarkRowView({
 
         <div className="mt-1 flex items-center gap-2 text-caption text-text-muted">
           {row.kind === "auto" && (
-            <span className="flex items-center gap-1">
-              <AutoIcon size={12} />
-              {row.auto.source === "lookup" && row.auto.label
-                ? t("bookmarks.highlightsFromLookup", { word: row.auto.label })
-                : t("bookmarks.highlightsFromChat")}
+            <span className="flex min-w-0 items-center gap-1">
+              <AutoIcon size={12} className="shrink-0" />
+              <span className="truncate">
+                {row.auto.source === "lookup" && row.auto.label
+                  ? t("bookmarks.highlightsFromLookup", { word: row.auto.label })
+                  : t("bookmarks.highlightsFromChat")}
+              </span>
             </span>
           )}
-          <span>{timeAgo(when)}</span>
+          <span className="shrink-0 whitespace-nowrap">{timeAgo(when)}</span>
         </div>
 
         {confirming && (

@@ -112,7 +112,9 @@ const useFoliateViewMod = await loadBundledModule<{
     getCurrentCfi: () => string | null | undefined;
     performReflow: () => void;
     goToAnchor: ((anchor: string) => unknown) | undefined;
-  }) => void;
+    keepVisible?: () => Promise<unknown> | undefined;
+  }) => Promise<void>;
+  relocatedByLayout: (reason: string | undefined, state: { reflowing?: boolean; restoring: boolean }) => boolean;
 }>("src/pages/reader/useFoliateView.ts");
 
 const baseSettings: ReaderSettingsState = {
@@ -563,6 +565,71 @@ test("[B-P0-2] rapid overlapping A+ clicks keep the initial anchor even while ea
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(state.restoring, false);
   assert.equal(state.hold?.anchor, originalCfi);
+});
+
+test("a narrower page shows what was selected, and the wider page comes back as it was", async () => {
+  const spread = "epubcfi(/6/2!/4,/12/1:0,/26/1:80)";
+  const leftPage = "epubcfi(/6/2!/4,/12/1:0,/18/1:80)";
+  const selectionPage = "epubcfi(/6/2!/4,/20/1:0,/26/1:80)";
+  const state: ReflowAnchorState = { hold: null, restoring: false, restoreToken: 0 };
+  let currentCfi = spread;
+  let kept = 0;
+  await useFoliateViewMod.runReflowWithAnchorRestore({
+    state,
+    enabled: true,
+    getCurrentCfi: () => currentCfi,
+    performReflow: () => { currentCfi = leftPage; },
+    goToAnchor: () => assert.fail("the page already starts at the anchor"),
+    keepVisible: () => {
+      kept += 1;
+      assert.equal(useFoliateViewMod.relocatedByLayout("navigation", state), true, "showing it is not reading on");
+      currentCfi = selectionPage;
+      return Promise.resolve();
+    },
+  });
+  assert.equal(kept, 1);
+  assert.equal(state.restoring, false);
+
+  const restored: string[] = [];
+  await useFoliateViewMod.runReflowWithAnchorRestore({
+    state,
+    enabled: true,
+    getCurrentCfi: () => currentCfi,
+    performReflow: () => {},
+    goToAnchor: async (anchor) => { restored.push(anchor); currentCfi = spread; },
+    keepVisible: () => undefined,
+  });
+  assert.deepEqual(restored, [spread]);
+});
+
+test("a selection is brought back only after the newest relayout", async () => {
+  const state: ReflowAnchorState = { hold: null, restoring: false, restoreToken: 0 };
+  let currentCfi = "epubcfi(/6/2!/4,/12/1:0,/26/1:80)";
+  const resolvers: Array<() => void> = [];
+  let kept = 0;
+  const run = (page: number) => useFoliateViewMod.runReflowWithAnchorRestore({
+    state,
+    enabled: true,
+    getCurrentCfi: () => currentCfi,
+    performReflow: () => { currentCfi = `epubcfi(/6/2!/4,/${page}/1:0,/26/1:80)`; },
+    goToAnchor: () => new Promise<void>((resolve) => { resolvers.push(resolve); }),
+    keepVisible: () => { kept += 1; return undefined; },
+  });
+  const both = [run(10), run(8)];
+  resolvers.forEach((resolve) => resolve());
+  await Promise.all(both);
+  assert.equal(kept, 1);
+});
+
+test("only the reader moving counts as progress", () => {
+  const { relocatedByLayout } = useFoliateViewMod;
+  const idle = { restoring: false };
+  assert.equal(relocatedByLayout("anchor", idle), true);
+  assert.equal(relocatedByLayout("navigation", { restoring: true }), true);
+  assert.equal(relocatedByLayout("navigation", { reflowing: true, restoring: false }), true);
+  for (const reason of ["page", "snap", "scroll"]) assert.equal(relocatedByLayout(reason, { restoring: true }), false);
+  assert.equal(relocatedByLayout("navigation", idle), false);
+  assert.equal(relocatedByLayout(undefined, idle), false);
 });
 
 test("[B-P0-2] useFoliateView routes both readerSettings and ResizeObserver reflows through runReflowWithAnchorRestore", () => {

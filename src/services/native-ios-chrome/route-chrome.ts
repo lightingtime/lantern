@@ -184,13 +184,32 @@ export function resolveThemePayload(doc: Document): SetThemePayload {
   };
 }
 
+type ReaderTheme = (appTheme: SetThemePayload) => SetThemePayload;
+let readerTheme: ReaderTheme | null = null;
+
+function syncNativeTheme(): void {
+  const appTheme = resolveThemePayload(document);
+  void setNativeTheme(readerTheme ? readerTheme(appTheme) : appTheme);
+}
+
+/**
+ * While a book is open its paper colours the native chrome, not the app's
+ * theme. Kept as a function: what a paper leaves open comes from the app, so
+ * the answer is worked out again when that changes. `null` when leaving.
+ */
+export function setNativeReaderTheme(theme: ReaderTheme | null): void {
+  readerTheme = theme;
+  syncNativeTheme();
+}
+
 /**
  * Mounts route-aware native iOS chrome sync inside `AppContent`.
  *
  * - Enforces `/reader/*` zero-glass hard switch immediately on route change.
  * - Watches Web overlays in O(1) via `subscribeKeyLayerDepth` + direct-child
  *   `MutationObserver` (`subtree: false`) on `document.body` and `#root`.
- * - Mirrors `:root` light/dark theme changes to Swift `overrideUserInterfaceStyle`.
+ * - Mirrors `:root` light/dark theme changes to Swift `overrideUserInterfaceStyle`,
+ *   by way of the open book's paper (`setNativeReaderTheme`).
  */
 export function useNativeIosRouteChrome(pathname: string): void {
   useEffect(() => {
@@ -231,13 +250,9 @@ export function useNativeIosRouteChrome(pathname: string): void {
       queueMicrotask(syncNow);
     };
 
-    const syncTheme = () => {
-      void setNativeTheme(resolveThemePayload(document));
-    };
-
     // Immediate synchronous dispatch on route mount/change (especially `/reader/*`).
     syncNow();
-    syncTheme();
+    syncNativeTheme();
 
     const unsubKeyLayer = subscribeKeyLayerDepth(() => scheduleSync());
 
@@ -257,7 +272,7 @@ export function useNativeIosRouteChrome(pathname: string): void {
 
     const themeObserver =
       typeof MutationObserver !== "undefined"
-        ? new MutationObserver(() => syncTheme())
+        ? new MutationObserver(() => syncNativeTheme())
         : null;
     themeObserver?.observe(document.documentElement, {
       attributes: true,

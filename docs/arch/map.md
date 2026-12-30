@@ -36,9 +36,9 @@ The map an agent reads instead of the whole repository: what each directory owns
 <!-- map: . (dirs) -->
 | Path | What it owns |
 | --- | --- |
-| `.agents/` | Coordinator rules (`.agents/rules/`) and workflow skills shared by every assistant (`/release`, `/ship`, `/bug`, `/feature`); `.claude/skills` mirrors the skills |
+| `.agents/` | Workflow skills shared by every assistant (`/release`, `/ship`, `/bug`, `/feature`); `.claude/skills` mirrors the skills |
 | `.cargo/` | Cargo settings for the workspace root |
-| `.claude/` | Claude Code settings, launch config and the skill mirror |
+| `.claude/` | Claude Code settings, path-scoped rules, launch config and the skill mirror |
 | `.github/` | CI: workflows, their helper scripts, the shared test-assets action, issue templates |
 | `assets/` | Source art: the app icon sources (`icon-src/`) and README screenshots |
 | `design/` | The Pencil design file; the current visual rules live in `src/index.css` and the docs, not here |
@@ -78,10 +78,13 @@ Loose files in this directory are one component or one small module each; the su
 | Path | What it owns |
 | --- | --- |
 | `ai-markdown/` | Rendering AI answers: Markdown, citation and quote chips, the streaming tail |
+| `ai-parts/` | A card that several AI requests fill: reveal order, reserved places, per-part failure and retry |
 | `command-palette/` | ⌘K: the library palette and the reader's chapter palette |
 | `composer/` | The discussion composer: the floating capsule, its "+" and "…" menus, the rotating prompts, "jump to latest" |
 | `learning-card/` | The cards that open beside a looked-up word or sentence (explain, pregloss, sentence gloss, weave) |
 | `onboarding/` | First-run steps and the hints that follow them |
+| `people-graph/` | The relationship graph: people around one person, how two people are connected, everyone in the book |
+| `person-card/` | The parts of the character card: what it loads, and its relationship rows (drawn by `ReaderXrayPanel`) |
 | `profile/` | The learner profile editor and its dialogs |
 | `qa/` | The 讨论 (Discuss) workspace's conversation list and timeline |
 | `review/` | The review board and its piles |
@@ -174,11 +177,12 @@ The router's pages, generated from `src/App.tsx`:
 | Path | What it owns |
 | --- | --- |
 | `ai/` | AI commands: chat, explain, lookup, learning cards, book index, routing |
+| `book_title/` | Prompts and tests for cleaning a title during 「整理整本书」 (the code is `book_title.rs`) |
 | `books/` | Import, conversion, queries, thumbnails, PDF text |
 | `coverage/` | Tests for book coverage (the command is `coverage.rs`) |
 | `level_observation/` | Tests for level observation (the command is `level_observation.rs`) |
 | `ocr/` | Scanned-PDF OCR: package, jobs, backends |
-| `shelf_auto_status/` | Tests for the shelf status line's runner and ledger (the command is `shelf_auto_status.rs`) |
+| `shelf_auto_status/` | `chapters.rs`: preparing chosen chapters of a book. Tests for the shelf status line's runner and ledger (the command is `shelf_auto_status.rs`) |
 <!-- /map -->
 
 <!-- map: src-tauri/src/sync (dirs, *.rs) -->
@@ -186,7 +190,7 @@ The router's pages, generated from `src/App.tsx`:
 | --- | --- |
 | `merge/` | Reserved merge helpers for retained notes (`kept_notes.rs`), book sources (`book_source.rs`) and vocabulary clocks (`vocab_fields.rs`) |
 | `replay/` | Reserved for one-time sync reconciliation (`repair.rs`) |
-| `remote/` | The WebDAV transport (cloud drive) and the relay between iCloud and a drive |
+| `remote/` | The WebDAV transport (cloud drive) and the relay between iCloud and a drive; `library.rs` reads books from a drive |
 | `snapshot/` | Snapshots: write, compact, apply |
 | `transfer/` | Tests for export/import between devices |
 | `book_fields.rs` | Per-field clocks for book rows |
@@ -207,6 +211,8 @@ The router's pages, generated from `src/App.tsx`:
 | `watcher.rs` | Watching the shared folder and triggering replay |
 | `writer.rs` | `SyncWriter`: the chokepoint every mutating command goes through |
 | `activity.rs` | The app-wide sync status in memory (the `sync-activity` event, `sync_activity` / `sync_now_all` read it); touches neither the sync folder nor the event format. Change it to change what the sync status shows |
+| `ai_notes.rs` | The `ai-notes/` files that carry word notes and sentence translations between devices: names, limits, revision, and the switch |
+| `ai_notes/` | A thread beside the sync watcher (`publisher.rs`; when files are due). Before the AI is asked, a wait of 8 s at most for what is on its way (`lookup.rs`). Writes this device's file per book, always with a later `rev` and never dropping a row it held, and reads in the files other devices wrote: each file once per change (`ai_notes_read`, migration 109), only for books that are here, every row checked, and never over a row that is already there |
 <!-- /map -->
 
 <!-- map: src-tauri/src/platform (dirs, *.rs) -->
@@ -218,10 +224,12 @@ The router's pages, generated from `src/App.tsx`:
 | `background_task.rs` | Extra time to finish sync after the app leaves the screen |
 | `book_intake.rs` | Books handed over by the OS as something other than a path |
 | `calibre.rs` | Where Calibre's `ebook-convert` may be installed on each OS |
+| `file_identity.rs` | What identifies one version of a file beyond size and mtime (Unix inode, ctime) |
 | `icloud.rs` | iCloud Drive presence checks |
 | `icloud_query.rs` | `NSMetadataQuery` as a second wake-up for the sync watcher |
 | `ios_chrome.rs` | Native iOS UIKit & Liquid Glass chrome plugin registration (`tauri-plugin-lantern-ios`) |
 | `keychain.rs` | iCloud Keychain as the AI-service record store |
+| `menu.rs` | macOS application menu and its log and update actions |
 | `mod.rs` | The platform facade: ordinary functions, one per difference |
 | `network.rs` | Metered-connection detection |
 | `open_files.rs` | Books opened from the file manager on Windows and Linux: launch arguments, and a second launch handing them to the running app |
@@ -338,6 +346,7 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 | Queue janitor | `queue-janitor.yml` | schedule, after another workflow, manual |
 | Merge queue | `queue.yml` | PR |
 | Reader marks gate | `reader-marks-gate.yml` | PR (some paths), push to main (some paths), called by others, manual |
+| Release app check | `release-app-check.yml` | PR (some paths), manual |
 | Release candidate | `release-candidate.yml` | manual |
 | Release (one click) | `release-tag.yml` | manual |
 | Release | `release.yml` | tag push, manual |
@@ -367,7 +376,7 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 | `npm run smoke:ci` | `node scripts/smoke-ci.mjs` |
 | `npm run patrol` | `node scripts/patrol.mjs` |
 | `npm run preview` | `vite preview` |
-| `npm run tauri` | `tauri` |
-| `npm run package` | `tauri build` |
+| `npm run tauri` | `node scripts/tauri.mjs` |
+| `npm run package` | `node scripts/tauri.mjs build` |
 | `npm run lint` | `eslint src/ harness/ && node scripts/check-ci-paths.mjs && node scripts/check-type-scale.mjs && node scripts/check-settings-selection.mjs && node scripts/check-color-scheme.mjs && node scripts/check-platform-cfg.mjs && node scripts/check-workflow-concurrency.mjs && node scripts/check-headless-browser.mjs && node scripts/check-design.mjs` |
 <!-- /generated -->

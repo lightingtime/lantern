@@ -22,7 +22,7 @@ Generated from `scripts/check-*.mjs` (the first line of each one's header) and w
 | `scripts/check-ci-paths.mjs` | One list of paths per check, in `.github/ci-paths/<check>.txt`. | `npm run lint` |
 | `scripts/check-color-scheme.mjs` | Every value that changes between the light and the dark sheet lives in a | `npm run lint` |
 | `scripts/check-design.mjs` | New code keeps to the design spec: tokens, shared components, the app's skeleton. | `npm run check:design`, `npm run lint` |
-| `scripts/check-doc-drift.mjs` | Code that a current doc explains does not change without the doc. | `docs-guard.yml` |
+| `scripts/check-doc-drift.mjs` | Code that a current doc explains does not change without the doc. | `docs-guard.yml`, `queue.yml` |
 | `scripts/check-doc-links.mjs` |  | imported by `check-docs.mjs` |
 | `scripts/check-docs.mjs` | The current docs say what the code does, and keep saying it. | `npm run check:docs`, `ci.yaml` |
 | `scripts/check-headless-browser.mjs` | Headless tests and scripts never hardcode macOS Google Chrome.app or Playwright channel: "chrome". | `npm run lint` |
@@ -45,7 +45,7 @@ Other guards that are not `check-*` scripts:
 | `scripts/perf/budgets.mjs` | Live `Range`s per page turn and per lookup | `reader-marks-gate.yml` |
 | `scripts/recall-eval/run-recall-gate.mjs` | 90-question retrieval recall gate (Recall@12/20/50, MRR@12, `gold_found`) over the real Rust grounding pipeline (`src-tauri/src/ai/grounding/recall_gate.rs`), offline/local only with zero cloud calls | local (`--mode local` or `--mode full --context-cache <path>`) |
 | `compat_fingerprint_matches_the_wire_shape` | A sync wire change raises the schema version | `cargo test` |
-| `scripts/check-doc-drift.mjs` | Code paired with a doc in `scripts/doc-drift.json` does not change without it | `docs-guard.yml` (Docs guard) |
+| `scripts/check-doc-drift.mjs` | Code paired with a doc in `scripts/doc-drift.json` does not change without it | `docs-guard.yml` (Docs guard), `queue.yml` |
 | `cargo audit --deny warnings`, `npm audit` | A lock-file change brings in no known problem (vulnerable, unsound, unmaintained or yanked); the exceptions are in `src-tauri/.cargo/audit.toml`, each saying when it goes. To clear one: upgrade, or add an entry with who pulls the crate in, why it stays and when the line goes | `dependency-audit.yml` (on lock-file changes, weekly, on `main`) |
 
 ## Docs (`npm run check:docs`)
@@ -60,7 +60,7 @@ Other guards that are not `check-*` scripts:
 | `indexes` | `docs/impls`, `docs/guide`, `docs/features`, `docs/roadmap` or `docs/releases` holds a file its README does not list | List it, or archive it with `node scripts/archive-doc.mjs` |
 | `map` | A directory is missing from `docs/arch/map.md`, a row names a gone one, or a row has no description | `--fix` adds or removes rows; write the description yourself |
 | `generated` | A table between `<!-- generated: … -->` markers no longer matches the code | `--fix` regenerates it; never edit those tables by hand |
-| `facts` | A number a rule states (CLAUDE.md's type scale, `ROW_CONTROL_WIDTH`) differs from the code | Bring the code back, or ask maple to change the rule's words — rule text is maple's |
+| `facts` | A number a rule states (the type scale in `.claude/rules/ui.md`, `ROW_CONTROL_WIDTH`) differs from the code, or the rule or code file it is read from is missing | Bring the code back, or ask maple to change the rule's words — rule text is maple's |
 | `archive` | A file under an `archive/` lacks the 「历史记录，不要据此改代码」 banner | `--fix` adds it; `archive-doc.mjs` adds it when moving |
 
 ## Design (`npm run check:design`)
@@ -78,11 +78,13 @@ Older code that breaks a rule is listed in `scripts/design-baseline.json` with a
 
 ## Docs guard (`scripts/check-doc-drift.mjs`)
 
-Runs on every pull request (again when its description is edited) and on every push to `main`. For each rule in `scripts/doc-drift.json` whose code changed while none of its docs did, it fails and names the doc. Either update the doc in the same change, or, if the doc is still accurate, add a line to the PR description or commit message:
+Runs on every pull request (again when its description is edited), in the merge queue and on every push to `main`. The pull request can enter the queue while it is red there; the queue run (`docs-guard` in `queue.yml`, which `Queue ok` waits for) is what stops the merge. For each rule in `scripts/doc-drift.json` whose code changed while none of its docs did, it fails and names the doc. Either update the doc in the same change, or, if the doc is still accurate, add a line to the PR description or commit message:
 
 ```
 Docs-Unchanged: <rule id> — <why the doc is still right>
 ```
+
+On `main` it reads the line from the commit message or from the description of the pull request that was merged; the queue reads the descriptions of the pull requests it is about to land.
 
 A file whose only change is a repointed `docs/…` path (a doc moved into `archive/` and `check-docs --fix` followed it) does not count as a code change.
 

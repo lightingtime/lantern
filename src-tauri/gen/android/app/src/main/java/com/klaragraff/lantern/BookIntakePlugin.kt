@@ -7,9 +7,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.activity.result.ActivityResult
-import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import app.tauri.Logger
 import app.tauri.annotation.ActivityCallback
@@ -24,17 +24,24 @@ import app.tauri.plugin.Plugin
 import java.io.File
 import java.util.UUID
 
+private const val LOG_TAG = "book-intake"
+
 /**
  * Books other apps opened in Lantern, queued per process. MainActivity offers
- * every fresh intent here (first launch, and a new activity in a process that
- * outlived its previous one); the plugin's `onNewIntent` covers the running
- * activity. The plugin drains it once Rust is listening.
+ * every fresh intent here: the one that created it, and every `onNewIntent`,
+ * which can come before the plugin exists. The plugin drains it once Rust is
+ * listening, and keeps listening for the life of the process: Tauri creates the
+ * plugin once, with the first activity, and Rust registers once, so nothing
+ * would take over from it when Android recreates the activity.
  */
 object BookIntakeIntents {
   private val queue = mutableListOf<Intent>()
   private var listener: (() -> Unit)? = null
 
-  /** From `MainActivity.onCreate`, only when it was not restored from saved state. */
+  /**
+   * From `MainActivity`: `onNewIntent`, and `onCreate` only when it was not
+   * restored from saved state.
+   */
   fun offer(intent: Intent?) {
     if (intent == null) return
     // Reopened from Recents, the activity gets its original intent again;
@@ -45,11 +52,13 @@ object BookIntakeIntents {
       queue.add(intent)
       listener
     }
+    // Logged on arrival, so a request that got lost and a file that could not
+    // be read look different.
+    Log.i(LOG_TAG, "open with: a request arrived, listening=${notify != null}")
     notify?.invoke()
   }
 
-  internal fun drain(onOffer: () -> Unit): List<Intent> = synchronized(this) {
-    if (listener !== onOffer) return emptyList()
+  internal fun drain(): List<Intent> = synchronized(this) {
     val out = queue.toList()
     queue.clear()
     out
@@ -57,12 +66,6 @@ object BookIntakeIntents {
 
   internal fun listen(onOffer: () -> Unit) {
     synchronized(this) { listener = onOffer }
-  }
-
-  internal fun stopListening(onOffer: () -> Unit) {
-    synchronized(this) {
-      if (listener === onOffer) listener = null
-    }
   }
 }
 
@@ -88,11 +91,6 @@ class ShareFileArgs {
  */
 @TauriPlugin
 class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
-  private val lock = Any()
-  private var handler: Channel? = null
-  private val pending = mutableListOf<Uri>()
-  private val onOffer = ::takeOffered
-
   init {
     // Copies left by an earlier process that died mid-import. Nothing has been
     // copied yet in this one: the plugin is created before any command runs.
@@ -221,54 +219,30 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
 
   /**
    * Rust calls this once at startup with a channel. Books opened before that
-   * (the launch intent) and after it (`onNewIntent`) are copied and sent down
-   * the channel; Rust imports them like a drop on the desktop window.
+   * and after it are copied and sent down the channel; Rust imports them like
+   * a drop on the desktop window.
+   *
+   * [activity] may be destroyed by now (Android recreated it during startup).
+   * That is no reason to refuse: what this plugin does with it to receive a
+   * book needs only its application.
    */
   @Command
   fun setOpenHandler(invoke: Invoke) {
-    if (activity.isDestroyed) {
-      invoke.reject("Book intake activity was destroyed")
-      return
-    }
-    val args = invoke.parseArgs(OpenHandlerArgs::class.java)
-    synchronized(lock) { handler = args.handler }
+    val channel = invoke.parseArgs(OpenHandlerArgs::class.java).handler
     invoke.resolve()
-    BookIntakeIntents.listen(onOffer)
-    takeOffered()
+    BookIntakeIntents.listen { deliverOffered(channel) }
+    deliverOffered(channel)
   }
 
-  override fun onDestroy(activity: AppCompatActivity) {
-    // Tauri broadcasts destruction to all registered plugins.
-    if (activity === this.activity) BookIntakeIntents.stopListening(onOffer)
-  }
-
-  private fun takeOffered() {
-    val uris = BookIntakeIntents.drain(onOffer).flatMap { urisOf(it) }
+  private fun deliverOffered(channel: Channel) {
+    val uris = BookIntakeIntents.drain().flatMap { urisOf(it) }
     if (uris.isEmpty()) return
-    synchronized(lock) { pending.addAll(uris) }
-    deliverPending()
-  }
-
-  override fun onNewIntent(intent: Intent) {
-    val uris = urisOf(intent)
-    if (uris.isEmpty()) return
-    synchronized(lock) { pending.addAll(uris) }
-    deliverPending()
-  }
-
-  private fun deliverPending() {
-    val (channel, uris) = synchronized(lock) {
-      val channel = handler ?: return
-      if (pending.isEmpty()) return
-      val uris = pending.toList()
-      pending.clear()
-      channel to uris
-    }
     Thread {
       try {
         channel.send(copyAll(uris))
+        Log.i(LOG_TAG, "open with: ${uris.size} file(s) handed to the importer")
       } catch (ex: Exception) {
-        Logger.error("book-intake: could not deliver opened books: ${ex.message}")
+        Log.e(LOG_TAG, "open with: could not hand over: ${ex.javaClass.simpleName}")
       }
     }.start()
   }
@@ -297,7 +271,8 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
     // own private files on that app's behalf.
     return out.filter {
       it.scheme == ContentResolver.SCHEME_CONTENT &&
-        it.authority?.startsWith(activity.packageName) != true
+        // The provider's own name follows the last "@", as Android reads it.
+        it.authority?.substringAfterLast('@')?.startsWith(activity.packageName) != true
     }
   }
 
@@ -311,7 +286,7 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
     (if (Build.VERSION.SDK_INT >= 33) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
     else intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)) ?: emptyList()
 
-  /** `{ files: [{ path, name }], failures: [{ name, error }] }` */
+  /** `{ files: [{ path, name }], failures: [{ name, error, reason }] }` */
   private fun copyAll(uris: List<Uri>): JSObject {
     val files = JSArray()
     val failures = JSArray()
@@ -324,10 +299,14 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
           put("name", name)
         })
       } catch (ex: Exception) {
-        Logger.error("book-intake: could not read $uri: ${ex.message}")
+        // The kind of error only: its message can hold the file's address.
+        // android.util.Log, because Tauri's Logger is silent in release builds.
+        val reason = ex.javaClass.simpleName
+        Log.w(LOG_TAG, "could not read a file: $reason")
         failures.put(JSObject().apply {
           put("name", name)
           put("error", "BOOK_IMPORT_READ_FAILED")
+          put("reason", reason)
         })
       }
     }

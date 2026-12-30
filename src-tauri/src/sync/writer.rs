@@ -199,6 +199,65 @@ pub(super) fn request_snapshot(conn: &rusqlite::Connection) -> AppResult<()> {
     Ok(())
 }
 
+// A glance or retained lookup can infer initial membership and tier in the add transaction.
+// Manual edits and graded reviews keep their own explicit evidence.
+fn fold_initial_vocab_state(events: &mut Vec<EventBody>) {
+    let mut adds = HashMap::new();
+    let mut folded = Vec::new();
+    for (index, body) in events.iter_mut().enumerate() {
+        match body {
+            EventBody::VocabAdd(word) => {
+                adds.insert(word.id.clone(), word);
+            }
+            EventBody::VocabListStatusSet {
+                id,
+                list_status,
+                card_snapshot: None,
+            } if list_status == "confirmed" => {
+                if let Some(word) = adds.get_mut(id) {
+                    if word.list_status == "watchlist" {
+                        word.list_status.clone_from(list_status);
+                        folded.push(index);
+                    }
+                }
+            }
+            EventBody::VocabMasterySet {
+                id,
+                mastery,
+                mastery_source,
+                mastery_reason,
+                next_review_at,
+                review_count,
+                review_interval_days,
+                last_reviewed_at,
+                last_review_rating,
+                fsrs_stability,
+                fsrs_difficulty,
+                fsrs_version,
+            } if mastery_source == "auto" && *review_count == 0 => {
+                if let Some(word) = adds.get_mut(id) {
+                    word.mastery.clone_from(mastery);
+                    word.mastery_source.clone_from(mastery_source);
+                    word.mastery_reason.clone_from(mastery_reason);
+                    word.next_review_at = *next_review_at;
+                    word.review_count = *review_count;
+                    word.review_interval_days = *review_interval_days;
+                    word.last_reviewed_at = *last_reviewed_at;
+                    word.last_review_rating.clone_from(last_review_rating);
+                    word.fsrs_stability = *fsrs_stability;
+                    word.fsrs_difficulty = *fsrs_difficulty;
+                    word.fsrs_version = *fsrs_version;
+                    folded.push(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    for index in folded.into_iter().rev() {
+        events.remove(index);
+    }
+}
+
 impl SyncWriter {
     pub(crate) fn repair_enabled(&self) -> bool {
         self.repair
@@ -207,6 +266,13 @@ impl SyncWriter {
     #[cfg(test)]
     pub(crate) fn with_repair(mut self) -> Self {
         self.repair = true;
+        self
+    }
+
+    /// The writer shipped builds use, also in a test build with the switch on.
+    #[cfg(test)]
+    pub(crate) fn without_repair(mut self) -> Self {
+        self.repair = false;
         self
     }
 
@@ -598,7 +664,12 @@ impl SyncWriter {
     where
         F: FnOnce(&Transaction, &mut Vec<EventBody>) -> AppResult<R>,
     {
-        self.run_tx(db, |_, _| Ok(ts), |tx, _, events| f(tx, events))
+        self.run_tx(
+            db,
+            |_, _| Ok(ts),
+            |tx, _, events| f(tx, events),
+            |_, result| Ok(result),
+        )
     }
 
     /// Test-only: advance this writer's logical clock and return the value,
@@ -666,6 +737,21 @@ impl SyncWriter {
         S: FnOnce(&Transaction, i64) -> AppResult<i64>,
         F: FnOnce(&Transaction, i64, &mut Vec<EventBody>) -> AppResult<R>,
     {
+        self.with_stamped_tx_finalized(db, stamp, f, |_, result| Ok(result))
+    }
+
+    pub(crate) fn with_stamped_tx_finalized<S, F, R, G>(
+        &self,
+        db: &Db,
+        stamp: S,
+        f: F,
+        finalize: G,
+    ) -> AppResult<R>
+    where
+        S: FnOnce(&Transaction, i64) -> AppResult<i64>,
+        F: FnOnce(&Transaction, i64, &mut Vec<EventBody>) -> AppResult<R>,
+        G: FnOnce(&Transaction, R) -> AppResult<R>,
+    {
         self.run_tx(
             db,
             |tx, ()| {
@@ -678,16 +764,18 @@ impl SyncWriter {
                 stamp(tx, now)
             },
             f,
+            finalize,
         )
     }
 
     /// The one transaction runner. `stamp` is called inside the transaction,
     /// after `BEGIN IMMEDIATE`, and picks the timestamp `f` writes at.
     #[cfg_attr(test, track_caller)]
-    fn run_tx<S, F, R>(&self, db: &Db, stamp: S, f: F) -> AppResult<R>
+    fn run_tx<S, F, R, G>(&self, db: &Db, stamp: S, f: F, finalize: G) -> AppResult<R>
     where
         S: FnOnce(&Transaction, ()) -> AppResult<i64>,
         F: FnOnce(&Transaction, i64, &mut Vec<EventBody>) -> AppResult<R>,
+        G: FnOnce(&Transaction, R) -> AppResult<R>,
     {
         let _mutation = self.mutation_guard()?;
         // Snapshot the log handle once. Holding the log mutex across the
@@ -714,15 +802,70 @@ impl SyncWriter {
             let ts = stamp(&tx, ())?;
             let mut events: Vec<EventBody> = Vec::new();
             let result = f(&tx, ts, &mut events)?;
-            if self.repair && should_queue {
+            let mut shared_review_floor = HashMap::new();
+            if self.repair {
+                // Keep the final schedule per ID and every append-only review.
+                let mut seen = std::collections::HashSet::new();
+                events.reverse();
+                events.retain(|body| match body {
+                    EventBody::VocabMasterySet { id, .. } => seen.insert(id.clone()),
+                    _ => true,
+                });
+                events.reverse();
+                fold_initial_vocab_state(&mut events);
                 for body in &events {
-                    // Queue-only writers have no log handle. ULIDs are fixed-width.
-                    let probe = super::log::stamped_event(
-                        ulid::Ulid::nil().to_string(),
+                    if let EventBody::VocabMasterySet { id, .. } = body {
+                        shared_review_floor.insert(
+                            id,
+                            super::merge::vocab_fields::review_stamp(&tx, id, ts)?,
+                        );
+                    }
+                }
+            }
+            let latest = latest_stamp_allowed(crate::time::now_ms());
+            for body in &events {
+                let ts = if self.repair {
+                    let ts = match body {
+                        EventBody::VocabMasterySet { id, .. } => shared_review_floor[id],
+                        _ => ts,
+                    };
+                    super::merge::vocab_fields::stamp_local(
+                        &tx,
+                        body,
                         ts,
                         self.self_device(),
-                        body.clone(),
-                    );
+                        latest,
+                    )?
+                } else {
+                    ts
+                };
+                let vocab = matches!(
+                    body,
+                    EventBody::VocabAdd(_)
+                        | EventBody::VocabMasterySet { .. }
+                        | EventBody::VocabDefinitionSet { .. }
+                        | EventBody::VocabCardSet { .. }
+                        | EventBody::VocabListStatusSet { .. }
+                        | EventBody::VocabDelete { .. }
+                        | EventBody::VocabReviewAppend(_)
+                );
+                if self.repair && (should_queue || vocab) {
+                    // Queue-only writers have no log handle. ULIDs are fixed-width.
+                    let id = ulid::Ulid::nil().to_string();
+                    let probe = if self.repair == super::SYNC_REPAIR_ENABLED {
+                        super::log::stamped_event(id, ts, self.self_device(), body.clone())
+                    } else {
+                        super::log::stamped_event_mode(
+                            id,
+                            ts,
+                            self.self_device(),
+                            body.clone(),
+                            self.repair,
+                        )
+                    };
+                    if vocab {
+                        super::validation::validate_event_mode(&probe, self.self_device(), true)?;
+                    }
                     let len = super::log::encode_event_line(&probe, &mut Vec::new())?;
                     if len > super::log::MAX_LOG_LINE_BYTES {
                         if !matches!(body, EventBody::NotePreserve(_)) {
@@ -733,24 +876,16 @@ impl SyncWriter {
                         request_snapshot(&tx)?;
                     }
                 }
-            }
-            for body in &events {
                 super::book_fields::stamp_local_event(&tx, body, ts, self.self_device())?;
-            }
-
-            if should_queue && !events.is_empty() {
-                // `created_at` is just bookkeeping for the outbox row's
-                // own lifecycle; we use the same `ts` so a single command
-                // produces a single bookkeeping timestamp. The publish ts
-                // (`ts` column) is what flows out to peers.
-                //
-                // Important: this branch fires whenever migration is
-                // complete, even when `log` is None. That's the
-                // queue-only mode — events persist in `_pending_publish`
-                // for the next launch's replay tick to drain. Without
-                // queueing here, writes made while iCloud is unreachable
-                // would be silently lost.
-                for body in &events {
+                if should_queue {
+                    // Keep the outbox bookkeeping time aligned with this event’s publish stamp.
+                    //
+                    // Important: this branch fires whenever migration is
+                    // complete, even when `log` is None. That's the
+                    // queue-only mode — events persist in `_pending_publish`
+                    // for the next launch's replay tick to drain. Without
+                    // queueing here, writes made while iCloud is unreachable
+                    // would be silently lost.
                     let id = uuid::Uuid::new_v4().to_string();
                     let body_json = serde_json::to_string(body)
                         .map_err(|e| AppError::Other(format!("event serialize: {e}")))?;
@@ -765,6 +900,11 @@ impl SyncWriter {
             // events is dropped here when sync is fully disabled — no
             // disk cost for non-iCloud users.
 
+            let result = if self.repair {
+                finalize(&tx, result)?
+            } else {
+                result
+            };
             tx.commit()?;
             result
         }; // db.conn lock released.
@@ -1461,7 +1601,7 @@ mod tests {
     #[test]
     fn oversized_event_is_skipped_without_stalling_the_outbox() {
         let (dir, db) = setup_db();
-        let writer = SyncWriter::new("dev-A".into());
+        let writer = SyncWriter::new("dev-A".into()).without_repair();
         let log = enable_sync(&writer, dir.path());
 
         writer
@@ -1495,6 +1635,27 @@ mod tests {
             })
             .unwrap();
         assert_eq!(log.read_all().unwrap().len(), 2);
+    }
+
+    /// A repair writer never drops an event: a write it cannot publish fails
+    /// as a whole and leaves neither rows nor queued events.
+    #[test]
+    fn repair_refuses_a_write_with_an_oversized_event() {
+        let (dir, db) = setup_db();
+        let writer = SyncWriter::new("dev-A".into()).with_repair();
+        let log = enable_sync(&writer, dir.path());
+        let error = writer
+            .with_tx(&db, 1_000, |tx, events| {
+                insert_book_row(tx, "b1", 1_000, "dev-A")?;
+                events.push(import_body("b1"));
+                events.push(oversized_note("n-big"));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("SYNC_EVENT_TOO_LARGE"), "{error}");
+        assert_eq!(book_count(&db.conn.lock().unwrap()), 0);
+        assert_eq!(outbox_count(&db.conn.lock().unwrap()), 0);
+        assert!(log.read_all().unwrap().is_empty());
     }
 
     /// Regression for the sixth-round review on PR #192: when migration

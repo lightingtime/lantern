@@ -55,6 +55,7 @@ use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
 use crate::platform::icloud_query::{self, QueryHandle};
+use super::ai_notes;
 use super::peers;
 use super::replay::ReplayEngine;
 use super::snapshot;
@@ -79,6 +80,9 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 /// Maximum wait slice inside `recv_timeout` so shutdown (`WatcherHandle::drop`)
 /// stays responsive even while a longer reader-active debounce is running.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long turning sync off waits for the `ai-notes` thread.
+const NOTES_STOP_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long after a local reading-progress write the reader is considered
 /// actively turning pages.
@@ -137,6 +141,8 @@ impl Default for LoopConfig {
 pub struct WatcherHandle {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    /// Reads and writes the `ai-notes/` files (`ai_notes::publisher`).
+    notes: Option<JoinHandle<()>>,
     /// Hold the watcher object so its `Drop` impl can detach the OS
     /// hooks. `notify::recommended_watcher` returns a
     /// `Box<dyn Watcher + Send>` whose Drop teardown is what cleanly
@@ -170,6 +176,12 @@ impl Drop for WatcherHandle {
             // shutdown.
             let _ = handle.join();
         }
+        // The notes thread may be waiting for iCloud. Left alone, it finishes
+        // the one file it is at and ends.
+        let patience = Instant::now() + NOTES_STOP_PATIENCE;
+        while self.notes.as_ref().is_some_and(|notes| !notes.is_finished()) && Instant::now() < patience {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -201,6 +213,7 @@ pub fn spawn(shared_dir: PathBuf, db: Db, engine: Arc<ReplayEngine>) -> AppResul
     std::fs::create_dir_all(&books_dir)?;
     let fonts_dir = shared_dir.join("imported-fonts");
     std::fs::create_dir_all(&fonts_dir)?;
+    let notes_dir = shared_dir.join(ai_notes::DIR);
 
     let (tx, rx) = mpsc::channel();
     let fs_tx = tx.clone();
@@ -225,6 +238,15 @@ pub fn spawn(shared_dir: PathBuf, db: Db, engine: Arc<ReplayEngine>) -> AppResul
     watcher
         .watch(&fonts_dir, RecursiveMode::NonRecursive)
         .map_err(|e| AppError::Other(format!("notify watch {fonts_dir:?}: {e}")))?;
+    if ai_notes::ENABLED {
+        // Notes are an extra: sync starts without them too.
+        let watched = std::fs::create_dir_all(&notes_dir)
+            .map_err(notify::Error::io)
+            .and_then(|()| watcher.watch(&notes_dir, RecursiveMode::NonRecursive));
+        if let Err(e) = watched {
+            log::warn!("sync watcher: the notes folder is not watched: {e}");
+        }
+    }
 
     // iOS only, and best-effort: `None` here just means the `notify` source
     // is the only one, which is what every other platform runs anyway.
@@ -235,12 +257,24 @@ pub fn spawn(shared_dir: PathBuf, db: Db, engine: Arc<ReplayEngine>) -> AppResul
 
     let join = thread::Builder::new()
         .name("sync-watcher".into())
-        .spawn(move || run_loop(rx, stop_thread, db, engine))
+        .spawn({
+            let (db, engine) = (db.clone(), Arc::clone(&engine));
+            move || run_loop(rx, stop_thread, db, engine)
+        })
         .map_err(|e| AppError::Other(format!("spawn sync-watcher thread: {e}")))?;
+    let notes = ai_notes::ENABLED
+        .then(|| {
+            let stop = Arc::clone(&stop);
+            thread::Builder::new()
+                .name("ai-notes".into())
+                .spawn(move || ai_notes::publisher::run(&stop, &db, &engine))
+        })
+        .and_then(|spawned| spawned.inspect_err(|e| log::warn!("spawn ai-notes thread: {e}")).ok());
 
     Ok(WatcherHandle {
         stop,
         join: Some(join),
+        notes,
         _watcher: Box::new(watcher),
         _query: query,
     })
@@ -276,6 +310,7 @@ fn run_loop_with_config(
                 {
                     last_idle_compact_check = Some(Instant::now());
                     let _ = maybe_idle_compact(&db, &engine, &config, crate::time::now_ms());
+                    publish_if_requested(&db, &engine, &config);
                 }
                 continue;
             }
@@ -333,6 +368,7 @@ fn run_loop_with_config(
         if let Err(e) = engine.tick(&db) {
             log::error!("sync watcher: tick failed: {e}");
         }
+        publish_if_requested(&db, &engine, &config);
         let finished = Instant::now();
         last_tick_at = Some(finished);
         last_activity = finished;
@@ -417,7 +453,7 @@ fn wakes_the_engine(wake: &Wake) -> bool {
 }
 
 /// True when `ev` exclusively references this device's own log or snapshot
-/// file under `logs/`. Mixed events (containing any peer or asset path) return
+/// file under `logs/`, or its own notes files. Mixed events (containing any peer or asset path) return
 /// `false` so peer updates are never suppressed.
 fn is_own_sync_event(ev: &notify::Event, self_device: &str) -> bool {
     if ev.paths.is_empty() || self_device.is_empty() {
@@ -425,11 +461,14 @@ fn is_own_sync_event(ev: &notify::Event, self_device: &str) -> bool {
     }
     let own_log = format!("{self_device}.jsonl");
     let own_snap = format!("{self_device}.snapshot.json");
+    let own_notes = format!(".{self_device}.json");
     ev.paths.iter().all(|p| {
         p.file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|name| {
-                name.eq_ignore_ascii_case(&own_log) || name.eq_ignore_ascii_case(&own_snap)
+                name.eq_ignore_ascii_case(&own_log)
+                    || name.eq_ignore_ascii_case(&own_snap)
+                    || name.strip_suffix(".gz").or(name.strip_suffix(".tmp")).is_some_and(|n| n.ends_with(&own_notes))
             })
     })
 }
@@ -465,6 +504,29 @@ fn maybe_idle_compact(
             true
         }
         Ok(_) | Err(_) => false,
+    }
+}
+
+/// Answer a forced-publication request (`_sync_repair.publish_pending`)
+/// once the outbox flush of a tick has run. Outside the tick mutex, like
+/// idle compaction. A failed attempt waits out the compaction cooldown.
+fn publish_if_requested(db: &Db, engine: &ReplayEngine, config: &LoopConfig) {
+    let recently_failed = engine
+        .own_log
+        .compaction_health()
+        .last_failure
+        .is_some_and(|at| at.elapsed() < config.idle_compact_cooldown);
+    if recently_failed {
+        return;
+    }
+    let _permit = crate::lifecycle::gate().permit();
+    if let Err(e) = snapshot::publish_requested_snapshot(
+        &engine.shared_dir,
+        &engine.own_log,
+        db,
+        crate::sync::SYNC_REPAIR_ENABLED,
+    ) {
+        log::warn!("sync watcher: forced snapshot publication failed: {e}");
     }
 }
 
@@ -628,6 +690,7 @@ fn is_relevant_event(ev: &notify::Event) -> bool {
             .map(|ext| {
                 ext.eq_ignore_ascii_case("jsonl")
                     || ext.eq_ignore_ascii_case("json")
+                    || ext.eq_ignore_ascii_case("gz")
                     || ext.eq_ignore_ascii_case("img")
                     || ext.eq_ignore_ascii_case("pdf")
                     || ext.eq_ignore_ascii_case("ttf")
@@ -816,10 +879,22 @@ mod tests {
         // Cover files and placeholders under covers/ must wake the engine.
         assert!(relevant("/shared/covers/b1.img"));
         assert!(relevant("/shared/covers/.b1.img.icloud"));
+        assert!(relevant("/shared/ai-notes/b1.peer.json.gz"));
         assert!(relevant("/shared/books/b1.ocr.asset-1.pdf"));
         assert!(relevant("/shared/books/.b1.ocr.asset-1.pdf.icloud"));
         // A log placeholder materializing also counts.
         assert!(relevant("/shared/logs/.peer.jsonl.icloud"));
+    }
+
+    #[test]
+    fn this_devices_own_notes_do_not_wake_the_engine() {
+        let own = |names: &[&str]| {
+            let mut event = notify::Event::new(notify::EventKind::Any);
+            event.paths = names.iter().map(|name| PathBuf::from("/shared/ai-notes").join(name)).collect();
+            is_own_sync_event(&event, "me")
+        };
+        assert!(own(&["b1.me.json.gz"]) && own(&["b1.me.json.tmp", "b1.me.json.gz"]));
+        assert!(!own(&["b1.peer.json.gz"]) && !own(&["b1.me.json.gz", "b1.peer.json.gz"]));
     }
 
     #[test]
@@ -892,6 +967,46 @@ mod tests {
             Some(b"\x89PNG cover bytes".as_slice()),
             "a cover landing under covers/ should be ingested by the watcher tick",
         );
+    }
+
+    /// Notes another device wrote land in the library without any `logs/`
+    /// event, and the files of a deleted book go.
+    #[test]
+    fn ai_notes_are_read_in_as_they_land() {
+        let shared_dir = TempDir::new().unwrap();
+        let (engine, _logs_dir) = make_engine(shared_dir.path(), "aaaaaaaa-0000-4000-8000-00000000000a");
+        let (_db_tmp, db) = make_db();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO books (id, title, author, file_path, format, status, progress, created_at, updated_at)
+                     VALUES ('b1', 'T', 'A', 'books/b1.epub', 'epub', 'unread', 0, 1, 1);
+                 INSERT INTO _tombstones (entity, id, ts) VALUES ('book', 'gone', 1);",
+            )
+            .unwrap();
+        let handle = spawn(shared_dir.path().to_path_buf(), db.clone(), engine).unwrap();
+        // Past the thread's first look, which finds nothing.
+        thread::sleep(Duration::from_millis(500));
+        let row = format!(r#"{{"section":0,"hash":"{}","start":null,"at":1,"items":[]}}"#, "ab".repeat(32));
+        let json = format!(r#"{{"v":1,"rev":1,"words":{{"prompt":1,"rows":[{row}]}}}}"#);
+        let bytes = ai_notes::pack(json.as_bytes()).unwrap();
+        let path = |book: &str| shared_dir.path().join(format!("ai-notes/{book}.bbbbbbbb-0000-4000-8000-00000000000b.json.gz"));
+        fs::write(path("gone"), &bytes).unwrap();
+        fs::write(path("b1"), &bytes).unwrap();
+        let started = Instant::now();
+        let rows = || {
+            let sql = "SELECT COUNT(*) FROM pregloss_cache WHERE from_sync = 1";
+            db.reader().query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap()
+        };
+        while started.elapsed() < Duration::from_secs(30) && (rows() == 0 || path("gone").exists()) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(rows(), 1);
+        assert!(!path("gone").exists() && path("b1").exists());
+        let stopping = Instant::now();
+        drop(handle);
+        assert!(stopping.elapsed() < Duration::from_secs(2));
     }
 
     /// Constructing a watcher should not hang on a missing logs dir —

@@ -23,6 +23,7 @@ import { createKeyboardPageTurnRepeater } from "../../components/keyboard-page-t
 import type { KeyboardPageTurnRepeater } from "../../components/keyboard-page-turn";
 import { createPageTurnDispatcher } from "../../components/page-turn-dispatcher";
 import type { PageTurnDispatcher } from "../../components/page-turn-dispatcher";
+import { finishActivePageTurn } from "../../components/page-turn-transition";
 import { createWheelPageTurnHandler } from "../../components/wheel-page-turn";
 import type { WheelPageTurnHandler } from "../../components/wheel-page-turn";
 import { OPEN_SETTINGS_EVENT } from "../../components/settings-open";
@@ -106,8 +107,10 @@ export function usePageTurnInput({
   const keyboardBlockedRef = useRef(false);
   const overlayOpenRef = useRef(false);
   const wheelGestureRef = useRef<WheelPageTurnHandler | null>(null);
+  // A press while a turn animates lands that turn at once, so every press
+  // still turns its page without waiting out the animation.
   const pageTurnDispatcher = useMemo<PageTurnDispatcher>(() => (
-    createPageTurnDispatcher({ turn: turnPage })
+    createPageTurnDispatcher({ turn: turnPage, finish: finishActivePageTurn })
   ), [turnPage]);
   const keyboardRepeater = useMemo<KeyboardPageTurnRepeater>(() => (
     createKeyboardPageTurnRepeater({ turn: (direction) => pageTurnDispatcher.dispatch(direction) })

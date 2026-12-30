@@ -625,7 +625,7 @@ export default function MarkerStyleSettings({
           shells pad differently (16px under `md:`, 24px above it), and reaching
           further than the shell actually pads makes the panel wider than its
           scroller, which a phone then scrolls sideways. */}
-      <div className="sticky top-0 z-10 -mx-4 bg-white px-4 pb-3 md:-mx-6 md:px-6 dark:bg-bg-surface">
+      <div className="sticky top-0 z-10 -mx-4 bg-bg-page px-4 pb-3 md:-mx-6 md:px-6">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-2.5">
           <Segmented
             label={t("settings.tools.markers.editing")}

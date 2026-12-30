@@ -1,0 +1,122 @@
+name: Release app check
+
+# Proves scripts/check-release-app.sh on real packaged apps, so that a release
+# is not the first thing to run it: the app built the release way passes, and
+# the same app built as a test build (scripts/tauri.mjs) carries the test name
+# and is refused. Debug builds, no signing secrets, nothing published.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release-app-check.yml
+      - scripts/check-release-app.sh
+      - scripts/tauri.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-app-check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.app }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { app: macOS, os: macos-latest }
+          - { app: Windows, os: windows-latest }
+          - { app: iPhone Simulator, os: macos-latest, target: aarch64-apple-ios-sim }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      APP: ${{ matrix.app }}
+      # A debug build keeps its data in `-dev`; turn that off on the Mac, to see
+      # the folder a build without --debug uses.
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: ${{ matrix.app != 'macOS' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          # The build number counts commits.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # Reads what warm-caches.yml keeps on main; never saves.
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: ${{ matrix.target && 'e2e-ios' || 'e2e-debug' }}
+          save-if: false
+      - if: matrix.target
+        run: command -v xcodegen || brew install xcodegen
+      - run: npm ci
+      - name: Build both ways and check
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          build() {
+            case "$APP" in
+              macOS) npm run tauri build -- --debug --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}' ;;
+              Windows) npm run tauri build -- --debug --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}' ;;
+              *) npm run tauri ios build -- --debug --target aarch64-sim --ci ;;
+            esac
+          }
+          # Sets `files` to what a release checks.
+          find_app() {
+            case "$APP" in
+              macOS) files=("$(find src-tauri/target/debug/bundle/macos -maxdepth 1 -name "$1.app")") ;;
+              Windows) files=("$(find src-tauri/target/debug/bundle/nsis -name "$1_${version}_x64-setup.exe")" src-tauri/target/debug/lantern.exe) ;;
+              *) files=("$(find src-tauri/gen/apple/build -name Lantern.app -type d -path '*sim*' | head -1)") ;;
+            esac
+          }
+
+          # macOS: the folder the app looks for its library in. `mcp` names it when
+          # there is none, which in a fresh HOME there never is.
+          data_folder() {
+            [ "$APP" = macOS ] || return 0
+            local home exe out
+            home=$(mktemp -d)
+            exe="${files[0]}/Contents/MacOS/$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${files[0]}/Contents/Info.plist")"
+            out=$(HOME="$home" "$exe" mcp </dev/null 2>&1 || true)
+            echo "$out"
+            grep -qF "$home/Library/Application Support/$1/lantern.db" <<<"$out" || { echo "::error::expected the data folder $1"; exit 1; }
+          }
+
+          echo "::group::release build"; build; echo "::endgroup::"
+          find_app Lantern
+          scripts/check-release-app.sh "${files[@]}"
+          data_folder com.klaragraff.lantern
+
+          # GitHub Actions counts as a release; say this one is not.
+          echo "::group::test build"; GITHUB_ACTIONS=false build; echo "::endgroup::"
+          find_app "Lantern 测试版 $version (*)"
+          printf 'test build: %s\n' "${files[@]}"
+          for file in "${files[@]}"; do
+            if scripts/check-release-app.sh "$file"; then echo "::error::a test build passed: $file"; exit 1; fi
+          done
+          case "$APP" in
+            macOS)
+              data_folder com.klaragraff.lantern.test
+              plist="${files[0]}/Contents/Info.plist"; want="Lantern 测试版 $version ($(git rev-list --count HEAD))"
+              [ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist")" = com.klaragraff.lantern.test ]
+              if /usr/libexec/PlistBuddy -c "Print :CFBundleDocumentTypes:0" "$plist" 2>/dev/null; then echo "::error::the test build opens books from Finder"; exit 1; fi
+              if grep -q iCloud.com.klaragraff.lantern "$plist"; then echo "::error::the test build declares the iCloud container"; exit 1; fi ;;
+            Windows) exit 0 ;;
+            *) plist="${files[0]}/Info.plist"; want="测试版 $version" ;;
+          esac
+          name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$plist")
+          echo "shown as: $name"
+          [ "$name" = "$want" ] || { echo "::error::expected $want"; exit 1; }
+          # The iPhone build rewrites the checked-in plist; the name must not stay in it.
+          if grep -q 测试版 src-tauri/gen/apple/lantern_iOS/Info.plist; then echo "::error::Info.plist was not restored"; exit 1; fi

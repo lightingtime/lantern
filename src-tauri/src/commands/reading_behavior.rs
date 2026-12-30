@@ -15,6 +15,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::commands::lookup_history::{query_all_lookup_records, LookupRecord};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::mastery::{is_screen_too_fast, median_words_per_minute, ScreenPace};
@@ -201,7 +202,6 @@ pub fn record_reading_behavior_batch_inner(
     db: &Db,
     sync: &SyncWriter,
 ) -> AppResult<RecordReadingBehaviorResult> {
-    let device = sync.self_device().to_string();
     sync.with_tx_now(db, |tx, now, events| {
         let mut recorded = 0usize;
         let mut skipped = 0usize;
@@ -271,7 +271,7 @@ pub fn record_reading_behavior_batch_inner(
         }
 
         for book_id in &books_touched {
-            crate::mastery::store::score_book_exposures(tx, events, book_id, now, &device)?;
+            crate::mastery::store::score_book_exposures(tx, events, book_id, now, sync)?;
         }
 
         Ok(RecordReadingBehaviorResult { recorded, skipped })
@@ -376,6 +376,64 @@ pub fn list_word_exposures_inner(book_id: &str, db: &Db) -> AppResult<Vec<WordEx
 #[tauri::command(async)]
 pub fn list_word_exposures(book_id: String, db: State<'_, Db>) -> AppResult<Vec<WordExposureRow>> {
     list_word_exposures_inner(&book_id, &db)
+}
+
+/// The part of a CFI that names the section: everything before the path inside
+/// it. `epubcfi(/6/72!/4/2,/1:0,/1:9)` and `epubcfi(/6/72)` both give `/6/72`.
+/// `None` for the `textloc:` places of text books, which name no section.
+fn cfi_section(cfi: &str) -> Option<&str> {
+    cfi.strip_prefix("epubcfi(")?.split(['!', ',', ')']).next()
+}
+
+/// The chapter the reader is in now: that of the newest screen read here.
+///
+/// The screens stay on this device and the position syncs, so `None` when
+/// another device saved the position last: the chapter it reached is not known
+/// here. `None` too when the screen is in another section than the position.
+pub fn current_chapter_inner(book_id: &str, db: &Db, device: &str) -> AppResult<Option<String>> {
+    let conn = db.reader();
+    let newest: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT s.chapter, s.cfi, b.current_cfi
+               FROM reading_screen_dwells s
+               JOIN books b ON b.id = s.book_id
+               JOIN book_field_clocks c ON c.book_id = b.id AND c.field = 'progress'
+              WHERE s.book_id = ?1 AND c.updated_by_device = ?2
+              ORDER BY s.started_at DESC
+              LIMIT 1",
+            params![book_id, device],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((Some(chapter), Some(screen), Some(position))) = newest else {
+        return Ok(None);
+    };
+    let chapter = chapter.trim();
+    if chapter.is_empty() || cfi_section(&screen) != cfi_section(&position) {
+        return Ok(None);
+    }
+    Ok(Some(chapter.to_string()))
+}
+
+#[derive(Debug, Serialize)]
+pub struct CurrentChapter {
+    pub chapter: String,
+    /// The newest lookups in the book, of any chapter.
+    pub lookups: Vec<LookupRecord>,
+}
+
+/// One call for both: the home page asks while the app starts.
+#[tauri::command(async)]
+pub fn current_chapter(
+    book_id: String,
+    db: State<'_, Db>,
+    sync: State<'_, SyncWriter>,
+) -> AppResult<Option<CurrentChapter>> {
+    let Some(chapter) = current_chapter_inner(&book_id, &db, sync.self_device())? else {
+        return Ok(None);
+    };
+    let lookups = query_all_lookup_records(None, Some(book_id), None, Some(40), &db)?.records;
+    Ok(Some(CurrentChapter { chapter, lookups }))
 }
 
 /// The numerator for `docs/impls/archive/reading-flow-decisions-2026-08-06.md` §2.2's
@@ -534,6 +592,55 @@ mod tests {
             words: words.iter().map(|w| w.to_string()).collect(),
             looked_up_words: looked_up.iter().map(|w| w.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn current_chapter_follows_the_newest_screen_in_the_saved_section() {
+        let (_dir, db, sync) = test_db();
+        let chapter = || current_chapter_inner("book-1", &db, "dev-test").unwrap();
+        let save_position = |cfi: &str, device: &str| {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("UPDATE books SET current_cfi = ?1", params![cfi])
+                .unwrap();
+            conn.execute(
+                "UPDATE book_field_clocks SET updated_by_device = ?1 WHERE field = 'progress'",
+                params![device],
+            )
+            .unwrap();
+        };
+        assert_eq!(chapter(), None);
+
+        let mut later = screen(&["dusk"], &[], 0, 0);
+        later.chapter = Some(" XVI ".to_string());
+        later.cfi = Some("epubcfi(/6/36!/4/2,/2,/8/1:267)".to_string());
+        later.started_at = 5_000;
+        later.ended_at = 6_000;
+        // The lookup was made on the earlier screen; it must not decide.
+        let earlier = screen(&["quiet"], &["quiet"], 1, 1);
+        record_reading_behavior_batch_inner(&[later, earlier], &db, &sync).unwrap();
+        assert_eq!(chapter(), None, "no saved position yet");
+
+        save_position("epubcfi(/6/36!/4/2,/10,/12/1:3)", "dev-test");
+        assert_eq!(chapter().as_deref(), Some("XVI"));
+
+        // Read further on another device: even in the same section the chapter
+        // may be a later one, and this device cannot tell.
+        save_position("epubcfi(/6/36!/4/2,/90,/92/1:3)", "dev-other");
+        assert_eq!(chapter(), None);
+
+        // The newest screen is not stored yet.
+        save_position("epubcfi(/6/3!/4/2)", "dev-test");
+        assert_eq!(chapter(), None);
+
+        // A text book names no section; a relayout moves the screen's place.
+        let mut text = screen(&["dawn"], &[], 0, 0);
+        text.chapter = Some("第三回".to_string());
+        text.cfi = Some("textloc:v2:900:900".to_string());
+        text.started_at = 7_000;
+        text.ended_at = 8_000;
+        record_reading_behavior_batch_inner(&[text], &db, &sync).unwrap();
+        save_position("textloc:v2:880:880", "dev-test");
+        assert_eq!(chapter().as_deref(), Some("第三回"));
     }
 
     #[test]

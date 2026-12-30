@@ -62,6 +62,8 @@ struct Faults {
     nutstore_quirks: bool,
     /// PUTs whose path contains the key are answered with the status.
     reject_puts: BTreeMap<String, u16>,
+    /// The same for listings.
+    reject_lists: BTreeMap<String, u16>,
 }
 
 #[derive(Default)]
@@ -156,6 +158,15 @@ impl DavServer {
         match status {
             Some(status) => faults.reject_puts.insert(fragment.to_string(), status),
             None => faults.reject_puts.remove(fragment),
+        };
+    }
+
+    /// The same for every listing of a path containing `fragment`.
+    pub fn reject_lists(&self, fragment: &str, status: Option<u16>) {
+        let mut faults = self.shared.faults.lock().unwrap();
+        match status {
+            Some(status) => faults.reject_lists.insert(fragment.to_string(), status),
+            None => faults.reject_lists.remove(fragment),
         };
     }
 
@@ -439,6 +450,18 @@ async fn serve(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()
 
     match request.method.as_str() {
         "PROPFIND" => {
+            let rejected = {
+                let faults = shared.faults.lock().unwrap();
+                faults
+                    .reject_lists
+                    .iter()
+                    .find(|(fragment, _)| request.path.contains(fragment.as_str()))
+                    .map(|(_, status)| *status)
+            };
+            if let Some(status) = rejected {
+                shared.record("PROPFIND", &request.path, None, false, status);
+                return respond(&mut stream, status, &[], b"").await;
+            }
             let depth = request.headers.get("depth").cloned().unwrap_or_else(|| "1".into());
             let xml = propfind_xml(&shared, &request.path, &depth);
             match xml {

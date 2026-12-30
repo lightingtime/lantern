@@ -96,10 +96,12 @@ import {
   WEAVE_CHANGED_EVENT,
   WEAVE_DATA_ATTRIBUTE,
   WEAVE_DEFAULT_PERCENT,
+  DEFAULT_WEAVE_MODE,
   WEAVE_EN_ATTRIBUTE,
   WEAVE_HIDDEN_ATTRIBUTE,
   DEFAULT_WEAVE_STYLE,
   type WeaveStyle,
+  type WeaveMode,
   cleanupWeave,
   indexWeaveText,
   installWeave,
@@ -163,6 +165,8 @@ export type FoliateMarker = {
   fade?: "full" | "faded";
   /** Stored location, when the visible marker was narrowed from a sentence CFI. */
   sourceLocation?: string;
+  /** Drawn, but opens nothing of its own: a tap on it is a tap on the word. */
+  tapsThrough?: boolean;
 };
 type AppliedAnnotation = { color: string; styleKind: AnnotationStyleKind };
 
@@ -290,6 +294,45 @@ function screenOfRange(range: Range, screenSize: number, alongBlockAxis: boolean
   const offset = alongBlockAxis ? rect.top : rect.left;
   return Number.isFinite(offset) ? Math.floor(offset / screenSize) : 0;
 }
+/**
+ * Whether tapping the mark at `value` opens something, from the same lists the
+ * `show-annotation` handler looks it up in. Any other mark — a note, a word on
+ * the watchlist, the sentence being read aloud, the flash after a jump — is
+ * only seen: the tap
+ * belongs to the word, whose card it would otherwise close. Asked by location,
+ * because a flash replaces the highlight it lands on.
+ */
+export function markAnswersTap(
+  value: string,
+  markers: ReadonlyMap<string, Pick<FoliateMarker, "tapsThrough">>,
+  highlights: ReadonlyArray<Pick<Highlight, "cfi_range">>,
+): boolean {
+  const marker = markers.get(value);
+  return (marker !== undefined && !marker.tapsThrough)
+    || highlights.some((highlight) => highlight.cfi_range === value);
+}
+
+/**
+ * The mark under a vocabulary word. Tapping one opens the vocabulary list, which
+ * leaves watchlist words out, so theirs lets the tap through to the word —
+ * unless `drawn`, the mark already at this place, is the same word saved on
+ * another device: sync can leave a row of each kind, and the saved one answers.
+ */
+export function vocabMarker(
+  word: Pick<DictionaryWord, "cfi" | "list_status">,
+  color: string,
+  drawn?: FoliateMarker,
+): FoliateMarker {
+  const watched = word.list_status === "watchlist";
+  if (watched && drawn?.kind === "vocab" && !drawn.tapsThrough) return { ...drawn, color };
+  return {
+    color,
+    kind: "vocab",
+    sourceLocation: word.cfi ?? undefined,
+    tapsThrough: watched,
+  };
+}
+
 export function drawFoliateAnnotation(
   { draw, annotation, range }: DrawAnnotationDetail,
   markerStyle: MarkerStyleConfig,
@@ -475,6 +518,8 @@ interface UseFoliateAnnotationsOptions {
   weaveEnabled?: boolean;
   /** Weave's ceiling, in percent of a section's words. */
   weavePercent?: number;
+  weavePercentExplicit?: boolean;
+  weaveMode?: WeaveMode;
   /** 「整句换成英文」 and 「新词中文提示」. */
   weaveStyle?: WeaveStyle;
   readerSettingsRef: MutableRefObject<ReaderSettingsState>;
@@ -513,6 +558,8 @@ export function useFoliateAnnotations({
   sentenceGlossEnabled = false,
   weaveEnabled = false,
   weavePercent = WEAVE_DEFAULT_PERCENT,
+  weavePercentExplicit = true,
+  weaveMode = DEFAULT_WEAVE_MODE,
   weaveStyle = DEFAULT_WEAVE_STYLE,
   readerSettingsRef,
   viewRef,
@@ -668,16 +715,13 @@ export function useFoliateAnnotations({
         const mark = wordMarkerForMastery(word.mastery);
         if (!mark || !settings[mark.visibility]) continue;
         const visibleCfi = visibleWordLocation(word.cfi, word.word);
-        if (visibleCfi) {
-          next.set(visibleCfi, {
-            color: mark.color,
-            kind: "vocab",
-            sourceLocation: word.cfi,
-          });
-        }
+        if (visibleCfi) next.set(visibleCfi, vocabMarker(word, mark.color, next.get(visibleCfi)));
       }
     }
     autoMarkersRef.current = next;
+    view.markAnswersTap = (value) => markAnswersTap(
+      value, autoMarkersRef.current, markerSnapshotRef.current?.highlights ?? [],
+    );
     const desired = new Map<string, AppliedAnnotation>([...next.entries()].map(([cfi, marker]) => [
       cfi,
       {
@@ -926,6 +970,8 @@ export function useFoliateAnnotations({
       const anchors = installWeave(doc, withClaimedAnchors(weaveRef.current.get(index) ?? [], claimed), {
         uniformLineHeight: isAutoLineSpacing(lineSpacing) ? AUTO_LINE_SPACING_CJK : Number(lineSpacing),
         percent: weavePercent,
+        percentExplicit: weavePercentExplicit,
+        mode: weaveMode,
         style: weaveStyle,
       });
       if (anchors.length > 0) {
@@ -1116,6 +1162,7 @@ export function useFoliateAnnotations({
         sentenceGlossEnabled,
         weaveEnabled,
         weavePercent,
+        weaveMode,
         `${weaveStyle.sentences}:${weaveStyle.hint}`,
         preglossItems,
         // Pregloss leaves a word that is in the vocabulary book to the saved-word gloss.
@@ -1306,6 +1353,8 @@ export function useFoliateAnnotations({
     viewRef,
     weaveEnabled,
     weavePercent,
+    weavePercentExplicit,
+    weaveMode,
     weaveStyle,
     wordRangeIn,
   ]);
@@ -1629,12 +1678,9 @@ export function useFoliateAnnotations({
     else void store.load().catch(() => {});
   }, [bookId, viewRef]);
 
-  const flashNavigationTarget = useCallback(async (cfi: string): Promise<boolean> => {
-    // Centralized here rather than at each caller: every AI/vocab/cross-window
-    // jump that lands on a specific spot goes through this one function, so
-    // pushing once here covers all of them (P1.3). The push happens only once
-    // the jump is known to be feasible — recording a jump that never happened
-    // would send "return" to a place the reader never left.
+  const flashNavigationTarget = useCallback(async (cfi: string, recordJump = true): Promise<boolean> => {
+    // Cross-book arrivals already carry the way back. Ordinary jumps record
+    // their origin here, once the destination is known to be reachable.
     if (isTextBook) {
       const navigateText = textReaderNavigateRef.current;
       if (!navigateText) return false;
@@ -1642,12 +1688,12 @@ export function useFoliateAnnotations({
       const from = currentCfiRef.current;
       const label = getCurrentLabel();
       if (!navigateText(cfi, true)) return false;
-      pushJump(from, label);
+      if (recordJump) pushJump(from, label);
       return true;
     }
     const view = viewRef.current;
     if (!view || !supportsCfiNavigation) return false;
-    pushJump(currentCfiRef.current, getCurrentLabel());
+    if (recordJump) pushJump(currentCfiRef.current, getCurrentLabel());
     await view.goTo(cfi);
     await view.addAnnotation({ value: cfi, color: "#c27aff" }).catch(() => {});
     const token = Date.now() + Math.random();
@@ -1816,7 +1862,7 @@ export function useFoliateAnnotations({
     readerSettings.showNewVocabMarkers,
     readerSettings.showLearningMarkers,
   ].join(":");
-  const passiveVocabSignature = `${passiveVocab.enabled}:${passiveVocab.style}:${passiveVocab.limit}:${preglossEnabled}:${weaveEnabled}:${weavePercent}:${weaveStyle.sentences}:${weaveStyle.hint}:${preglossEnabled || weaveEnabled ? readerSettings.lineSpacing : ""}:${sentenceGlossEnabled}`;
+  const passiveVocabSignature = `${passiveVocab.enabled}:${passiveVocab.style}:${passiveVocab.limit}:${preglossEnabled}:${weaveEnabled}:${weavePercent}:${weaveMode}:${weaveStyle.sentences}:${weaveStyle.hint}:${preglossEnabled || weaveEnabled ? readerSettings.lineSpacing : ""}:${sentenceGlossEnabled}`;
   // Theme is in here too, not just the toggle: the chapter-end line's colour is
   // baked into inline styles at install time (the iframe cannot see the host's
   // CSS variables), so a theme switch has to force a reinstall to repaint it,

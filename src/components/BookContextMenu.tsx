@@ -25,7 +25,10 @@ import { deriveBookIndexState, type BookIndexState, type IndexDetails } from "./
 import { anchorTransformOrigin } from "./motion";
 import { isPaletteRowActivation } from "./command-palette/palette-model";
 import { platform } from "../services/platform";
-import { prepareWholeBookLabel } from "../hooks/useShelfAutoStatus";
+import type { ChapterChoice } from "../hooks/useShelfAutoStatus";
+import { useChapterChoice } from "../hooks/usePrepareBook";
+import { choosePrepareRow, prepareRows, type PrepareMenu } from "../utils/prepareRows";
+import PrepareBookSubmenu, { PREPARE_SUBMENU_WIDTH } from "./PrepareBookSubmenu";
 import type { ChromeRect } from "../services/native-ios-chrome/core";
 import {
   buildBookContextMenuNodes,
@@ -35,11 +38,37 @@ import {
   shouldUseNativeMenus,
 } from "../services/native-ios-chrome/menus";
 
-/** Fixed width of the collections submenu — it is set on the element too. */
-const SUBMENU_WIDTH = 200;
+type Submenu = "collections" | "prepare";
+
+/** Fixed widths of the submenus — set on the elements too. */
+const SUBMENU_WIDTH: Record<Submenu, number> = { collections: 200, prepare: PREPARE_SUBMENU_WIDTH };
 
 /** How close to the viewport edge the clamped submenu is allowed to sit. */
 const SUBMENU_EDGE_GAP = 8;
+
+/** The row a submenu comes out of: hover under a cursor, tap under a finger. */
+function SubmenuTrigger({ which, open, onPress, onEnter, onLeave, children }: {
+  which: Submenu;
+  open: boolean;
+  onPress: () => void;
+  onEnter?: () => void;
+  onLeave?: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      data-submenu-trigger={which}
+      aria-expanded={open}
+      onClick={onPress}
+      onMouseEnter={onEnter}
+      onMouseLeave={onLeave}
+      className={`flex items-center gap-3 w-full px-3 h-[30px] touch:h-11 rounded-[var(--radius-item)] text-left cursor-pointer transition-colors ${open ? "bg-accent-bg" : "hover:bg-accent-bg"}`}
+    >
+      {children}
+    </button>
+  );
+}
 
 interface BookContextMenuProps {
   x: number;
@@ -57,8 +86,8 @@ interface BookContextMenuProps {
   /** Shown only where a second window can exist. */
   onOpenInNewWindow?: () => void;
   onViewDetails: () => void;
-  /** Quietly queue whole-book preparation (reading aids, index, aliases, summaries). */
-  onPrepareWholeBook?: () => void;
+  /** 「整理这本书」: the whole book, or some of its chapters. */
+  prepare?: PrepareMenu;
   onMarkFinished: () => void;
   onMarkReading: () => void;
   onMarkUnread: () => void;
@@ -87,7 +116,7 @@ export default function BookContextMenu({
   onClose,
   onOpenInNewWindow,
   onViewDetails,
-  onPrepareWholeBook,
+  prepare,
   onMarkFinished,
   onMarkReading,
   onMarkUnread,
@@ -98,7 +127,7 @@ export default function BookContextMenu({
   onArrange,
 }: BookContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
-  const [showCollections, setShowCollections] = useState(false);
+  const [submenu, setSubmenu] = useState<Submenu | null>(null);
   const [newName, setNewName] = useState("");
   const [creatingNew, setCreatingNew] = useState(false);
   const { collections, create, addBook, removeBook } = useCollections();
@@ -112,7 +141,10 @@ export default function BookContextMenu({
   // Each pointer kind therefore gets exactly one of the two.
   const coarsePointer = useCoarsePointer();
   const hoverTimeoutRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const submenuRef = useRef<HTMLDivElement>(null);
+  // One each: while one submenu leaves, the other is there already.
+  const submenuRefs = useRef<Record<Submenu, HTMLDivElement | null>>({ collections: null, prepare: null });
+  const inSubmenu = (node: Node | null) =>
+    Object.values(submenuRefs.current).some((element) => element?.contains(node));
   // Where the clamp above actually put the menu. Kept rather than re-measured
   // so the submenu can be placed against it without a `getBoundingClientRect`,
   // which would read the menu mid-entry-animation if the pointer reaches the
@@ -134,6 +166,8 @@ export default function BookContextMenu({
     return () => { disposed = true; };
   }, [bookId]);
 
+  const choice = useChapterChoice(prepare && !useNative ? bookId : null);
+
   useEffect(() => {
     if (useNative) return;
     // `pointerdown`, not `mousedown`, and the difference is the whole gesture
@@ -148,7 +182,7 @@ export default function BookContextMenu({
     const handlePressOutside = (e: PointerEvent) => {
       const target = e.target as Node;
       if (menuRef.current?.contains(target)) return;
-      if (submenuRef.current?.contains(target)) return;
+      if (Object.values(submenuRefs.current).some((element) => element?.contains(target))) return;
       onClose();
     };
     const handleEscape = (e: KeyboardEvent) => {
@@ -209,7 +243,7 @@ export default function BookContextMenu({
     onClose,
     onOpenInNewWindow,
     onViewDetails,
-    onPrepareWholeBook,
+    prepare,
     onMarkFinished,
     onMarkReading,
     onMarkUnread,
@@ -241,7 +275,7 @@ export default function BookContextMenu({
       onClose,
       onOpenInNewWindow,
       onViewDetails,
-      onPrepareWholeBook,
+      prepare,
       onMarkFinished,
       onMarkReading,
       onMarkUnread,
@@ -270,6 +304,14 @@ export default function BookContextMenu({
           activeCollections = [];
         }
       }
+      // The menu does not wait long for the numbers; without them it still
+      // has the whole book.
+      const chapterChoice = current.prepare
+        ? await Promise.race([
+          invoke<ChapterChoice>("get_book_chapter_choice", { bookId: current.bookId }).catch(() => null),
+          new Promise<null>((resolve) => { setTimeout(() => resolve(null), 400); }),
+        ])
+        : null;
       if (disposed) return;
 
       const nodes = buildBookContextMenuNodes({
@@ -278,15 +320,15 @@ export default function BookContextMenu({
         collections: activeCollections,
         activeCollectionId: current.activeCollectionId,
         hasOpenInNewWindow: Boolean(platform.hasWindow && current.onOpenInNewWindow),
-        hasPrepareWholeBook: Boolean(current.onPrepareWholeBook),
+        prepareRows: current.prepare
+          ? prepareRows(current.prepare.view, chapterChoice, current.t, current.language)
+          : [],
         hasArrange: Boolean(current.onArrange),
         hasEmbeddingIndex: platform.hasEmbeddingIndex,
         labels: {
           openInNewWindow: current.t("bookMenu.openInNewWindow"),
           viewDetails: current.t("bookMenu.viewDetails"),
-          prepareWholeBook: current.onPrepareWholeBook
-            ? prepareWholeBookLabel(current.t, current.language)
-            : undefined,
+          prepareBook: current.t("bookMenu.prepareBook"),
           arrange: current.t("bookMenu.arrange"),
           currentlyReading: current.t("bookMenu.currentlyReading"),
           markFinished: current.t("bookMenu.markFinished"),
@@ -319,7 +361,9 @@ export default function BookContextMenu({
         onClose: latest.onClose,
         onOpenInNewWindow: latest.onOpenInNewWindow,
         onViewDetails: latest.onViewDetails,
-        onPrepareWholeBook: latest.onPrepareWholeBook,
+        onPrepareRow: (id) => {
+          if (latest.prepare) choosePrepareRow(id, latest.bookId, latest.prepare, chapterChoice, latest.onClose);
+        },
         onArrange: latest.onArrange,
         onMarkReading: latest.onMarkReading,
         onMarkFinished: latest.onMarkFinished,
@@ -384,36 +428,52 @@ export default function BookContextMenu({
     onClose();
   };
 
+  // A pointer that drifts off while the reader types must not take the
+  // field away: then only a press outside or Escape closes.
+  const typing = () => inSubmenu(document.activeElement) && document.activeElement instanceof HTMLInputElement;
+  const keepSubmenu = () => {
+    if (hoverTimeoutRef.current) clearTimeout(hoverTimeoutRef.current);
+  };
+  const leaveSubmenu = () => {
+    keepSubmenu();
+    hoverTimeoutRef.current = setTimeout(() => { if (!typing()) setSubmenu(null); }, 150);
+  };
+  const openSubmenu = (which: Submenu) => {
+    keepSubmenu();
+    if (!typing()) setSubmenu(which);
+  };
+
   // Compute submenu position
-  const [submenuStyle, setSubmenuStyle] = useState<React.CSSProperties>({ left: x + SUBMENU_WIDTH, top: y });
-  useEffect(() => {
+  const [submenuStyle, setSubmenuStyle] = useState<React.CSSProperties>({ left: x, top: y });
+  useLayoutEffect(() => {
     const element = menuRef.current;
-    if (!showCollections || !element) return;
+    if (!submenu || !element) return;
+    const width = SUBMENU_WIDTH[submenu];
     const { left, top: menuTop } = placement.current;
     const right = left + element.offsetWidth;
     // `offsetTop` is measured inside the menu, which is the row's offset
     // parent — the same reason it survives the entry animation that a
     // viewport-relative rect would not.
-    const trigger = element.querySelector<HTMLElement>("[data-collection-trigger]");
-    const top = menuTop + (trigger?.offsetTop ?? 0);
-    const opensLeft = right + SUBMENU_WIDTH > window.innerWidth;
+    const trigger = element.querySelector<HTMLElement>(`[data-submenu-trigger=${submenu}]`);
+    // The first row beside the row it came out of (6 is the menu's padding).
+    const top = menuTop + (trigger?.offsetTop ?? 0) - (submenu === "prepare" ? 6 : 0);
+    const height = submenuRefs.current[submenu]?.offsetHeight ?? 0;
+    const opensLeft = right + width > window.innerWidth;
     // Clamped, because on a phone neither side fits: a 220px menu opened under
     // a finger near the left edge leaves less than 200px to its right, and
     // flipping it left puts it off the screen entirely. A desktop window is
     // always wide enough for one side or the other, so the clamp never bites
     // there.
-    const unclampedLeft = opensLeft ? left - SUBMENU_WIDTH : right;
+    const unclampedLeft = opensLeft ? left - width : right;
     setSubmenuStyle({
-      left: Math.max(
-        SUBMENU_EDGE_GAP,
-        Math.min(unclampedLeft, window.innerWidth - SUBMENU_WIDTH - SUBMENU_EDGE_GAP),
-      ),
-      top,
+      left: Math.max(SUBMENU_EDGE_GAP, Math.min(unclampedLeft, window.innerWidth - width - SUBMENU_EDGE_GAP)),
+      top: Math.max(SUBMENU_EDGE_GAP, Math.min(top, window.innerHeight - height - SUBMENU_EDGE_GAP)),
+      width,
       // Unfolds from the edge it is attached to, so it reads as coming out of
       // the parent menu rather than appearing beside it.
       transformOrigin: opensLeft ? "right top" : "left top",
     });
-  }, [showCollections, x, y]);
+  }, [submenu, choice, x, y]);
 
   if (useNative) return null;
 
@@ -421,7 +481,7 @@ export default function BookContextMenu({
     <>
       <div
         ref={menuRef}
-        className="motion-pop surface-menu fixed z-50 w-[220px]"
+        className="motion-pop surface-menu menu-dense fixed z-50 w-[220px]"
         style={{ left: x, top: y }}
       >
         {/* Status indicator */}
@@ -460,16 +520,20 @@ export default function BookContextMenu({
             {t("bookMenu.viewDetails")}
           </span>
         </button>
-        {onPrepareWholeBook && (
-          <button
-            onClick={onPrepareWholeBook}
-            className="flex items-center gap-3 w-full px-3 h-[30px] touch:h-11 rounded-[var(--radius-item)] text-left cursor-pointer hover:bg-accent-bg transition-colors"
+        {prepare && (
+          <SubmenuTrigger
+            which="prepare"
+            open={submenu === "prepare"}
+            onPress={() => setSubmenu((open) => (coarsePointer && open === "prepare" ? null : "prepare"))}
+            onEnter={coarsePointer ? undefined : () => openSubmenu("prepare")}
+            onLeave={coarsePointer ? undefined : leaveSubmenu}
           >
             <BookMarked size={16} className="text-text-muted" />
             <span className="flex-1 text-body font-medium text-text-primary tracking-[-0.08px]">
-              {prepareWholeBookLabel(t, i18n.language)}
+              {t("bookMenu.prepareBook")}
             </span>
-          </button>
+            <ChevronRight size={12} className="text-text-muted" />
+          </SubmenuTrigger>
         )}
 
         {onArrange && (
@@ -550,24 +614,19 @@ export default function BookContextMenu({
         <div className="mx-3 my-1 h-px bg-border/80" />
 
         {/* Add to Collection — hover under a cursor, tap under a finger */}
-        <button
-          data-collection-trigger
-          onClick={coarsePointer ? () => setShowCollections((open) => !open) : undefined}
-          onMouseEnter={coarsePointer ? undefined : () => {
-            if (hoverTimeoutRef.current) clearTimeout(hoverTimeoutRef.current);
-            setShowCollections(true);
-          }}
-          onMouseLeave={coarsePointer ? undefined : () => {
-            hoverTimeoutRef.current = setTimeout(() => setShowCollections(false), 150);
-          }}
-          className={`flex items-center gap-3 w-full px-3 h-[30px] touch:h-11 rounded-[var(--radius-item)] text-left cursor-pointer transition-colors ${showCollections ? "bg-accent-bg" : "hover:bg-accent-bg"}`}
+        <SubmenuTrigger
+          which="collections"
+          open={submenu === "collections"}
+          onPress={() => setSubmenu((open) => (coarsePointer && open === "collections" ? null : "collections"))}
+          onEnter={coarsePointer ? undefined : () => openSubmenu("collections")}
+          onLeave={coarsePointer ? undefined : leaveSubmenu}
         >
           <FolderPlus size={16} className="text-text-muted" />
           <span className="flex-1 text-body font-medium text-text-primary tracking-[-0.08px]">
             {t("bookMenu.addToCollection")}
           </span>
           <ChevronRight size={12} className="text-text-muted" />
-        </button>
+        </SubmenuTrigger>
 
         {/* Remove from Collection (only when viewing a collection) */}
         {activeCollectionId && (
@@ -596,18 +655,26 @@ export default function BookContextMenu({
         </button>
       </div>
 
-      {/* Collection submenu */}
-      <Presence>{showCollections && (
+      <Presence>{submenu === "prepare" && prepare && (
         <div
-          ref={submenuRef}
-          className="motion-pop surface-menu fixed z-(--layer-popover) w-[200px]"
+          ref={(node) => { submenuRefs.current.prepare = node; }}
+          className="motion-pop surface-menu menu-dense fixed z-(--layer-popover)"
           style={submenuStyle}
-          onMouseEnter={coarsePointer ? undefined : () => {
-            if (hoverTimeoutRef.current) clearTimeout(hoverTimeoutRef.current);
-          }}
-          onMouseLeave={coarsePointer ? undefined : () => {
-            hoverTimeoutRef.current = setTimeout(() => setShowCollections(false), 150);
-          }}
+          onMouseEnter={coarsePointer ? undefined : keepSubmenu}
+          onMouseLeave={coarsePointer ? undefined : leaveSubmenu}
+        >
+          <PrepareBookSubmenu bookId={bookId} menu={prepare} choice={choice} touch={coarsePointer} onClose={onClose} />
+        </div>
+      )}</Presence>
+
+      {/* Collection submenu */}
+      <Presence>{submenu === "collections" && (
+        <div
+          ref={(node) => { submenuRefs.current.collections = node; }}
+          className="motion-pop surface-menu menu-dense fixed z-(--layer-popover)"
+          style={submenuStyle}
+          onMouseEnter={coarsePointer ? undefined : keepSubmenu}
+          onMouseLeave={coarsePointer ? undefined : leaveSubmenu}
         >
           {collections.length === 0 && !creatingNew && (
             <div className="px-4 py-2 text-caption text-text-muted">

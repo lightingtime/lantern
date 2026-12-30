@@ -19,6 +19,7 @@ import PassiveVocabPreview, { type PassiveVocabPreviewState } from "./settings/P
 import LibrarySettings from "./settings/LibrarySettings";
 import McpSettings from "./settings/McpSettings";
 import AboutSettings from "./settings/AboutSettings";
+import FeedbackSettings from "./settings/FeedbackSettings";
 import Toast from "./ui/Toast";
 import ErrorBoundary from "./ErrorBoundary";
 import { LANGUAGE_OPTIONS } from "./settings/languageOptions";
@@ -80,6 +81,7 @@ import {
 } from "./phone-swipe-engine";
 import { runCompositorSpring, type CompositorSpring, type SpringTrack } from "./compositor-spring";
 import Block from "./ui/Block";
+import SettingsLoadFailed from "./settings/SettingsLoadFailed";
 
 export type { SettingsSection } from "./settings-destination";
 
@@ -163,6 +165,8 @@ interface SettingsModalProps {
   initialListHome?: SettingsHomeId;
   /** True when handed off from the phone's push-page settings drawer. */
   fromDrawer?: boolean;
+  /** See `connectRequestCount`. */
+  connectNonce?: number;
   /** Incremented when opening 通用 from the drawer's reader chip to focus 显示名称. */
   focusDisplayNameNonce?: number;
 }
@@ -347,6 +351,7 @@ export default function SettingsModal({
   initialView,
   initialListHome,
   fromDrawer = false,
+  connectNonce = 0,
   focusDisplayNameNonce = 0,
 }: SettingsModalProps) {
   const { t, i18n } = useTranslation();
@@ -368,7 +373,7 @@ export default function SettingsModal({
   const [drawerCloseInstant, setDrawerCloseInstant] = useState(false);
   const [closingFromDrawer, setClosingFromDrawer] = useState(fromDrawer);
   const openSignature = open
-    ? `${initialSection ?? ""}|${initialView ?? ""}|${initialListHome ?? ""}|${fromDrawer ? "1" : "0"}`
+    ? `${initialSection ?? ""}|${initialView ?? ""}|${initialListHome ?? ""}|${fromDrawer ? "1" : "0"}|${connectNonce}`
     : null;
   const [syncedOpenSignature, setSyncedOpenSignature] = useState<string | null>(openSignature);
   if (openSignature !== syncedOpenSignature) {
@@ -489,7 +494,12 @@ export default function SettingsModal({
   }, [cancelPhoneSprings, releaseStackDragging, settingsSwipeBridge]);
   const [toolsPreview, setToolsPreview] = useState<ToolsPreviewState | null>(null);
   const [passiveVocabPreview, setPassiveVocabPreview] = useState<PassiveVocabPreviewState | null>(null);
-  const { settings, loading, refresh, save, saveBulk } = useSettings();
+  const { settings, loading, loaded, failed, refresh, save, saveBulk } = useSettings();
+  // A failed read is also tried again each time settings are opened.
+  useEffect(() => {
+    if (open && !loading && !loaded) void refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per opening
+  }, [open]);
   const modalRef = useRef<HTMLDivElement>(null);
   const paneRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -1653,7 +1663,7 @@ export default function SettingsModal({
             data-settings-pane={interactive ? `${pane.section}:${pane.view ?? ""}` : undefined}
             data-haptic="light"
             data-press="none"
-            className="flex w-full cursor-pointer items-center gap-3 rounded-lg border-b border-border-light px-3 py-2.5 text-left last:border-b-0 hover:bg-bg-input active:bg-bg-input touch:py-3"
+            className="flex w-full cursor-pointer items-center gap-3 border-b border-border-light px-3 py-2.5 text-left last:border-b-0 hover:bg-bg-input active:bg-bg-input touch:py-3"
           >
             <Icon className="size-4 shrink-0 text-text-muted touch:size-[18px]" />
             <span className="min-w-0 flex-1">
@@ -1721,6 +1731,11 @@ export default function SettingsModal({
   );
 
   const renderSection = (section: SettingsSection, view: SettingsView | undefined, isActive: boolean): ReactNode => {
+    // Until the stored settings are read, a row could only show a default as if
+    // it were the reader's choice, and −/+ would step from it and save.
+    if (!loaded && section !== "advanced" && section !== "feedback" && section !== "about") {
+      return failed ? <SettingsLoadFailed busy={loading} onRetry={() => void refresh()} /> : null;
+    }
     switch (section) {
       case "general": return <GeneralSettings {...settingsProps} />;
       // 用户画像, a tab of AI. Renders the same full-page component it always
@@ -1754,6 +1769,7 @@ export default function SettingsModal({
       );
       case "library": return <LibrarySettings {...settingsProps} />;
       case "mcp": return <McpSettings {...settingsProps} />;
+      case "feedback": return <FeedbackSettings />;
       case "about": return <AboutSettings />;
       case "advanced": return advancedHome ? paneList(advancedHome, isActive) : advancedList;
     }

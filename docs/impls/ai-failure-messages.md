@@ -35,7 +35,7 @@ AI_ROUTE_FAILED {"kind":"quota","services":[{"profileId":"…","label":"中转�
 | `provider_5xx` | {{service}}那边出了问题，过一会儿再试。 | 重试 |
 | `timeout` | {{service}}太久没有回应。 | 重试 |
 | `network` | 连不上{{service}}，看看网络或服务地址。本机/局域网：看看模型服务是否在运行。设备没联网：网断了，连上网再试。 | 重试 |
-| `interrupted` | 回答写到一半断了。 | 重试 |
+| `interrupted` | AI 的回答写到一半断了。 | 重试 |
 | `protocol` | {{service}}回的内容读不懂，可能地址或接口类型不对。 | 去设置 |
 | `request` | {{service}}没接受这次请求，看看地址和模型名对不对。 | 去设置 |
 

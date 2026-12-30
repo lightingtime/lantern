@@ -34,6 +34,12 @@ on:
         description: "Hand the iPhone build to the public TestFlight group (off = Internal group only, no Beta App Review)"
         type: boolean
         default: true
+      # Off unless asked for: release-tag.yml always passes its own answer, and
+      # one that got lost on the way must not upload anything.
+      testflight:
+        description: "Release the iPhone too (off = no iPhone job at all, and no iPhone in the release notes)"
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -60,6 +66,11 @@ jobs:
       body: ${{ steps.notes.outputs.body }}
       what_to_test: ${{ steps.notes.outputs.what_to_test }}
       version: ${{ steps.version.outputs.version }}
+      # The one answer to "does this run include the iPhone": 'true' for a tag
+      # pushed by hand, otherwise only when the dispatch asked for it.
+      testflight: ${{ github.event_name == 'push' || inputs.testflight == true }}
+    env:
+      IPHONE: ${{ github.event_name == 'push' || inputs.testflight == true }}
     steps:
       - uses: actions/checkout@v4
 
@@ -100,13 +111,13 @@ jobs:
           node scripts/release-notes.mjs check "$TAG" || echo "::warning::docs/releases/$TAG.md is missing or malformed; the release gets the neutral body"
           {
             echo "body<<LANTERN_NOTES_EOF"
-            node scripts/release-notes.mjs body "$TAG"
+            node scripts/release-notes.mjs body "$TAG" --iphone "$IPHONE"
             echo "LANTERN_NOTES_EOF"
             echo "what_to_test<<LANTERN_NOTES_EOF"
             node scripts/release-notes.mjs testflight "$TAG"
             echo "LANTERN_NOTES_EOF"
           } >> "$GITHUB_OUTPUT"
-          node scripts/release-notes.mjs body "$TAG" >> "$GITHUB_STEP_SUMMARY"
+          node scripts/release-notes.mjs body "$TAG" --iphone "$IPHONE" >> "$GITHUB_STEP_SUMMARY"
 
   build-macos:
     needs: prepare
@@ -342,6 +353,9 @@ jobs:
 
           "$APP_EXECUTABLE" pdfium-smoke
 
+          # Not a test build (scripts/tauri.mjs): plain name, updater on.
+          scripts/check-release-app.sh "$APP_PATH"
+
       # Read-only evidence for the auto-publish in release-notes (the release
       # skill's step 7, done by the machine): the stapled ticket validates and
       # Gatekeeper says "Notarized Developer ID". It signs nothing; if it fails
@@ -407,6 +421,13 @@ jobs:
           releaseDraft: true
           prerelease: ${{ env.PRERELEASE }}
           args: --features ocr-pipeline
+
+      # Not a test build (scripts/tauri.mjs): plain name, updater on.
+      - name: Verify the app is not a test build
+        shell: bash
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          scripts/check-release-app.sh "src-tauri/target/release/bundle/nsis/Lantern_${version}_x64-setup.exe" src-tauri/target/release/lantern.exe
 
   # The Android APKs: android-build.yml as-is (build, Kotlin tests, manifest
   # check, then install and launch on an emulator), so a release APK has
@@ -479,9 +500,10 @@ jobs:
           ANDROID_RESULT: ${{ steps.android.outcome == 'success' && 'success' || 'failure' }}
           ANDROID_KEY: ${{ needs.build-android.outputs.key_kind || 'release' }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          IPHONE: ${{ needs.prepare.outputs.testflight == 'true' }}
         run: |
           set -euo pipefail
-          node scripts/release-notes.mjs body "$TAG" --version "$VERSION" \
+          node scripts/release-notes.mjs body "$TAG" --version "$VERSION" --iphone "$IPHONE" \
             --macos-result "$MACOS_RESULT" --macos-signed "${MACOS_SIGNED:-false}" \
             --windows-result "$WINDOWS_RESULT" \
             --android-result "$ANDROID_RESULT" --android-key "$ANDROID_KEY" > notes.md
@@ -558,9 +580,11 @@ jobs:
   # fails the desktop builds, and theirs never stop it. A pre-release (and so
   # every rehearsal) runs the unsigned release build only: TestFlight has no
   # pre-release channel, and an upload is a submission to Beta App Review.
-  # ios-testflight.yml keeps its manual button for re-uploads.
+  # ios-testflight.yml keeps its manual button for re-uploads, and for the
+  # iPhone build of a release made without it (`testflight` off).
   testflight:
     needs: prepare
+    if: needs.prepare.outputs.testflight == 'true'
     uses: ./.github/workflows/ios-testflight.yml
     with:
       upload: ${{ !contains(github.ref_type == 'tag' && github.ref_name || inputs.tag, '-') }}

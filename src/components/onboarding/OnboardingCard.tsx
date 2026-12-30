@@ -24,6 +24,7 @@ import StepImport from "./StepImport";
 import StepAi from "./StepAi";
 import ReadingAidsStep, { type ReadingAidChoices } from "./ReadingAidsStep";
 import { openSettings } from "../settings-open";
+import { useSettingsPresence } from "../../hooks/useSettingsPresence";
 
 function readOffered(): boolean {
   try {
@@ -55,15 +56,23 @@ function markOffered() {
  */
 export default function OnboardingCard() {
   const { t } = useTranslation();
-  const { settings, loading, save, saveBulk } = useSettings();
+  const { settings, loaded, save, saveBulk } = useSettings();
   // The same door a cover click goes through, so a first book gets its open
   // card like any other unread book (the 12-05 audit, item 11).
   const requestOpen = useBookOpenGate();
 
   const [offered, setOffered] = useState(readOffered);
-  const onboarding = !loading && shouldShowOnboarding(settings);
-  const aidsOnly = !loading && !onboarding && shouldOfferReadingAids(settings, offered);
+  const onboarding = loaded && shouldShowOnboarding(settings);
+  const aidsOnly = loaded && !onboarding && shouldOfferReadingAids(settings, offered);
   const visible = onboarding || aidsOnly;
+
+  // Settings asked for while the card is up comes in front of it: the card
+  // steps aside, keeping its step and what was typed, until Settings closes.
+  // Settings that was already open is where the card was called from
+  // (重看引导), so the card stays in front of that.
+  const settingsPresence = useSettingsPresence();
+  const [openingsBefore, setOpeningsBefore] = useState(0);
+  const aside = settingsPresence.open && settingsPresence.openings !== openingsBefore;
 
   const [step, setStep] = useState<OnboardingStep>(1);
 
@@ -83,6 +92,7 @@ export default function OnboardingCard() {
   const wasVisibleRef = useRef(visible);
   useEffect(() => {
     if (visible && !wasVisibleRef.current) {
+      setOpeningsBefore(settingsPresence.openings);
       setStep(1);
       setImporting(false);
       setImportSlow(false);
@@ -92,7 +102,7 @@ export default function OnboardingCard() {
       setAidChoices({});
     }
     wasVisibleRef.current = visible;
-  }, [visible]);
+  }, [visible, settingsPresence.openings]);
 
   useEffect(() => {
     if (!importing) {
@@ -175,7 +185,7 @@ export default function OnboardingCard() {
   };
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || aside) return;
     const dialog = dialogRef.current;
     focusFirstElement(dialog);
     const onKeyDown = (event: KeyboardEvent) => {
@@ -194,7 +204,7 @@ export default function OnboardingCard() {
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [visible, step, aidsOnly]);
+  }, [visible, aside, step, aidsOnly]);
 
   const presence = usePresence(visible);
   if (!presence.mounted) return null;
@@ -216,7 +226,7 @@ export default function OnboardingCard() {
   return (
     <PresenceLayer presence={presence}>
       {presencePortal(
-        <div className="motion-scrim fixed inset-0 z-(--layer-system) flex items-center justify-center bg-overlay pt-[max(1rem,var(--spacing-safe-top))] pr-[max(1rem,var(--spacing-safe-right))] pb-[max(1rem,var(--spacing-safe-bottom))] pl-[max(1rem,var(--spacing-safe-left))]">
+        <div className={`motion-scrim fixed inset-0 z-(--layer-system) ${aside ? "hidden" : "flex"} items-center justify-center bg-overlay pt-[max(1rem,var(--spacing-safe-top))] pr-[max(1rem,var(--spacing-safe-right))] pb-[max(1rem,var(--spacing-safe-bottom))] pl-[max(1rem,var(--spacing-safe-left))]`}>
           <div
             ref={dialogRef}
             role="dialog"
@@ -250,7 +260,8 @@ export default function OnboardingCard() {
             </div>
             )}
 
-            <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-5 pt-5 [&>div>*:last-child]:sticky [&>div>*:last-child]:bottom-0 [&>div>*:last-child]:z-10 [&>div>*:last-child]:-mx-5 [&>div>*:last-child]:bg-bg-surface [&>div>*:last-child]:px-5 [&>div>*:last-child]:pb-5">
+            {/* The buttons stick to the bottom; a field scrolled into view above the keyboard has to clear them. */}
+            <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden scroll-pb-24 px-5 pt-5 [&>div>*:last-child]:sticky [&>div>*:last-child]:bottom-0 [&>div>*:last-child]:z-10 [&>div>*:last-child]:-mx-5 [&>div>*:last-child]:bg-bg-surface [&>div>*:last-child]:px-5 [&>div>*:last-child]:pb-5">
               {aidsOnly ? (
                 <ReadingAidsStep
                   titleId={titleId}

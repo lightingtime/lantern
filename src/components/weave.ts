@@ -25,9 +25,12 @@ import {
   RUBY_GLOSS_SCALE,
 } from "./passive-vocab.ts";
 import { type PreglossTextBlock, type TextIndex } from "./pregloss.ts";
+import { CEFR_LEVELS, type CefrLevel } from "./settings/cefr.ts";
 import type { ReaderInteraction } from "./reader-interaction.ts";
 
 export interface VisibleWeave {
+  /** Lowest eligible approach. One cache read serves all three. */
+  minMode?: WeaveMode;
   /** The exact Chinese text as it appears in the section. */
   quote: string;
   /** What is drawn instead. */
@@ -54,7 +57,7 @@ export interface VisibleWeave {
 
 /** 「新词中文提示」: where a new word's small Chinese hint goes. */
 export type WeaveHint = "first" | "chapter" | "never";
-/** 「学法」, read by the backend (`weave_select`); here only for the settings. */
+/** 「学法」 controls word eligibility in weave_select and local placement here. */
 export type WeaveMode = "consolidate" | "mixed" | "stretch";
 
 export interface WeaveStyle {
@@ -168,27 +171,46 @@ const SURNAME_PREFIXES = new Set(
   "林张王李刘陈杨赵黄周吴徐孙胡朱何郭罗梁宋郑谢韩唐冯董萧曹袁邓许傅沈曾彭吕苏卢蒋蔡贾魏薛叶阎潘杜戴钟汪姜范姚谭廖邹熊陆郝孔崔康邱秦顾侯邵孟段钱汤尹黎乔贺赖龚柳裴严戚舒屈程阮蓝闵席季颜梅盛霍虞柯莫裘缪杭洪钮嵇邢荣荀甄芮羿储靳邴糜巫焦巴郗仲伊仇栾甘厉戎符詹束韶郜蓟蒲邰索咸卓蔺屠蒙莘翟逄姬扶堵郦雍桑桂扈冀郏晏柴瞿慕茹宦艾庾耿弘匡寇阙欧聂晁敖融阚饶鞠丰巢蒯查荆竺逯桓",
 );
 
+const ONE_HAN = /^\p{Script=Han}$/u;
+// Closed-class characters that stand beside a word without being part of it:
+// particles, pronouns, adverbs, auxiliaries, prepositions, conjunctions,
+// directions. Any other lone character beside a one-character word means the
+// segmenter's dictionary lacks the compound the two of them make: it cuts
+// 活气 into 活|气, where 气 is no word ("活 anger").
+const FUNCTION_CHARS = new Set(
+  "的地得了着过吗呢吧啊呀嘛么之所们我你您他她它咱谁这那哪此其某每各另"
+  + "不没未别勿莫也都还又就才便却只再已曾正将刚很太最更极挺真好多常总竟倒仍"
+  + "是有在能会可要想须应该敢肯把被给让叫使令对向往从自由到于以为因用比跟和与同及或而且并若如像连除当按"
+  + "来去上下里外内中前后旁边间时说道"
+  + "過嗎麼們這沒別還卻將剛極總從為與並當裡裏內後邊間時說會應該給讓對連",
+);
+
 interface ZhWordSegmentation {
   boundaries: Set<number>;
-  /** Segment text ending at each character offset, for 1-char surname detection. */
+  /** Segment text ending at each character offset. */
   prevSegmentAt: Map<number, string>;
+  /** Segment text starting at each character offset. */
+  nextSegmentAt: Map<number, string>;
 }
 
 /**
  * Word boundaries of `text` from `Intl.Segmenter("zh", { granularity: "word" })`.
  * A candidate span `[start, end)` that cuts inside a segmented word/name
- * (e.g. matching "犹豫" inside "犹豫不决" or "安静" inside "林安静") is rejected.
+ * (e.g. matching "犹豫" inside "犹豫不决" or "安静" inside "林安静") is rejected,
+ * and so is one character of a compound the segmenter does not know ("气" in "活气").
  */
 export function zhWordBoundaries(text: string): ZhWordSegmentation | null {
   const segmenter = zhWordSegmenter();
   if (!segmenter) return null;
   const boundaries = new Set<number>([0, text.length]);
   const prevSegmentAt = new Map<number, string>();
+  const nextSegmentAt = new Map<number, string>();
   for (const part of segmenter.segment(text)) {
     boundaries.add(part.index);
+    nextSegmentAt.set(part.index, part.segment);
     prevSegmentAt.set(part.index + part.segment.length, part.segment);
   }
-  return { boundaries, prevSegmentAt };
+  return { boundaries, prevSegmentAt, nextSegmentAt };
 }
 
 function breaksZhWordOrName(segmentation: ZhWordSegmentation | null, start: number, end: number, quote: string): boolean {
@@ -197,6 +219,12 @@ function breaksZhWordOrName(segmentation: ZhWordSegmentation | null, start: numb
   if (PURE_HAN_1_2.test(quote)) {
     const prev = segmentation.prevSegmentAt.get(start);
     if (prev && prev.length === 1 && SURNAME_PREFIXES.has(prev)) return true;
+  }
+  if (ONE_HAN.test(quote)) {
+    const loneNeighbour = (segment: string | undefined) => (
+      segment !== undefined && ONE_HAN.test(segment) && !FUNCTION_CHARS.has(segment)
+    );
+    if (loneNeighbour(segmentation.prevSegmentAt.get(start)) || loneNeighbour(segmentation.nextSegmentAt.get(end))) return true;
   }
   return false;
 }
@@ -239,16 +267,17 @@ export const WEAVE_MIN_PERCENT = 5;
 export const WEAVE_MAX_PERCENT = 50;
 export const WEAVE_PERCENT_STEP = 5;
 export const WEAVE_IMMERSIVE_PERCENT = 30;
-/**
- * New words, whatever the ceiling: at most a quarter of the swaps and 2% of
- * the text, so 98% of what is read is still understood.
- */
-const NEW_WORD_SHARE = 0.25;
-const NEW_WORD_MAX_RATIO = 0.02;
-/** Single words alone read well up to about this share of the text. */
-const WORD_MAX_RATIO = 0.12;
-/** Below this ceiling (as a share of the text) only words are swapped. */
-const WORDS_ONLY_RATIO = 0.05;
+const WEAVE_LIMITS = {
+  consolidate: { percent: 15, sentenceShare: 0.25, newShare: 0, newRatio: 0 },
+  mixed: { percent: 35, sentenceShare: 0.5, newShare: 0.25, newRatio: 0.02 },
+  stretch: { percent: 50, sentenceShare: 0.75, newShare: 0.5, newRatio: 0.04 },
+};
+
+/** Untouched settings keep the original 20%. An explicit approach supplies a default only. */
+function defaultWeavePercent(mode?: WeaveMode) {
+  return mode ? WEAVE_LIMITS[mode].percent : WEAVE_DEFAULT_PERCENT;
+}
+
 /** Han characters per Chinese word, to turn characters into words. */
 const HAN_CHARS_PER_WORD = 1.6;
 const MAX_PER_SENTENCE = 2;
@@ -275,8 +304,9 @@ export function stepWeavePercent(value: number, direction: 1 | -1) {
 }
 
 /** The ceiling from the settings blob; a row never written is the default. */
-export function parseWeavePercent(stored: string | undefined) {
-  return stored ? clampWeavePercent(Number(stored)) : WEAVE_DEFAULT_PERCENT;
+export function parseWeavePercent(stored: string | undefined, mode?: string) {
+  if (stored) return clampWeavePercent(Number(stored));
+  return defaultWeavePercent(mode ? parseWeaveMode(mode) : undefined);
 }
 
 /** About how many Chinese words a text holds. */
@@ -286,7 +316,11 @@ function wordCount(text: string) {
 
 /** How many words one section may swap at most (a sentence counts its words). */
 export function weaveBudget(text: string, percent = WEAVE_DEFAULT_PERCENT) {
-  return Math.max(1, Math.round(wordCount(text) * (clampWeavePercent(percent) / 100)));
+  return swapBudget(wordCount(text), clampWeavePercent(percent));
+}
+
+function swapBudget(total: number, percent: number) {
+  return Math.max(1, Math.round(total * (percent / 100)));
 }
 
 /** Whether a section reads as Chinese (it gets the uniform line height). */
@@ -361,7 +395,10 @@ export interface WeavePlanOptions {
   canPlace?: (start: number, end: number) => boolean;
   /** The reader's ceiling, in percent of the section's words. */
   percent?: number;
+  /** Whether the saved percent is user-picked or the displayed fallback. */
+  percentExplicit?: boolean;
   style?: WeaveStyle;
+  mode?: WeaveMode;
 }
 
 /** `items` in an order that spreads `want` picks evenly through them. */
@@ -375,20 +412,60 @@ function spread<T>(items: T[], want: number): T[] {
   return out;
 }
 
-/**
- * Choose what to swap in one section's text.
- *
- * Longer quotes shadow shorter ones they overlap ("犹豫不决" over "犹豫"), so a
- * swap never splits a longer word the backend also knows. Anchor occurrences
- * (where this word's one-time hint lives) are always swapped; the rest go by
- * priority, then how guessable, then document order, within the section's
- * budget and at most two per sentence and one per clause. Every occurrence of
- * a word may be swapped — seeing it again is the point.
- */
+type Candidate = { item: VisibleWeave; ordinal: number; start: number; end: number; anchor: boolean; cost: number };
+const modes: WeaveMode[] = ["consolidate", "mixed", "stretch"];
+const rank = (candidate: Candidate) => CEFR_LEVELS.indexOf(candidate.item.level as CefrLevel);
+const isNew = ({ item }: Pick<Candidate, "item">) => item.isNew ?? (item.priority >= 1 && item.priority <= 3);
+
+function mean(items: Candidate[]) {
+  return items.length ? items.reduce((sum, candidate) => sum + rank(candidate), 0) / items.length : Infinity;
+}
+
+/** Prefer easy, middle or hard CEFR levels within the actual cache. Keep ties spread out. */
+function byDifficulty(items: Candidate[], mode: WeaveMode) {
+  let low = Infinity;
+  let high = -Infinity;
+  for (const candidate of items) {
+    low = Math.min(low, rank(candidate));
+    high = Math.max(high, rank(candidate));
+  }
+  if (low >= high) return items;
+  const target = mode === "consolidate" ? low : mode === "stretch" ? high : (low + high) / 2;
+  return items.sort((a, b) => Math.abs(rank(a) - target) - Math.abs(rank(b) - target));
+}
+
+// Mix in easier candidates when the next approach had to use easy filler.
+// Keep the preferred order when it already fits, including ties within a band.
+function belowMean(items: Candidate[], ceiling: number) {
+  if (!Number.isFinite(ceiling) || !items.some((item) => rank(item) < ceiling)) return items;
+  const easy = items.filter((item) => rank(item) < ceiling).sort((a, b) => rank(a) - rank(b));
+  const result: Candidate[] = [];
+  const taken = new Set<Candidate>();
+  let balance = 0;
+  let index = 0;
+  for (const item of items) {
+    if (taken.has(item)) continue;
+    while (balance + rank(item) >= ceiling && index < easy.length) {
+      const next = easy[index++];
+      if (taken.has(next)) continue;
+      result.push(next);
+      taken.add(next);
+      balance += rank(next) - ceiling;
+    }
+    if (!taken.has(item)) {
+      result.push(item);
+      taken.add(item);
+      balance += rank(item) - ceiling;
+    }
+  }
+  return result;
+}
+
+/** Find drawable spans once. Compare plans on exactly the same cached text. */
 export function planWeave(text: string, items: VisibleWeave[], options: WeavePlanOptions = {}): WeavePlan {
   const style = options.style ?? DEFAULT_WEAVE_STYLE;
+  const mode = options.mode ?? DEFAULT_WEAVE_MODE;
   const seen = new Set<string>();
-  type Candidate = { item: VisibleWeave; ordinal: number; start: number; end: number; anchor: boolean; cost: number };
   const words: Candidate[] = [];
   const sentenceCandidates: Candidate[] = [];
   const wordSeg = items.some((item) => !item.sentence) ? zhWordBoundaries(text) : null;
@@ -410,98 +487,47 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
     });
   }
 
-  const covered = new Uint8Array(text.length);
-  const isCovered = (candidate: Candidate) => {
-    for (let i = candidate.start; i < candidate.end; i += 1) if (covered[i]) return true;
-    return false;
-  };
-  const cover = (candidate: Candidate) => covered.fill(1, candidate.start, candidate.end);
-
-  const { sentence, clause } = segments(text, options.breaks ?? []);
+  const boundaries = segments(text, options.breaks ?? []);
+  const plans = new Map<WeaveMode, Candidate[]>();
   const total = wordCount(text);
-  const percent = clampWeavePercent(options.percent ?? WEAVE_DEFAULT_PERCENT);
-  const budget = weaveBudget(text, percent);
-  const hasBase = items.some((item) => !item.sentence && !item.isNew);
-  const newCap = Math.max(1, Math.round(Math.min(total * NEW_WORD_MAX_RATIO, hasBase ? budget * NEW_WORD_SHARE : budget)));
-  const wordBudget = Math.min(budget, Math.max(Math.round(budget / 2), Math.round(total * WORDS_ONLY_RATIO)), Math.max(1, Math.round(total * WORD_MAX_RATIO)));
-  const perSentence = new Map<number, number>();
-  const perClause = new Map<number, number>();
-  const chosen: Candidate[] = [];
-  let used = 0;
-  let newUsed = 0;
-  const isNew = (candidate: Candidate) => candidate.item.isNew ?? (candidate.item.priority >= 1 && candidate.item.priority <= 3);
-  const take = (candidate: Candidate) => {
-    chosen.push(candidate);
-    cover(candidate);
-    used += candidate.cost;
-    if (isNew(candidate)) newUsed += 1;
-    const s = sentence[candidate.start];
-    const c = clause[candidate.start];
-    perSentence.set(s, (perSentence.get(s) ?? 0) + 1);
-    perClause.set(c, (perClause.get(c) ?? 0) + 1);
-  };
-
-  // Longer quotes win over shorter ones they overlap ("犹豫不决" over "犹豫").
-  const longer = new Uint8Array(text.length);
-  const freeWords = [...words]
-    .sort((a, b) => Number(b.anchor) - Number(a.anchor) || (b.end - b.start) - (a.end - a.start) || a.start - b.start)
-    .filter((candidate) => {
-      for (let i = candidate.start; i < candidate.end; i += 1) if (longer[i]) return false;
-      longer.fill(1, candidate.start, candidate.end);
-      return true;
-    });
-
-  // 1. Where a word's one-time hint lives: always.
-  freeWords.filter((candidate) => candidate.anchor).forEach(take);
-
-  // 2. Whole sentences, spread through the section, never two in a row.
-  if (style.sentences && sentenceCandidates.length > 0) {
-    const sentenceBudget = budget - wordBudget;
-    const gap = percent >= WEAVE_IMMERSIVE_PERCENT ? 1 : 2;
-    const ordered = [...sentenceCandidates].sort((a, b) => a.start - b.start);
-    const average = ordered.reduce((sum, candidate) => sum + candidate.cost, 0) / ordered.length;
-    const takenSentences: number[] = [];
-    for (const candidate of spread(ordered, Math.ceil(sentenceBudget / Math.max(1, average)))) {
-      if (used + candidate.cost > sentenceBudget + wordsTaken(chosen)) continue;
-      if (isCovered(candidate)) continue;
-      const index = sentence[candidate.start];
-      if (sentence[candidate.end - 1] !== index) continue;
-      if (takenSentences.some((other) => Math.abs(other - index) < gap)) continue;
-      takenSentences.push(index);
-      take(candidate);
+  const approaches = options.mode ? [...modes].reverse() : [mode];
+  // With one hard sentence and uniform easier words, every extra word lowers
+  // the mean. Share the smallest plan that fits the sentence across levels.
+  const singleHardSentence = sentenceCandidates.length === 1 && words.length > 0
+    && rank(sentenceCandidates[0]) > rank(words[0]) && words.every((word) => rank(word) === rank(words[0]));
+  for (const approach of approaches) {
+    const percent = clampWeavePercent(options.percentExplicit === false && approach !== mode
+      ? defaultWeavePercent(approach)
+      : options.percent ?? defaultWeavePercent(options.mode ? approach : undefined));
+    const harder = modes.slice(modes.indexOf(approach) + 1).map((higher) => plans.get(higher) ?? []).find((plan) => plan.length);
+    if (singleHardSentence && harder?.includes(sentenceCandidates[0])) {
+      const shared = choose(total, words, sentenceCandidates, boundaries, approach, percent);
+      if (shared.includes(sentenceCandidates[0])) {
+        for (const level of modes.slice(modes.indexOf(approach))) plans.set(level, shared);
+        continue;
+      }
+    }
+    plans.set(approach, choose(total, words, sentenceCandidates, boundaries, approach, percent, harder));
+  }
+  if (options.mode) {
+    for (let index = 1; index < modes.length; index += 1) {
+      const easier = plans.get(modes[index - 1]) ?? [];
+      const harder = plans.get(modes[index]) ?? [];
+      if (easier.length && harder.length && easier !== harder) raiseDifficulty(
+        harder,
+        [...words, ...sentenceCandidates].filter(({ item }) => modes.indexOf(item.minMode ?? "consolidate") <= index),
+        mean(easier),
+      );
     }
   }
-
-  // 3. Single words: the vocabulary book's, then a few new ones, then known ones spread out.
-  const fits = (candidate: Candidate) => !isCovered(candidate)
-    && (perSentence.get(sentence[candidate.start]) ?? 0) < MAX_PER_SENTENCE
-    && (perClause.get(clause[candidate.start]) ?? 0) < MAX_PER_CLAUSE;
-  const rest = freeWords.filter((candidate) => !candidate.anchor);
-  for (const candidate of rest.filter((candidate) => !isNew(candidate) && candidate.item.priority === 0)) {
-    if (used >= budget) break;
-    if (fits(candidate)) take(candidate);
-  }
-  const newWords = rest
-    .filter(isNew)
-    .sort((a, b) => a.item.priority - b.item.priority || a.item.guess - b.item.guess || a.start - b.start);
-  for (const candidate of newWords) {
-    if (used >= budget || newUsed >= newCap) break;
-    if (fits(candidate)) take(candidate);
-  }
-  const base = rest
-    .filter((candidate) => !isNew(candidate) && candidate.item.priority !== 0)
-    .sort((a, b) => a.start - b.start);
-  for (const candidate of spread(base, budget - used)) {
-    if (used >= budget) break;
-    if (fits(candidate)) take(candidate);
-  }
+  const chosen = plans.get(mode) ?? [];
   chosen.sort((a, b) => a.start - b.start);
 
   const first = new Map<string, Candidate>();
   chosen.forEach((candidate) => {
     if (!candidate.item.sentence && !first.has(candidate.item.quote)) first.set(candidate.item.quote, candidate);
   });
-  const hinted = (item: VisibleWeave) => !item.inVocab && !item.sentence && isNew({ item } as Candidate);
+  const hinted = (item: VisibleWeave) => !item.inVocab && !item.sentence && isNew({ item });
   const placements = chosen.map(({ item, ordinal, start, end, anchor }) => ({
     item,
     ordinal,
@@ -521,9 +547,187 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
   return { placements, anchors };
 }
 
-/** The words already spent on single-word swaps (the anchors) before sentences. */
-function wordsTaken(chosen: Array<{ item: VisibleWeave; cost: number }>) {
-  return chosen.filter((candidate) => !candidate.item.sentence).reduce((sum, candidate) => sum + candidate.cost, 0);
+/** Raise a tied higher-mode plan with an unused same-cost cached candidate. */
+function raiseDifficulty(plan: Candidate[], candidates: Candidate[], easierMean: number) {
+  let score = plan.reduce((sum, candidate) => sum + rank(candidate), 0);
+  while (score / plan.length <= easierMean) {
+    let best: { index: number; replacement: Candidate } | undefined;
+    for (let index = 0; index < plan.length; index += 1) {
+      const current = plan[index];
+      for (const replacement of candidates) {
+        if (rank(replacement) <= rank(current) || replacement.cost !== current.cost
+          || Boolean(replacement.item.sentence) !== Boolean(current.item.sentence)
+          || plan.some((placed, other) => other !== index
+            && placed.start < replacement.end && replacement.start < placed.end)) continue;
+        const nextMean = (score - rank(current) + rank(replacement)) / plan.length;
+        if (nextMean <= easierMean) continue;
+        if (!best || rank(replacement) - rank(current) < rank(best.replacement) - rank(plan[best.index])) {
+          best = { index, replacement };
+        }
+      }
+    }
+    if (!best) return;
+    score += rank(best.replacement) - rank(plan[best.index]);
+    plan[best.index] = best.replacement;
+  }
+}
+
+function choose(
+  total: number, candidates: Candidate[], sentenceCandidates: Candidate[],
+  { sentence, clause }: ReturnType<typeof segments>, mode: WeaveMode, percent: number, harder?: Candidate[],
+) {
+  const covered = new Uint8Array(sentence.length);
+  const isCovered = (candidate: Candidate) => {
+    for (let i = candidate.start; i < candidate.end; i += 1) if (covered[i]) return true;
+    return false;
+  };
+  const cover = (candidate: Candidate) => covered.fill(1, candidate.start, candidate.end);
+
+  const { sentenceShare, newRatio, newShare } = WEAVE_LIMITS[mode];
+  const budget = swapBudget(total, percent);
+  const words = candidates.filter(({ item }) => modes.indexOf(item.minMode ?? "consolidate") <= modes.indexOf(mode));
+  const hasBase = words.some((word) => !isNew(word));
+  const harderSentences = harder?.filter(({ item }) => item.sentence);
+  const nextCount = harderSentences?.length ?? Infinity;
+  const sentenceMax = nextCount > 1 ? nextCount - 1 : nextCount;
+  const newCap = newRatio === 0 ? 0 : Math.max(1, Math.round(Math.min(total * newRatio, hasBase ? budget * newShare : budget)));
+  const perSentence = new Map<number, number>();
+  const perClause = new Map<number, number>();
+  const chosen: Candidate[] = [];
+  let used = 0;
+  let newUsed = 0;
+  const take = (candidate: Candidate) => {
+    chosen.push(candidate);
+    cover(candidate);
+    used += candidate.cost;
+    if (isNew(candidate)) newUsed += 1;
+    const s = sentence[candidate.start];
+    const c = clause[candidate.start];
+    perSentence.set(s, (perSentence.get(s) ?? 0) + 1);
+    perClause.set(c, (perClause.get(c) ?? 0) + 1);
+  };
+
+  // Longer quotes win over shorter ones they overlap ("犹豫不决" over "犹豫").
+  const longer = new Uint8Array(sentence.length);
+  const fallback: Candidate[] = [];
+  const freeWords = words
+    .sort((a, b) => Number(b.anchor) - Number(a.anchor) || (b.end - b.start) - (a.end - a.start) || a.start - b.start)
+    .filter((candidate) => {
+      for (let i = candidate.start; i < candidate.end; i += 1) {
+        if (!longer[i]) continue;
+        fallback.push(candidate);
+        return false;
+      }
+      longer.fill(1, candidate.start, candidate.end);
+      return true;
+    });
+
+  // 1. Keep existing hints first, even after lowering the ceiling.
+  for (const candidate of freeWords) {
+    if (used >= budget) break;
+    if (candidate.anchor) take(candidate);
+  }
+
+  // 2. Prefer the mode’s difficulty, spreading ties through the section.
+  if (sentenceCandidates.length > 0) {
+    const sentenceBudget = Math.min(budget - used, Math.round(budget * sentenceShare));
+    const sentenceLimit = used + sentenceBudget;
+    const gap = mode === "stretch" || percent >= WEAVE_IMMERSIVE_PERCENT ? 1 : 2;
+    const ordered = [...sentenceCandidates].sort((a, b) => a.start - b.start);
+    const average = ordered.reduce((sum, candidate) => sum + candidate.cost, 0) / ordered.length;
+    const takenSentences = new Set<number>();
+    const spaced = spread(ordered, Math.ceil(sentenceBudget / average));
+    const orderedByLevel = belowMean(byDifficulty(spaced, mode), mean(harderSentences ?? []));
+    for (const candidate of orderedByLevel) {
+      if (takenSentences.size >= sentenceMax) break;
+      // A short chapter may fit one sentence only by borrowing from the word share.
+      const limit = takenSentences.size === 0 ? budget : sentenceLimit;
+      if (used + candidate.cost > limit) continue;
+      if (isCovered(candidate)) continue;
+      const index = sentence[candidate.start];
+      if (sentence[candidate.end - 1] !== index) continue;
+      if (takenSentences.has(index) || (gap > 1 && (takenSentences.has(index - 1) || takenSentences.has(index + 1)))) continue;
+      takenSentences.add(index);
+      take(candidate);
+    }
+  }
+
+  // 3. Single words: the vocabulary book's, then a few new ones, then known ones spread out.
+  const fits = (candidate: Candidate) => !isCovered(candidate)
+    && (perSentence.get(sentence[candidate.start]) ?? 0) < MAX_PER_SENTENCE
+    && (perClause.get(clause[candidate.start]) ?? 0) < MAX_PER_CLAUSE;
+  const rest = freeWords.filter((candidate) => !candidate.anchor);
+  for (const candidate of rest.filter((candidate) => !isNew(candidate) && candidate.item.priority === 0)) {
+    if (used >= budget) break;
+    if (fits(candidate)) take(candidate);
+  }
+  const newWords = rest.filter(isNew).sort((a, b) => a.item.guess - b.item.guess || a.start - b.start);
+  byDifficulty(newWords, mode).sort((a, b) => a.item.priority - b.item.priority);
+  for (const candidate of newWords) {
+    if (used >= budget || newUsed >= newCap) break;
+    if (fits(candidate)) take(candidate);
+  }
+  const base = rest
+    .filter((candidate) => !isNew(candidate) && candidate.item.priority !== 0)
+    .sort((a, b) => a.start - b.start);
+  const orderedBase = byDifficulty(spread(base, budget - used), mode);
+  for (const candidate of belowMean(orderedBase, mean(harder ?? []))) {
+    if (used >= budget) break;
+    if (fits(candidate)) take(candidate);
+  }
+  // A longer new word that hit its quota must not mask a legal known word.
+  for (const candidate of fallback) {
+    if (used >= budget) break;
+    if (!isNew(candidate) && fits(candidate)) take(candidate);
+  }
+  if (!harder) return chosen;
+  // A sentence can cost several words. Respect both the number of visible
+  // replacements and the amount of English, also when candidates are sparse.
+  const harderCost = harder.reduce((sum, candidate) => sum + candidate.cost, 0);
+  const harderScore = harder.reduce((sum, item) => sum + rank(item), 0);
+  let score = chosen.reduce((sum, item) => sum + rank(item), 0);
+  // When a lower mode must make room, shed ordinary words before its sentence
+  // share. Sentence replacements are the learning signal controlled by the
+  // separate sentence switch, so removing all of them to satisfy a count or
+  // difficulty tie defeats that setting.
+  chosen.sort((a, b) => Number(b.item.sentence) - Number(a.item.sentence) || rank(a) - rank(b)
+    || Number(b.anchor) - Number(a.anchor));
+  while (chosen.length > 0) {
+    const sentenceCount = chosen.filter(({ item }) => item.sentence).length;
+    const singleSentenceTie = sentenceCount === 1 && harderSentences?.length === 1;
+    const sameLevelTie = chosen.every((item) => rank(item) === rank(chosen[0]));
+    const rankCounts = new Map<number, number>();
+    for (const candidate of chosen) rankCounts.set(rank(candidate), (rankCounts.get(rank(candidate)) ?? 0) + 1);
+    const rankKinds = rankCounts.size;
+    const mean = score / chosen.length;
+    const tied = score * harder.length === harderScore * chosen.length;
+    const difficultyOk = mean < harderScore / harder.length || (tied && (singleSentenceTie || sameLevelTie));
+    const countOk = chosen.length < harder.length || (singleSentenceTie && chosen.length === harder.length);
+    if (difficultyOk && countOk && used <= harderCost) break;
+
+    const removals = chosen.map((candidate, index) => {
+      const nextCount = chosen.length - 1;
+      const nextMean = nextCount ? (score - rank(candidate)) / nextCount : 0;
+      const nextScore = score - rank(candidate);
+      const nextTie = nextScore * harder.length === harderScore * nextCount;
+      const nextSameLevelTie = rankKinds === 1
+        || (rankKinds === 2 && rankCounts.get(rank(candidate)) === 1);
+      const nextDifficultyOk = nextMean < harderScore / harder.length
+        || (nextTie && (singleSentenceTie || nextSameLevelTie));
+      const nextCountOk = nextCount < harder.length || (singleSentenceTie && nextCount === harder.length);
+      const nextCostOk = used - candidate.cost <= harderCost;
+      return { candidate, index, nextMean, nextDifficultyOk, nextCountOk: nextCountOk && nextCostOk };
+    });
+    const eligible = removals.filter(({ nextDifficultyOk, nextCountOk }) => nextDifficultyOk && nextCountOk);
+    const pool = eligible.length ? eligible : removals;
+    pool.sort((a, b) => Number(a.candidate.item.sentence) - Number(b.candidate.item.sentence)
+      || a.nextMean - b.nextMean);
+    const [{ candidate, index }] = pool;
+    chosen.splice(index, 1);
+    used -= candidate.cost;
+    score -= rank(candidate);
+  }
+  return chosen;
 }
 
 /** A swap pinned to a span of one text-book block. */
@@ -546,7 +750,7 @@ export interface WeaveTextBlock extends PreglossTextBlock {
  * breaks, which also end a sentence, so ordinals count over the whole section
  * as the backend counts them.
  */
-export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[], percent = WEAVE_DEFAULT_PERCENT, style: WeaveStyle = DEFAULT_WEAVE_STYLE) {
+export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[], percent?: number, style: WeaveStyle = DEFAULT_WEAVE_STYLE, mode?: WeaveMode, percentExplicit?: boolean) {
   const starts: number[] = [];
   let text = "";
   blocks.forEach((block, index) => {
@@ -561,7 +765,9 @@ export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[
   };
   const plan = planWeave(text, items, {
     percent,
+    percentExplicit,
     style,
+    mode,
     canPlace: (start, end) => {
       const index = blockAt(start);
       if (blocks[index].heading) return false;
@@ -859,12 +1065,9 @@ function nodeHolding(index: TextIndex, start: number, end: number) {
   return -1;
 }
 
-export interface WeaveInstallOptions {
+export interface WeaveInstallOptions extends Pick<WeavePlanOptions, "percent" | "percentExplicit" | "style" | "mode"> {
   /** The reader's line height (unitless); every line is raised to fit a hint. */
   uniformLineHeight?: number;
-  /** The reader's ceiling, in percent of the section's words. */
-  percent?: number;
-  style?: WeaveStyle;
 }
 
 /** Remove dual-track weave wrappers and English nodes, restoring original Chinese text. */
@@ -900,6 +1103,8 @@ export function installWeave(doc: Document, items: VisibleWeave[], options: Weav
   const plan = items.length === 0 ? { placements: [], anchors: [] } : planWeave(index.text, items, {
     breaks: blockBreaks(index),
     percent: options.percent,
+    percentExplicit: options.percentExplicit,
+    mode: options.mode,
     style: options.style,
     canPlace: (start, end) => {
       const node = nodeHolding(index, start, end);

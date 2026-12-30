@@ -4,7 +4,7 @@ import { SpeechError, type SpeechStatus } from "./types.ts";
 import type { WordTiming } from "./routing";
 
 export type Playback =
-  | { kind: "audio"; text: string; blob: Blob; timings?: WordTiming[]; rate?: number }
+  | { kind: "audio"; text: string; blob: Blob; timings?: WordTiming[]; rate?: number; fallback?: () => Playback }
   | { kind: "voice"; text: string; voice: SpeechSynthesisVoice | null; language?: string; rate: number };
 
 /**
@@ -12,7 +12,7 @@ export type Playback =
  * a list of these, so the audio for a later chunk is not fetched — or paid for,
  * on a metered provider — until playback is actually heading there.
  */
-export type PlaybackStep = () => Promise<Playback>;
+export type PlaybackStep = (() => Promise<Playback>) & { prefetch?: false };
 
 export interface SpeechPlayerState {
   status: SpeechStatus;
@@ -58,6 +58,9 @@ const listeners = new Set<(value: SpeechPlayerState) => void>();
 const progressListeners = new Set<(value: PlaybackProgress | null) => void>();
 /** Bumped on every new request so stale async work can detect it lost the race. */
 let generation = 0;
+export function playbackGeneration() {
+  return generation;
+}
 let element: HTMLAudioElement | null = null;
 let objectUrl: string | null = null;
 let errorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -70,8 +73,8 @@ let errorTimer: ReturnType<typeof setTimeout> | null = null;
  * resuming costs no round trip and no second charge on a metered provider.
  */
 interface Run {
-  /** The generation that owns this run; it is stale once `generation` moves on. */
-  token: number;
+  /** Give the queue still awaiting a held utterance a fresh generation. */
+  reactivate: () => void;
   ownerId: string;
   detached: boolean;
   steps: PlaybackStep[];
@@ -245,10 +248,8 @@ export function resumeSpeech() {
 
   if (run.held) {
     run.held = false;
-    // Its queue loop never left the await, so restoring the token it was started
-    // with is what makes that loop live again — no other run shares it.
     stopForeground(true);
-    generation = run.token;
+    run.reactivate();
     active = run;
     publish({ status: "playing", ownerId: run.ownerId, detached: run.detached });
     if (hasSynthesizer()) window.speechSynthesis.resume();
@@ -428,10 +429,10 @@ async function runQueue(token: number, seed: QueueSeed): Promise<void> {
     }
 
     // Start the next fetch before playing this one, not after.
-    if (!ahead && index + 1 < steps.length) ahead = steps[index + 1]();
+    if (!ahead && steps[index + 1] && steps[index + 1].prefetch !== false) ahead = steps[index + 1]();
 
     const run: Run = {
-      token,
+      reactivate: () => { token = ++generation; },
       ownerId,
       detached,
       steps,
@@ -467,6 +468,18 @@ async function runQueue(token: number, seed: QueueSeed): Promise<void> {
         if (!isStale()) publishProgress({ ownerId, stepIndex: index, elapsedMs, text, timings });
       });
     } catch {
+      if (!isStale() && !run.abandoned && playback.kind === "audio" && playback.fallback) {
+        // Retry the same step once with its local voice, never another provider request.
+        active = null;
+        offsetMs = 0;
+        try {
+          current = Promise.resolve(playback.fallback());
+        } catch {
+          failed();
+          return;
+        }
+        continue;
+      }
       disown(ahead);
       failed();
       return;
@@ -481,7 +494,7 @@ async function runQueue(token: number, seed: QueueSeed): Promise<void> {
     index += 1;
     offsetMs = 0;
     if (index < steps.length) {
-      current = ahead!;
+      current = ahead ?? steps[index]();
       ahead = null;
     }
   }

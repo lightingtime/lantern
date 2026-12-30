@@ -73,7 +73,7 @@ export const VIEWS = [
   ...[
     ["general", "通用"], ["personal", "我的水平"], ["reading", "阅读"], ["learning", "学习"],
     ["services", "AI 服务"], ["autoAnalysis", "自动分析"], ["tools", "阅读工具"], ["library", "书库与同步"],
-    ["mcp", "MCP"], ["advanced", "高级"], ["about", "关于"],
+    ["mcp", "MCP"], ["advanced", "高级"], ["feedback", "反馈"], ["about", "关于"],
   ].map(([section, name]) => ({
     id: `settings-${section}`, name: `设置 · ${name}`, path: "/", steps: [["settings", section]],
     covers: ["SettingsModal"], expect: "[role=dialog]",

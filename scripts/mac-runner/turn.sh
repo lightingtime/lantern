@@ -2,7 +2,8 @@
 # mac-ci-turn: run something heavy by hand on maple's Mac, in the same queue
 # as the CI jobs.
 #
-#   mac-ci-turn [--build|--window|--alone|--vm [--vm-name NAME]] [--wait SECONDS] <command> [args...]
+#   mac-ci-turn [--build|--window|--alone|--vm [--vm-name NAME]] [--minutes N] [--wait SECONDS] <command> [args...]
+#   mac-ci-turn --help | -h    print this text and exit; takes no place
 #
 # The self-hosted runners (scripts/mac-runner) share the Mac through places in
 # /tmp/maple-mac-ci.d; guard.sh gives them to jobs: at most CAP at a time
@@ -17,8 +18,8 @@
 # it acquires the machine-wide VM boot lock (/tmp/mac-ci-vm-boot.lock) before
 # counting live `tart run` processes (via pgrep -f, never invoking `tart list`
 # or `tart get` so DiskImages2 shared locks on ASIF disks are never taken),
-# lingering Virtualization.framework VirtualMachine XPC processes,
-# and concurrent --vm holds, and enforces a VM_COOLDOWN pause (0–3600 s,
+# lingering Virtualization.framework VirtualMachine XPC processes (all but
+# those known to run Linux, see vm_is_linux), and concurrent --vm holds, and enforces a VM_COOLDOWN pause (0–3600 s,
 # priority: env MAC_CI_VM_COOLDOWN > /tmp/maple-mac-ci.d/vm-cooldown >
 # /usr/local/libexec/maple-mac-ci/vm-cooldown > default 120) triggered only
 # by VM stops (recorded in /tmp/maple-mac-ci.d/vm-last-stop when a --vm hold
@@ -38,9 +39,24 @@
 # script is interrupted. If it is killed outright, the guards and later turns
 # notice that its process is gone.
 #
-# setup.sh installs it as /usr/local/bin/mac-ci-turn. The name matters: the
-# guards recognise a live turn by `mac-ci-turn` in its command line.
+# Say how long the command should take with --minutes N (or MAC_CI_MINUTES=N,
+# which an older mac-ci-turn ignores): of the turns waiting, short ones (up to
+# 10 minutes) go first, then medium ones (up to 30), then long ones and those
+# that do not say. Within one of these groups the Moments repository goes
+# first, then whoever came first. A turn that has waited 30 minutes goes ahead
+# of all that have not, so none is passed over for ever; the file
+# /tmp/maple-mac-ci.d/max-wait changes that limit (seconds; 0 is plain first
+# come, first served). Nothing running is ever stopped.
+#
+# On battery no turn starts: each leaves the queue, so it holds up nobody, and
+# takes its old place again once the Mac is on mains power. That time counts
+# neither for --wait (so even --wait 0 waits for power) nor for the 30 minutes.
+# What is already running goes on. `echo run >/tmp/maple-mac-ci.d/on-battery`
+# lets turns start on battery, waiting ones included; removing it ends that.
+#
+# setup.sh installs it as /usr/local/bin/mac-ci-turn. Its process name is bash.
 set -u
+FAKE= # test-guard.sh only
 STATE=/tmp/maple-mac-ci.d
 LOCK=/tmp/maple-mac-ci.lock
 CAP_FILE=/usr/local/libexec/maple-mac-ci/slots
@@ -58,7 +74,13 @@ VM_BOOT_TIMEOUT=180
 VM_LOCK_RETRY_DELAY=30
 VM_LAST_STOP=$STATE/vm-last-stop
 STALE_AFTER=1800
+MAX_WAIT_FILE=$STATE/max-wait
+MAX_WAIT_DEFAULT=1800
+ON_BATTERY_FILE=$STATE/on-battery
+PMSET=pmset
+POWER_SETTLE=3 # seconds for every waiting turn to be back in the queue
 WAIT=
+MINUTES=${MAC_CI_MINUTES:-}
 VM_NAME=
 KIND=build
 while :; do
@@ -68,13 +90,29 @@ while :; do
     --alone) KIND=alone; shift ;;
     --vm) KIND=vm; shift ;;
     --vm-name) VM_NAME=${2:?--vm-name needs a VM name}; shift 2 ;;
+    --minutes) MINUTES=${2:?--minutes needs a number of minutes}; shift 2 ;;
     --wait) WAIT=${2:?--wait needs a number of seconds}; shift 2 ;;
+    --help | -h) sed -n '2,/^set -u$/{/^#/p;}' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
 [ $# -gt 0 ] || { sed -n '2,6p' "$0"; exit 64; }
-CAP=$(cat "$CAP_FILE" 2>/dev/null)
-case "$CAP" in [1-9] | [1-9][0-9]) ;; *) CAP=2 ;; esac
+# This turn's place in the order: its length group, then 0 for Moments.
+MY_GROUP=3
+MY_FIRST=1
+case "$MINUTES" in
+  '') ;;
+  [0-9] | [0-9][0-9] | [0-9][0-9][0-9] | [0-9][0-9][0-9][0-9])
+    if [ "$MINUTES" -le 10 ]; then MY_GROUP=1; elif [ "$MINUTES" -le 30 ]; then MY_GROUP=2; fi
+    ;;
+  *) echo "mac-ci-turn: '$MINUTES' is not a whole number of minutes; queueing as a long run" >&2 ;;
+esac
+repo=$(git config --get remote.origin.url 2>/dev/null)
+case "${repo##*[/:]}" in moments-photo-memory | moments-photo-memory.git) MY_FIRST=0 ;; esac
+resolve_cap() { # read again on every look at the queue, so a change reaches waiting turns
+  CAP=$(cat "$CAP_FILE" 2>/dev/null)
+  case "$CAP" in [1-9] | [1-9][0-9]) ;; *) CAP=2 ;; esac
+}
 resolve_vm_cap() {
   local v
   VM_CAP=2
@@ -144,16 +182,63 @@ VM_LAST_VZ_ERR=0
 WHO=
 age() {
   local m
-  m=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
+  m=$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null) # GNU first: its -f prints something else
   case "$m" in '' | *[!0-9]*) echo 0 ;; *) echo $(($(date +%s) - m)) ;; esac
+}
+# Installed as a standalone script. ucomm is the kernel's own name for the
+# process; macOS comm follows argv[0], which a launcher can set to anything.
+# Only a Linux ps may lack ucomm, and its comm is the kernel's name too.
+PS_NAME=ucomm
+if [ "$(uname -s)" = Linux ] && ! ps -p $$ -o ucomm= >/dev/null 2>&1; then PS_NAME=comm; fi
+# 0: the PID has that name. 1: confirmed ended, or another name. 2: the probe
+# failed; nothing may be reclaimed on that. (`trap - ERR` keeps setup.sh from
+# reporting a probe that may fail as the script stopping.)
+process_is() {
+  local out stat name err rc=0
+  case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
+  if out=$(trap - ERR; ps -p "$1" -o stat= -o "$PS_NAME=" 2>/dev/null); then
+    out=${out#"${out%%[! ]*}"}
+    stat=${out%% *}
+    name=${out#"$stat"}
+    name=${name#"${name%%[! ]*}"}
+    name=${name%"${name##*[! ]}"}
+    # A zombie keeps its name: it ended, its parent has not collected it yet.
+    case "$stat" in Z*) return 1 ;; esac
+    case "$name" in
+      '') return 2 ;;
+      "$2") return 0 ;;
+      mac-ci-turn) [ "$2" = bash ] && return 0; return 1 ;; # Linux shebang launch
+      *) return 1 ;;
+    esac
+  else
+    rc=$?
+  fi
+  # ps says "no such process" with status 1 and no output; macOS says of a PID
+  # over its limit that it is too large (Linux PIDs go further and are just
+  # looked up). Believe either only if asking again agrees and ps can still see
+  # this script.
+  [ "$rc" = 1 ] && [ -z "$out" ] || return 2
+  rc=0
+  err=$(trap - ERR; ps -p "$1" -o stat= -o "$PS_NAME=" 2>&1) || rc=$?
+  [ "$rc" = 1 ] || return 2
+  case "$err" in '' | *"process id too large"*) ;; *) return 2 ;; esac
+  ps -p $$ -o "$PS_NAME=" >/dev/null 2>&1 || return 2
+  return 1
+}
+WORKER_NAME=Runner.Worker
+[ -z "$FAKE" ] || WORKER_NAME=bash # test-guard.sh runs its stand-in with bash
+not_gone() { # a failed probe counts as still there
+  local rc=0
+  process_is "$1" "$2" || rc=$?
+  [ "$rc" != 1 ]
 }
 live() {
   local id=${1##*.}
   [ -e "$1" ] || return 1
   case "$id" in
     u*) [ "$(age "$1")" -le "$STALE_AFTER" ] ;;
-    L*) case "$(ps -o command= -p "${id#L}" 2>/dev/null)" in *mac-ci-turn*) return 0 ;; esac; return 1 ;;
-    *) case "$(ps -o command= -p "$id" 2>/dev/null)" in *Runner.Worker*) return 0 ;; esac; return 1 ;;
+    L*) not_gone "${id#L}" bash ;;
+    *) not_gone "$id" "$WORKER_NAME" ;;
   esac
 }
 mkdir -p "$STATE" 2>/dev/null && chmod 1777 "$STATE" 2>/dev/null
@@ -207,8 +292,8 @@ reap_vm_boot_lock() {
       [ "$lock_age" -ge 5 ] && reason="no pid, age ${lock_age}s"
       ;;
     *)
-      if ! ps -p "$pid" >/dev/null 2>&1; then
-        reason="pid $pid gone"
+      if ! not_gone "$pid" bash; then
+        reason="pid $pid gone or reused"
       elif [ "$lock_age" -gt $((VM_BOOT_TIMEOUT + 60)) ]; then
         reason="expired after ${lock_age}s"
       fi
@@ -316,24 +401,55 @@ run_vm_once() { # runs "$@" with FIFO tee; sets status and VM_LAST_VZ_ERR
     status=$?
   fi
 }
+# 0 only when VirtualMachine XPC helper $1 certainly runs Linux: it holds a Linux
+# kernel (vmlinuz) open and nothing a macOS guest has (its AVPLock, or Tart's
+# nvram.bin; a macOS guest may have a vmlinuz open in a shared folder).
+# Anything else, a missing or failing lsof included, is not known to be Linux.
+vm_is_linux() {
+  local files
+  files=$(lsof -nPw -a -p "$1" -Fn 2>/dev/null) || return 1
+  printf '%s\n' "$files" | awk '
+    /^n.*\/vmlinuz(-[^\/]*)?$/ { linux = 1 }
+    /^n.*(\.AVPLock|\/nvram\.bin)$/ { mac = 1 }
+    END { exit !(linux && !mac) }'
+}
 vm_xpc_count() {
   # Only count VirtualMachine XPC helpers, not AppleVirtualPlatformIdentity vzplugins.
+  # The limit is for macOS guests: a Linux VM of another app (the Claude desktop
+  # app keeps one running) takes no place.
   command -v pgrep >/dev/null 2>&1 || { echo 0; return; }
-  local n
-  n=$(pgrep -f 'com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine' 2>/dev/null | awk 'NF { n++ } END { print n + 0 }')
-  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  local n=0 pid
+  for pid in $(pgrep -f 'com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine' 2>/dev/null); do
+    vm_is_linux "$pid" || n=$((n + 1))
+  done
   echo "$n"
 }
-earlier() { # is live want file $1 earlier in the queue than $WANT?
-  local other
-  if [ -n "$MY_SEQ" ]; then
-    other=$(cat "$1" 2>/dev/null)
-    case "$other" in
-      '' | *[!0-9]*) ;;
-      *) [ "$other" -lt "$MY_SEQ" ]; return ;;
-    esac
+resolve_max_wait() { # one value for every turn, so read from a file, not the environment
+  MAX_WAIT=$(cat "$MAX_WAIT_FILE" 2>/dev/null)
+  case "$MAX_WAIT" in '' | *[!0-9]* | ??????*) MAX_WAIT=$MAX_WAIT_DEFAULT ;; esac
+  MY_AGE=$(age "$WANT")
+}
+# Does the live turn behind want file $1 go before this one? Its file holds
+# "sequence group first"; an older mac-ci-turn writes the sequence alone, which
+# counts as a long run. (An older one reading ours goes by the files' times.)
+ahead() {
+  # A turn that gives up may remove its file at any moment.
+  local seq='' group='' first='' mine=1 theirs=1
+  read -r seq group first 2>/dev/null <"$1"
+  [ -e "$1" ] || return 1 # -ot would call a missing file older
+  [ "$MY_AGE" -lt "$MAX_WAIT" ] || mine=0
+  [ "$(age "$1")" -lt "$MAX_WAIT" ] || theirs=0
+  [ "$theirs" = "$mine" ] || { [ "$theirs" = 0 ]; return; }
+  if [ "$mine" = 1 ]; then
+    case "$group" in 1 | 2) ;; *) group=3 ;; esac
+    [ "$group" = "$MY_GROUP" ] || { [ "$group" -lt "$MY_GROUP" ]; return; }
+    [ "$first" = 0 ] || first=1
+    [ "$first" = "$MY_FIRST" ] || { [ "$first" = 0 ]; return; }
   fi
-  [ "$1" -ot "$WANT" ]
+  case "$MY_SEQ:$seq" in
+    :* | *: | *:*[!0-9]*) [ "$1" -ot "$WANT" ] ;;
+    *) [ "$seq" -lt "$MY_SEQ" ] ;;
+  esac
 }
 busy() { # $1: tart running count, $2: Virtualization XPC count; sets WHO
   local vm_tart=${1:-0} vm_xpc=${2:-0}
@@ -372,6 +488,7 @@ busy() { # $1: tart running count, $2: Virtualization XPC count; sets WHO
     out="$out$(cat "$LOCK/owner" 2>/dev/null || echo 'an old lock'); "
   fi
   running=$((n_build + n_window + n_alone))
+  resolve_cap
   free=$((CAP - running))
   [ -z "$out" ] && [ "$KIND" != alone ] && [ "$KIND" != vm ] && [ "$free" -le 0 ] && out="$running jobs running, $CAP at most; "
   if [ "$KIND" = vm ]; then
@@ -399,49 +516,72 @@ busy() { # $1: tart running count, $2: Virtualization XPC count; sets WHO
     fi
   fi
 
-  # Earlier local turns still waiting go first (FIFO). A waiting --alone holds
-  # off all later arrivals so it cannot be starved; a waiting --window reserves
+  # Local turns ahead of this one (see ahead) go first. A waiting --alone holds
+  # off all those behind it so it cannot be starved; a waiting --window reserves
   # one place only when the window lane is actually free, so builds can keep
   # using free build places while a window run is already in progress.
+  resolve_max_wait
   for d in "$STATE"/want.alone.L* "$STATE"/want-excl.L*; do
     [ "$d" = "$WANT" ] && continue
-    live "$d" && earlier "$d" && e_alone=$((e_alone + 1))
+    live "$d" && ahead "$d" && e_alone=$((e_alone + 1))
   done
   for d in "$STATE"/want.window.L*; do
     [ "$d" = "$WANT" ] && continue
-    live "$d" && earlier "$d" && e_window=$((e_window + 1))
+    live "$d" && ahead "$d" && e_window=$((e_window + 1))
   done
   for d in "$STATE"/want.build.L*; do
     [ "$d" = "$WANT" ] && continue
-    live "$d" && earlier "$d" && e_build=$((e_build + 1))
+    live "$d" && ahead "$d" && e_build=$((e_build + 1))
   done
   for d in "$STATE"/want.vm.L*; do
     [ "$d" = "$WANT" ] && continue
-    live "$d" && earlier "$d" && e_vm=$((e_vm + 1))
+    live "$d" && ahead "$d" && e_vm=$((e_vm + 1))
   done
 
   if [ "$e_alone" -gt 0 ]; then
-    out="${out}an earlier local --alone run; "
+    out="${out}a local --alone run ahead in the queue; "
   elif [ "$KIND" = alone ]; then
-    [ $((e_window + e_build + e_vm)) -gt 0 ] && out="${out}an earlier local run; "
+    [ $((e_window + e_build + e_vm)) -gt 0 ] && out="${out}a local run ahead in the queue; "
   elif [ "$KIND" = vm ]; then
     if [ "$vm_free" -gt 0 ] && [ "$cool_left" -le 0 ] && [ "$e_vm" -ge "$vm_free" ]; then
-      out="${out}an earlier local --vm run; "
+      out="${out}a local --vm run ahead in the queue; "
     fi
   elif [ "$KIND" = window ]; then
     if [ "$e_window" -gt 0 ]; then
-      out="${out}an earlier local --window run; "
+      out="${out}a local --window run ahead in the queue; "
     elif [ "$free" -gt 0 ] && [ "$e_build" -ge "$free" ]; then
-      out="${out}an earlier local run; "
+      out="${out}a local run ahead in the queue; "
     fi
   else
     [ "$n_window" = 0 ] && [ "$e_window" -gt 0 ] && need_win=1
     if [ "$free" -gt 0 ] && [ $((e_build + need_win)) -ge "$free" ]; then
-      out="${out}an earlier local run; "
+      out="${out}a local run ahead in the queue; "
     fi
   fi
 
   WHO=$out
+}
+# Only a clear "Battery Power" counts: no battery, no pmset (Linux), a UPS or
+# an unreadable answer is mains power.
+on_battery() {
+  [ "$(cat "$ON_BATTERY_FILE" 2>/dev/null)" != run ] || return 1
+  case "$("$PMSET" -g batt 2>/dev/null)" in *"'Battery Power'"*) return 0 ;; esac
+  return 1
+}
+join_queue() { # inside the mutex
+  if ! printf '%s\n' "${MY_SEQ:--} $MY_GROUP $MY_FIRST" 2>/dev/null >"$WANT"; then
+    leave
+    echo "mac-ci-turn: cannot write to $STATE; run scripts/mac-runner/setup.sh start once. Not running." >&2
+    exit 73
+  fi
+  chmod 644 "$WANT" 2>/dev/null
+}
+rejoin_queue() { # after battery: the same place, its file dated $started so its age leaves the battery time out
+  enter
+  join_queue
+  # macOS date first: GNU's -r wants a file and fails.
+  TZ=UTC0 touch -t "$(TZ=UTC0 date -r "$started" +%Y%m%d%H%M.%S 2>/dev/null || TZ=UTC0 date -d "@$started" +%Y%m%d%H%M.%S)" "$WANT"
+  leave
 }
 give_back() {
   if [ -n "$VM_RETRY_SLEEP_PID" ]; then
@@ -481,17 +621,41 @@ if echo "$seq" 2>/dev/null >"$STATE/local.seq"; then
   chmod 666 "$STATE/local.seq" 2>/dev/null
   MY_SEQ=$seq
 fi
-if ! printf '%s\n' "$MY_SEQ" 2>/dev/null >"$WANT"; then
-  leave
-  echo "mac-ci-turn: cannot write to $STATE; run scripts/mac-runner/setup.sh start once. Not running." >&2
-  exit 73
-fi
-chmod 644 "$WANT" 2>/dev/null
+join_queue
 leave
 
 started=$(date +%s)
 said=
+# Battery time runs from the last look on mains power, so that a Mac unplugged
+# and put to sleep at once does not count its sleep as waiting.
+last_mains=$started
+battery=0
 while :; do
+  if on_battery; then
+    if [ "$battery" = 0 ]; then
+      battery=1
+      rm -f "$WANT"
+      echo "mac-ci-turn: 在用电池，等插电（插电后自动继续，这段时间不算进 --wait）" >&2
+    fi
+    sleep 1 &
+    wait $!
+    continue
+  fi
+  now=$(date +%s)
+  if [ "$battery" = 1 ]; then
+    battery=0
+    started=$((started + now - last_mains))
+    last_mains=$now
+    said=
+    PREV_VM_USED= # a VM that stopped meanwhile did not stop just now
+    rejoin_queue
+    echo "mac-ci-turn: 不用再等插电，继续排队" >&2
+    # Let the others come back too, or the first to notice would go first.
+    sleep "$POWER_SETTLE" &
+    wait $!
+    continue
+  fi
+  last_mains=$now
   vm_xpc=0
   VM_TART_RUNNING=0
   if [ "$KIND" = vm ]; then

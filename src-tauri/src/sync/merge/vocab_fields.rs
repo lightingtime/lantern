@@ -67,6 +67,84 @@ pub(crate) enum Field {
     Review(Review),
 }
 
+pub(crate) fn shadow(conn: &rusqlite::Connection, id: &str) -> AppResult<Option<Review>> {
+    let raw: Option<String> = conn
+        .query_row_cached(
+            "SELECT review_json FROM vocab_review_shadow WHERE word_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|json| {
+        serde_json::from_str(&json)
+            .map_err(|_| AppError::Other("Invalid vocabulary review shadow".into()))
+    })
+    .transpose()
+}
+
+// Read before stamping any sibling so every copy starts from the same floor.
+pub(crate) fn review_stamp(tx: &Transaction, id: &str, now: i64) -> AppResult<i64> {
+    let prior: Option<i64> = tx.query_row_cached(
+        "SELECT MAX(c.ts) FROM vocab_words w JOIN vocab_field_clocks c ON c.word_id=w.id
+         WHERE w.word=(SELECT word FROM vocab_words WHERE id=?1) COLLATE NOCASE
+         AND c.field_group='review'",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(now.max(prior.unwrap_or_default().saturating_add(1)))
+}
+
+fn synced_review(tx: &rusqlite::Connection, id: &str) -> AppResult<Review> {
+    if let Some(review) = shadow(tx, id)? {
+        return Ok(review);
+    }
+    Ok(tx.query_row_cached(
+        "SELECT mastery, mastery_source, mastery_reason, review_count, review_interval_days,
+                        next_review_at, last_reviewed_at, last_review_rating, fsrs_stability,
+                        fsrs_difficulty, fsrs_version FROM vocab_words WHERE id=?1",
+        [id],
+        |r| {
+            Ok(Review {
+                mastery: r.get(0)?,
+                mastery_source: r.get(1)?,
+                mastery_reason: r.get(2)?,
+                review_count: r.get(3)?,
+                review_interval_days: r.get(4)?,
+                next_review_at: r.get(5)?,
+                last_reviewed_at: r.get(6)?,
+                last_review_rating: r.get(7)?,
+                fsrs_stability: r.get(8)?,
+                fsrs_difficulty: r.get(9)?,
+                fsrs_version: r.get(10)?,
+            })
+        },
+    )?)
+}
+
+pub(crate) fn clear_auto_reviews(tx: &Transaction) -> AppResult<()> {
+    let mut stmt = tx.prepare("SELECT id FROM vocab_words WHERE mastery_source='auto'")?;
+    for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let id = id?;
+        let review = serde_json::to_string(&synced_review(tx, &id)?)
+            .map_err(|_| AppError::Other("Invalid vocabulary review".into()))?;
+        if tx.execute_cached(
+            "INSERT INTO vocab_review_shadow(word_id,review_json,ts,device,evidence)
+             SELECT word_id,?2,ts,device,evidence FROM vocab_field_clocks
+             WHERE word_id=?1 AND field_group='review'",
+            params![id, review],
+        )? != 1
+        {
+            return Err(AppError::Other("Missing vocabulary review clock".into()));
+        }
+    }
+    tx.execute(
+        "UPDATE vocab_words SET mastery='new',mastery_source='manual',mastery_reason=NULL
+                WHERE mastery_source='auto'",
+        [],
+    )?;
+    Ok(())
+}
+
 impl Field {
     fn name(&self) -> &'static str {
         match self {
@@ -98,24 +176,31 @@ impl Field {
     fn read(&self, tx: &rusqlite::Connection, id: &str) -> AppResult<Self> {
         Ok(match self {
             Self::Definition(_) => tx.query_row_cached(
-                "SELECT definition FROM vocab_words WHERE id=?1", [id], |r| Ok(Self::Definition(r.get(0)?)))?,
+                "SELECT definition FROM vocab_words WHERE id=?1",
+                [id],
+                |r| Ok(Self::Definition(r.get(0)?)),
+            )?,
             Self::Explanation(_) => tx.query_row_cached(
-                "SELECT context_explanation FROM vocab_words WHERE id=?1", [id], |r| Ok(Self::Explanation(r.get(0)?)))?,
+                "SELECT context_explanation FROM vocab_words WHERE id=?1",
+                [id],
+                |r| Ok(Self::Explanation(r.get(0)?)),
+            )?,
             Self::Card(_) => tx.query_row_cached(
-                "SELECT card_snapshot FROM vocab_words WHERE id=?1", [id], |r| Ok(Self::Card(r.get(0)?)))?,
+                "SELECT card_snapshot FROM vocab_words WHERE id=?1",
+                [id],
+                |r| Ok(Self::Card(r.get(0)?)),
+            )?,
             Self::Membership { .. } => tx.query_row_cached(
-                "SELECT list_status, confirmed_at FROM vocab_words WHERE id=?1", [id],
-                |r| Ok(Self::Membership { list_status: r.get(0)?, confirmed_at: r.get(1)? }))?,
-            Self::Review(_) => tx.query_row_cached(
-                "SELECT mastery, mastery_source, mastery_reason, review_count, review_interval_days,
-                        next_review_at, last_reviewed_at, last_review_rating, fsrs_stability,
-                        fsrs_difficulty, fsrs_version FROM vocab_words WHERE id=?1", [id],
-                |r| Ok(Self::Review(Review {
-                    mastery: r.get(0)?, mastery_source: r.get(1)?, mastery_reason: r.get(2)?,
-                    review_count: r.get(3)?, review_interval_days: r.get(4)?, next_review_at: r.get(5)?,
-                    last_reviewed_at: r.get(6)?, last_review_rating: r.get(7)?,
-                    fsrs_stability: r.get(8)?, fsrs_difficulty: r.get(9)?, fsrs_version: r.get(10)?,
-                })))?,
+                "SELECT list_status, confirmed_at FROM vocab_words WHERE id=?1",
+                [id],
+                |r| {
+                    Ok(Self::Membership {
+                        list_status: r.get(0)?,
+                        confirmed_at: r.get(1)?,
+                    })
+                },
+            )?,
+            Self::Review(_) => Self::Review(synced_review(tx, id)?),
         })
     }
 
@@ -382,30 +467,148 @@ pub(crate) fn merge(
             }
         }
         field.write(tx, id)?;
-        tx.execute_cached(
-            "INSERT INTO vocab_field_clocks(word_id,field_group,ts,device,evidence)
-             VALUES (?1,?2,?3,?4,?5) ON CONFLICT(word_id,field_group) DO UPDATE SET
-             ts=excluded.ts, device=excluded.device, evidence=excluded.evidence",
-            params![
-                id,
-                group,
-                incoming.ts,
-                incoming.device,
-                incoming.evidence.name()
-            ],
-        )?;
+        save_clock(tx, id, group, incoming)?;
         changed = true;
     }
     if !changed {
         return Ok(Outcome::Unchanged);
     }
+    refresh_aggregate(tx, id)?;
+    Ok(Outcome::Changed)
+}
+
+fn save_clock(tx: &Transaction, id: &str, group: &str, incoming: &Clock) -> AppResult<()> {
+    if group == "review" {
+        tx.execute_cached("DELETE FROM vocab_review_shadow WHERE word_id=?1", [id])?;
+    }
+    tx.execute_cached(
+        "INSERT INTO vocab_field_clocks(word_id,field_group,ts,device,evidence)
+             VALUES (?1,?2,?3,?4,?5) ON CONFLICT(word_id,field_group) DO UPDATE SET
+             ts=excluded.ts, device=excluded.device, evidence=excluded.evidence",
+        params![
+            id,
+            group,
+            incoming.ts,
+            incoming.device,
+            incoming.evidence.name()
+        ],
+    )?;
+    Ok(())
+}
+
+fn refresh_aggregate(tx: &Transaction, id: &str) -> AppResult<()> {
     tx.execute_cached(
         "UPDATE vocab_words SET (updated_at,updated_by_device)=(
             SELECT ts,device FROM vocab_field_clocks WHERE word_id=?1
             ORDER BY ts DESC,device DESC LIMIT 1) WHERE id=?1",
         [id],
     )?;
-    Ok(Outcome::Changed)
+    Ok(())
+}
+
+// Commands already wrote the values. Stamp exactly what they will publish,
+// including when queueing is disabled. Keep unrelated events at their own time.
+pub(crate) fn stamp_local(
+    tx: &Transaction,
+    body: &crate::sync::events::EventBody,
+    now: i64,
+    device: &str,
+    latest: i64,
+) -> AppResult<i64> {
+    use crate::sync::events::{DefinitionDisplacement, EventBody::*};
+    let mut groups = Vec::with_capacity(5);
+    let mut evidence = Evidence::Explicit;
+    let id = match body {
+        VocabAdd(word) => {
+            groups.extend(GROUPS);
+            evidence = Evidence::Add;
+            &word.id
+        }
+        VocabMasterySet { id, .. } => {
+            groups.push("review");
+            id
+        }
+        VocabDefinitionSet {
+            id,
+            displaced_explanation,
+            ..
+        } => {
+            groups.push("definition");
+            if matches!(
+                displaced_explanation,
+                Some(DefinitionDisplacement::Moved(_))
+            ) {
+                groups.push("explanation");
+            }
+            id
+        }
+        VocabListStatusSet {
+            id, card_snapshot, ..
+        } => {
+            groups.push("membership");
+            if card_snapshot.is_some() {
+                groups.push("card");
+            }
+            id
+        }
+        VocabCardSet {
+            id,
+            context_explanation,
+            card_snapshot,
+            ..
+        } => {
+            groups.push("definition");
+            if context_explanation.is_some() {
+                groups.push("explanation");
+            }
+            if card_snapshot.is_some() {
+                groups.push("card");
+            }
+            id
+        }
+        _ => return Ok(now),
+    };
+    let book: Option<String> =
+        tx.query_row_cached("SELECT book_id FROM vocab_words WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    if is_tombstoned(tx, entity::VOCAB, id)?
+        || book
+            .as_deref()
+            .map(|b| is_tombstoned(tx, entity::BOOK, b))
+            .transpose()?
+            .unwrap_or(false)
+    {
+        return Err(AppError::Other("Deleted vocabulary word or book".into()));
+    }
+    let mut ts = now;
+    if evidence == Evidence::Explicit {
+        for group in &groups {
+            let old = clock(tx, id, group)?
+                .ok_or_else(|| AppError::Other("Missing vocabulary clock".into()))?;
+            ts = ts.max(old.ts.saturating_add(1));
+        }
+    }
+    if ts > latest {
+        return Err(AppError::Other("SYNC_VOCAB_CLOCKS_INVALID".into()));
+    }
+    crate::sync::validation::vocab_clock(ts, device, evidence)?;
+    if matches!(body, VocabListStatusSet { .. }) {
+        tx.execute_cached(
+            "UPDATE vocab_words SET confirmed_at=?2 WHERE id=?1 AND list_status='confirmed'",
+            params![id, ts],
+        )?;
+    }
+    let incoming = Clock {
+        ts,
+        device: device.into(),
+        evidence,
+    };
+    for group in groups {
+        save_clock(tx, id, group, &incoming)?;
+    }
+    refresh_aggregate(tx, id)?;
+    Ok(ts)
 }
 
 #[cfg(test)]

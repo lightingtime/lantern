@@ -151,6 +151,10 @@ export default function IndexManagerModal({
       await action();
       await load();
     } catch (reason) {
+      // A rewrite that failed for one chapter has written the others: show
+      // them, or saving the old text would put it back over the new. A failed
+      // save keeps what the reader typed.
+      if (name === "summaries" || name === "overwrite") await load().catch(() => {});
       setError(String(reason));
     } finally {
       setBusy(null);

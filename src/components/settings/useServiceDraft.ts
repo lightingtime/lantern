@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import type { AddModelTarget, NewServiceTarget } from "./ai-add-target";
 import { listModelsOf, type AiProfile } from "./ai-profile";
 import { defaultServiceName } from "./ai-names";
+import { announceAiConfigChange } from "../onboarding/ai-configured";
 import { isLocalModelServerProvider, presetFor } from "./aiPresets";
 
 /** The half-written new service of an open 添加模型: one saved row with no model yet. */
@@ -35,7 +36,7 @@ export function useServiceDraft() {
     const draft = draftRef.current;
     draftRef.current = null;
     setDraftId(null);
-    if (draft) invoke("ai_delete_profile", { id: draft.id }).catch(() => {});
+    if (draft) invoke("ai_delete_profile", { id: draft.id }).then(announceAiConfigChange).catch(() => {});
   }, []);
 
   /** The new service as a saved row, rewritten when the reader changes the address, name or key. */
@@ -121,6 +122,7 @@ export function useServiceDraft() {
     if (models.length === 0) return [];
     if (target.kind === "existing") {
       const added = await invoke<AiProfile[]>("ai_add_service_models", { sourceProfileId: target.service.profiles[0].id, models });
+      announceAiConfigChange();
       return added.map((profile) => profile.id);
     }
     const draft = await ensure(target);
@@ -138,6 +140,7 @@ export function useServiceDraft() {
       reasoningEffortAllFeatures: false,
       keepAlive: preset?.keepAlive ?? null,
     });
+    announceAiConfigChange();
     // It is a model now, and stays when the flow closes.
     draftRef.current = null;
     setDraftId(null);

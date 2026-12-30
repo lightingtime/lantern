@@ -4,6 +4,7 @@ import type { ComponentProps, MouseEvent as ReactMouseEvent, ReactNode } from "r
 import type DictionaryPanel from "../components/DictionaryPanel";
 import type ReaderNotesPanel from "../components/ReaderNotesPanel";
 import { useParams, useNavigate, useLocation } from "react-router";
+import { stepsOutOfReader } from "../utils/reader-exit";
 import { useTranslation } from "react-i18next";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -31,6 +32,8 @@ import Button from "../components/ui/Button";
 import Toast from "../components/ui/Toast";
 import AiPanel from "../components/AiPanel";
 import ReaderTracesPanel from "../components/ReaderTracesPanel";
+import { ReaderPeopleGraph, type GraphSubject } from "../components/people-graph/ReaderPeopleGraph";
+import { mayNamePerson } from "../components/xray-card";
 import ReaderSettings from "../components/ReaderSettings";
 import { openSettings } from "../components/settings-open";
 import { listenForSettingsChanged, notifySettingsChanged } from "../components/settings-events";
@@ -58,9 +61,11 @@ import { textLocation, type TextBookDocument } from "../components/text-book-loc
 import { citationSearchProbes, type AnchorOutcome, type AnchorTarget } from "./reader/citationNavigation";
 import { anchorQuoteCfi } from "./reader/quoteAnchoring";
 import {
-  crossBookReturnState,
-  parseCrossBookJump,
-  type CrossBookJump,
+  parseBookArrival,
+  quoteRoute,
+  quoteTarget,
+  returnRoute,
+  type BookOrigin,
 } from "./reader/crossBookJump";
 import type { CitedSource, QuotedSource } from "../hooks/useAiChat";
 import {
@@ -76,7 +81,7 @@ import {
   rangeLocale,
   sentenceContextForRange,
   serializableRect,
-  weaveQuoteOfRange,
+  weaveContextOfRange,
   withInheritedContext,
   wordRangeAtPoint,
   type ReaderInteraction,
@@ -106,13 +111,15 @@ import {
   readerColorScheme,
 } from "./reader/reader-theme";
 import { ReadingProgressWriter } from "./reader/reading-progress-writer";
+import { usePeerProgress } from "./reader/usePeerProgress";
+import PeerProgressNotice from "./reader/PeerProgressNotice";
 import { flushBookProgress, retainReadingProgress } from "./reader/reader-exit";
 import { notifyBookOpenReady, syncBookOpenBackground } from "../utils/book-open-morph";
 import { enqueueByKey, highlightsQueueKey, wordMarksQueueKey } from "../utils/write-queue";
 import { useBookAvailability } from "./reader/useBookAvailability";
 import { useCellularDownloadConsent } from "../hooks/useCellularDownloadConsent";
 import { usePageTurnInput } from "./reader/usePageTurnInput";
-import { useReaderInteractions } from "./reader/useReaderInteractions";
+import { useReaderInteractions, type TouchTap } from "./reader/useReaderInteractions";
 import { useSpeech } from "../hooks/useSpeech";
 import { READING_ACTIVITY_EVENT, useReadingSessionTracker } from "../hooks/useReadingSessionTracker";
 import { useReadingBehaviorTracking } from "./reader/useReadingBehaviorTracking";
@@ -163,7 +170,7 @@ import {
   type SpreadTransitionSide,
 } from "./reader/spread-reflow-transition";
 import { useDockMorph } from "./reader/useDockMorph";
-import { LEFT_CARD_WIDTH, RIGHT_CARD_WIDTH, slotWidth } from "./reader/reader-sides";
+import { CARD_INSET, LEFT_CARD_WIDTH, RIGHT_CARD_WIDTH, slotWidth } from "./reader/reader-sides";
 import { placeRightCard, type RightCardPlacement } from "./reader/right-card-placement";
 import { useLingering } from "./reader/useLingering";
 import ReaderRightSide from "./reader/ReaderRightSide";
@@ -172,8 +179,11 @@ import ReaderLeftSide from "./reader/ReaderLeftSide";
 import { pagesLeftInSection, sanitizeProgressPercent } from "./reader/progress-readout";
 import ReaderBookmarkEar from "./reader/ReaderBookmarkEar";
 import { canFoldWithPage, foldedEar, isAnchorOffPage } from "./reader/answer-fold";
+import { recordArrival, recordJumpBetween } from "../services/reading-trail";
 import { clearStashedSelection } from "./reader/stashed-selection";
 import {
+  chatViewportWithPosition,
+  type ChatViewport,
   composerQuoteFromHandoff,
   handoffFromInteraction,
   handoffFromStashedSelection,
@@ -194,7 +204,7 @@ import {
 } from "./reader/tap-zones";
 import { isNarrowNow, useIsNarrow } from "../hooks/useIsNarrow";
 import { isCoarsePointer, useCoarsePointer } from "../hooks/useCoarsePointer";
-import type { PanelSelectionSource } from "../hooks/usePanelTextSelection";
+import { PanelSelectionContext, type PanelSelectionSource } from "../hooks/usePanelTextSelection";
 import {
   fileStatusExplainsFailure,
   isAwaitingRoutedBook,
@@ -239,8 +249,7 @@ import {
   hideNativeReaderChromeImmediate,
   isNativeChromeActive,
   presentNativeShareSheet,
-  resolveThemePayload,
-  setNativeTheme,
+  setNativeReaderTheme,
   subscribeNativeReaderChromeAction,
   subscribeNativeReaderScrubberCommit,
   supportsNativeTextShare,
@@ -388,7 +397,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     closeAllNativeReaderPanelsImmediate();
     closeNativeReaderSearchSheetImmediate();
     const idx = (window.history.state as { idx?: number } | null)?.idx;
-    if (typeof idx === "number" && idx > 0) void navigate(-1);
+    // Over every book a jump stacked on top, not back into the last one.
+    const steps = typeof idx === "number" ? stepsOutOfReader(idx) : null;
+    if (steps) void navigate(-steps);
     else void navigate("/");
   }, [navigate]);
   const openMainLibrary = useCallback(() => {
@@ -402,10 +413,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   useEffect(() => {
     if (openedBookId) markShelfAutoStatusSeen(openedBookId).catch(() => {});
   }, [openedBookId]);
-  // The trip that brought the reader into this book from another one's chat,
-  // and the two things that can go wrong with it: the sentence not being
-  // findable in the chapter, and the quoted book no longer being on the shelf.
-  const [crossBookJump, setCrossBookJump] = useState<CrossBookJump | null>(null);
+  const [bookTrail, setBookTrail] = useState<BookOrigin[]>([]);
+  const previousBook = bookTrail[bookTrail.length - 1];
+  const [showQuoteHint, setShowQuoteHint] = useState(false);
+  const quoteRequest = useRef(0);
   const [quoteAnchorMissed, setQuoteAnchorMissed] = useState(false);
   const [quoteJumpUnavailable, setQuoteJumpUnavailable] = useState<string | null>(null);
   const isTextBook = book?.render_format === "text";
@@ -546,9 +557,16 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     if (!isNarrow && !useNativeReaderChrome) setChromeOpen(false);
   }, [isNarrow, setChromeOpen, useNativeReaderChrome]);
   const [xrayInteraction, setXrayInteraction] = useState<ReaderInteraction | null>(null);
+  const [graphSubject, setGraphSubject] = useState<GraphSubject | null>(null);
+  const closeGraph = useCallback(() => setGraphSubject(null), []);
+  const setGraphScope = useCallback((wholeBook: boolean) => {
+    setGraphSubject((now) => (now && now.wholeBook !== wholeBook ? { ...now, wholeBook } : now));
+  }, []);
+  const [graphPick, setGraphPick] = useState<{ name: string } | null>(null);
   useEffect(() => {
     setTracesTab("chapter");
     setXrayInteraction(null);
+    setGraphSubject(null);
   }, [bookId]);
   // Bumped on every ⌘F, even while the panel is already open, so it re-focuses/re-selects the input.
   const [searchFocusToken, setSearchFocusToken] = useState(0);
@@ -615,6 +633,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // writes); this one gates the foliate open, which must happen either way.
   const [settingsSettledBookId, setSettingsSettledBookId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ReaderInteraction | null>(null);
+  // The word menu takes the raised chrome's place. The native bars draw above
+  // the page, so a card reaching under them would lose its buttons.
+  useEffect(() => {
+    if (contextMenu) setChromeOpen(false);
+  }, [contextMenu, setChromeOpen]);
   const [selectedNoteAnchor, setSelectedNoteAnchor] = useState<ReaderNoteAnchor | null>(null);
   const passiveVocabToggleRevisionRef = useRef(0);
   const [readerToast, setReaderToast] = useState<string | null>(null);
@@ -636,11 +659,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     sentenceContext?: SelectionSentenceContext;
     cfi?: string;
     weaveQuote?: string;
+    weaveReplacements?: ReaderInteraction["weaveReplacements"];
+    aiSurface?: ReaderInteraction["aiSurface"];
+    aiAbout?: string;
+    footnote?: string;
   } | null>(null);
   const [customAction, setCustomAction] = useState<{
     interaction: ReaderInteraction;
     action: { name: string; prompt: string };
   } | null>(null);
+  /** A new popover for every translation or explanation, so nothing the last
+   *  one learned (already saved, a late answer) lands on the next. */
+  const [glossSequence, setGlossSequence] = useState(0);
   const [footnote, setFootnote] = useState<FootnotePopoverData | null>(null);
   const {
     readerSettings,
@@ -668,7 +698,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     passiveVocab,
     preglossEnabled,
     weaveEnabled,
+    weaveMode,
     weavePercent,
+    weavePercentExplicit,
     weaveStyle,
     readerBindings,
     readerBindingsRef,
@@ -847,6 +879,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       return undefined;
     }
   }, [isTextBook]);
+  const getChatViewport = useCallback((): ChatViewport | undefined => {
+    try {
+      if (isTextBook) {
+        const display = getViewportText();
+        return display ? { display } : undefined;
+      }
+      const range = viewRef.current?.lastLocation?.range as Range | undefined;
+      return range ? chatViewportWithPosition(range) : undefined;
+    } catch {
+      return undefined;
+    }
+  }, [getViewportText, isTextBook]);
   // 「本章」's people list reads the same live position the AI's unread-pages
   // guard does, so nobody shows before the page that names them.
   const readPeoplePosition = useCallback(() => ({
@@ -899,7 +943,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         return composerQuoteFromHandoff(handoffFromStashedSelection({
           text,
           cfi: view?.getCFI(content.index, cfiRangeOf(range)) || undefined,
-          weaveQuote: weaveQuoteOfRange(range),
+          ...weaveContextOfRange(range),
           ...sentenceContext,
         }, "auto_selection"));
       }
@@ -915,6 +959,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         const sentenceContext = sentenceContextForRange(textRange, textSelection, locale);
         return composerQuoteFromHandoff(handoffFromStashedSelection({
           text: textSelection,
+          ...weaveContextOfRange(textRange),
           ...sentenceContext,
         }, "auto_selection"));
       }
@@ -981,10 +1026,22 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // `placeRightCard`). A float with no room beside the text is laid out pinned
   // — "seated" — without becoming the reader's pin preference.
   const [rightFit, setRightFit] = useState<RightCardPlacement | null>(null);
-  const rightSeated = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "pinned";
-  const rightShift = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "float" ? rightFit.shift : 0;
+  // The left card showing search must not cover the hits the reader walks
+  // through: while it floats it is laid out pinned — "seated" — the way a
+  // right card with no room is, without becoming the pin preference. Nothing
+  // is measured, so the other side opening or closing cannot leave it over
+  // the text.
+  const leftSeated = !isNarrow && !useNativeReaderChrome
+    && sides.left.mode === "float" && sides.left.view === "search";
+  // `rightFit` was measured for the page as it was when the right card opened;
+  // a seated left card narrows it. A floating right card sits down too then,
+  // rather than float or shift by that stale measurement.
+  const rightSeated = !isNarrow && sides.right.mode === "float" && (rightFit?.mode === "pinned" || leftSeated);
+  const rightShift = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "float" && !leftSeated
+    ? rightFit.shift
+    : 0;
   const rightLayoutMode = rightSeated ? "pinned" : sides.right.mode;
-  const leftSlot = slotWidth(sides.left, LEFT_CARD_WIDTH, isNarrow);
+  const leftSlot = slotWidth(leftSeated ? { ...sides.left, mode: "pinned" } : sides.left, LEFT_CARD_WIDTH, isNarrow);
   const rightSlot = slotWidth({ ...sides.right, mode: rightLayoutMode }, panelWidth ?? RIGHT_CARD_WIDTH, isNarrow);
   const previousSlotsRef = useRef({ left: leftSlot, right: rightSlot });
   useLayoutEffect(() => {
@@ -1190,6 +1247,21 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     goToLocation(cfi);
   }, [getCurrentJumpLabel, goToLocation, pushJump]);
 
+  // Another device read further while this book was open: offer the jump and
+  // keep this older page from overwriting that progress (`usePeerProgress`).
+  const readerPosition = useCallback(() => {
+    const cfi = currentCfiRef.current;
+    return cfi ? { progress: liveStore.getState().progress, cfi } : null;
+  }, [liveStore]);
+  const peerProgress = usePeerProgress({
+    bookId,
+    writer: progressWriter,
+    openedCfi: book && book.id === bookId ? book.current_cfi : undefined,
+    currentPosition: readerPosition,
+    ready: bookReady,
+    navigate: navigateToCfi,
+  });
+
   /**
    * The P1.6 scrubber's commit — fired once, on pointer release (or a
    * discrete keyboard step), never while dragging. Pushes the jump-history
@@ -1213,6 +1285,55 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     });
   }, [bookReady, getCurrentJumpLabel, isTextBook, pushJump]);
 
+  // Ignore late lookups (including a second click racing the first) and
+  // never leave the current reader for a deleted book.
+  useEffect(() => () => { quoteRequest.current++; }, []);
+
+  const openQuoteBook = useCallback(async (
+    target: BookOrigin,
+    state: ReturnType<typeof quoteRoute> | NonNullable<ReturnType<typeof returnRoute>>,
+  ) => {
+    const request = ++quoteRequest.current;
+    while (request === quoteRequest.current) {
+      const destination = await getBook(target.bookId).catch(() => null);
+      if (request !== quoteRequest.current) return;
+      if (destination) {
+        // The reader handles cloud placeholders, consent and conversion.
+        navigate(`/reader/${target.bookId}`, { state });
+        return;
+      }
+      // A failed lookup alone doesn't prove deletion. Only discard a return
+      // layer when the library confirms the row is absent.
+      const rows = await invoke<{ id: string }[]>("get_books_metadata", {
+        ids: [target.bookId],
+      }).catch(() => null);
+      if (request !== quoteRequest.current) return;
+      if (!rows || rows.length) {
+        setReaderToast(t("reader.initializationFailed"));
+        return;
+      }
+      if ("crossBookReturn" in state) {
+        const remaining = state.crossBookReturn.trail;
+        setBookTrail(remaining);
+        const next = returnRoute(remaining);
+        if (next) {
+          state = next;
+          target = next.crossBookReturn.from;
+          continue;
+        }
+      }
+      setQuoteJumpUnavailable(target.title);
+      return;
+    }
+  }, [navigate, t]);
+
+  const returnToBook = useCallback(() => {
+    const state = returnRoute(bookTrail);
+    if (!state) return false;
+    void openQuoteBook(state.crossBookReturn.from, state);
+    return true;
+  }, [bookTrail, openQuoteBook]);
+
   /**
    * The return pill / ⌘[ / Alt+← action: pop the last jump and land back on
    * it. Returns whether there was anything to return to, so keyboard handlers
@@ -1220,10 +1341,16 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    */
   const handleJumpBack = useCallback((): boolean => {
     const entry = popJump();
-    if (!entry) return false;
+    if (!entry) return returnToBook();
     goToLocation(entry.location);
     return true;
-  }, [goToLocation, popJump]);
+  }, [goToLocation, popJump, returnToBook]);
+
+  // A chapter document keeps the listener installed before the arrival
+  // effect has populated the trail, sometimes for the whole visit.
+  const jumpBackRef = useRef(handleJumpBack);
+  useLayoutEffect(() => { jumpBackRef.current = handleJumpBack; }, [handleJumpBack]);
+  const onChapterJumpBack = useCallback(() => jumpBackRef.current(), []);
 
   const textReaderPageNavigationRef = useRef<{ prev: () => void; next: () => void } | null>(null);
   const [textNavigationRegistration, setTextNavigationRegistration] = useState(0);
@@ -1235,6 +1362,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   /** A panel word lookup just answered this gesture — see `lookupWordInPanel`. */
   const panelLookupSuppressUntilRef = useRef(0);
   const annotationClickDocumentRef = useRef<Document | null>(null);
+  const touchTapRef = useRef<TouchTap | null>(null);
   const {
     markState,
     contextMenuRequestRef,
@@ -1524,9 +1652,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     cancelPendingSelectionMenu();
     pendingSelectionMenuRef.current = window.setTimeout(() => {
       pendingSelectionMenuRef.current = null;
-      const found = detachedInteraction(selectedRange(document), root, "selection-menu");
+      const range = source.readRange ? source.readRange() : selectedRange(document);
+      const scope = source.readRange && range ? range.commonAncestorContainer : root;
+      const found = detachedInteraction(range, scope, "selection-menu");
       if (!found) return;
-      const interaction = withInheritedContext(found, origin);
+      const interaction = withInheritedContext({ ...found, footnote: root.dataset.footnote }, origin);
       // Nothing to show beats an empty bordered box. Selecting text is a
       // constant gesture, so this stays silent — no toast (see 5.3 of the spec).
       if (selectionMenuRowCount(interaction) === 0) return;
@@ -1534,6 +1664,20 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       setContextMenu(interaction);
     }, 220);
   }, [cancelPendingSelectionMenu, resetMarkState, selectionMenuRowCount]);
+
+  // A footnote closed right after a selection takes the menu still due with it.
+  useEffect(() => {
+    if (!footnote) cancelPendingSelectionMenu();
+  }, [footnote, cancelPendingSelectionMenu]);
+
+  // The menu can now open over a translation, an explanation or a footnote. Whatever it
+  // opens next takes that popover's place rather than landing underneath it.
+  const closeGlosses = () => {
+    setGlossSequence((value) => value + 1);
+    setTranslation(null);
+    setCustomAction(null);
+    setFootnote(null);
+  };
 
   const openLearningInteraction = useCallback((interaction: ReaderInteraction) => {
     // A word/phrase/passage selection is itself reading engagement, whether
@@ -1927,11 +2071,23 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const {
     faded: chromeFaded,
     noteTurn: noteChromeTurn,
+    noteSheetTurn: noteChromeSheetTurn,
     hoverHandlers: chromeHoverHandlers,
   } = useChromeFade(
     isNarrow || settingsOpen || exportOpen
     || sides.left.mode === "peek" || sides.left.mode === "float" || sides.right.mode === "float",
   );
+
+  useEffect(() => {
+    if (!platform.hasTitleBarInset || !chromeFaded) return;
+    const hideLights = (hidden: boolean) => {
+      void invoke("set_traffic_lights_hidden", { hidden }).catch((error) => {
+        console.warn("Could not update reader window controls", error);
+      });
+    };
+    hideLights(true);
+    return () => hideLights(false);
+  }, [chromeFaded]);
 
   const turnReaderPage = useCallback((direction: "previous" | "next") => {
     setContextMenu(null);
@@ -1968,23 +2124,22 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // the app-level `:root` theme when leaving the reader.
   useEffect(() => {
     if (!useNativeReaderChrome || typeof document === "undefined") return;
-    const rootTheme = resolveThemePayload(document);
     const themeVars = getReaderThemeVars(readerSettings.theme, readerSettings.customTheme);
     const colors = getThemeStyles(readerSettings.theme, readerSettings.customTheme);
-    const scheme = readerColorScheme(readerSettings.theme, readerSettings.customTheme) ?? rootTheme.scheme;
-    void setNativeTheme({
-      scheme,
+    const scheme = readerColorScheme(readerSettings.theme, readerSettings.customTheme);
+    setNativeReaderTheme((rootTheme) => ({
+      scheme: scheme ?? rootTheme.scheme,
       accentHex: cssColorToHex(themeVars?.["--color-accent"] ?? "", rootTheme.accentHex),
       surfaceHex: cssColorToHex(themeVars?.["--color-bg-surface"] ?? colors.body, rootTheme.surfaceHex),
       textPrimaryHex: cssColorToHex(themeVars?.["--color-text-primary"] ?? colors.text, rootTheme.textPrimaryHex),
-    });
+    }));
   }, [readerSettings.customTheme, readerSettings.theme, useNativeReaderChrome]);
 
   useEffect(() => {
     if (!useNativeReaderChrome || typeof document === "undefined") return;
     return () => {
       hideNativeReaderChromeImmediate();
-      void setNativeTheme(resolveThemePayload(document));
+      setNativeReaderTheme(null);
     };
   }, [useNativeReaderChrome]);
 
@@ -2168,6 +2323,35 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     && readerSettings.pageTurnAnimation === "curl";
   const isFullscreenCurlHeaderOverlay = isFullscreenCurlSheet && isNarrow;
 
+  // Keep layout, overlays and foliate's orientation query below the toolbar.
+  // Only the sheet paints into the title bar. Its added height is blank margin.
+  const extendCurlUnderTitleBar = isFullscreenCurlSheet && !isNarrow && platform.hasTitleBarInset;
+  useLayoutEffect(() => {
+    const header = silentHeaderRef.current;
+    const view = viewRef.current;
+    const renderer = view?.renderer;
+    if (!extendCurlUnderTitleBar || !bookReady || !header || !view || !(renderer instanceof HTMLElement)) return;
+    const measure = () => view.style.setProperty("--reader-header-height", `${header.offsetHeight}px`);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    // The paginator normally queries its own orientation. Use the unextended
+    // view instead so a nearly square spread keeps both columns.
+    view.style.setProperty("container-type", "size");
+    renderer.style.setProperty("container-type", "normal");
+    renderer.style.setProperty("top", "calc(-1 * var(--reader-header-height))");
+    renderer.style.setProperty("height", "calc(100% + var(--reader-header-height))");
+    renderer.style.setProperty("--lantern-sheet-inset-top", "calc(var(--reader-header-height) + 48px)");
+    return () => {
+      observer.disconnect();
+      view.style.removeProperty("--reader-header-height");
+      view.style.removeProperty("container-type");
+      for (const name of ["container-type", "top", "height", "--lantern-sheet-inset-top"]) {
+        renderer.style.removeProperty(name);
+      }
+    };
+  }, [bookReady, extendCurlUnderTitleBar]);
+
   const spineTextBox = useMemo(
     () => (supportsScrubber && readerSettings.readingMode === "paginated"
       ? { margin: 48, maxHeight: 1440 }
@@ -2305,7 +2489,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     preglossEnabled,
     sentenceGlossEnabled,
     weaveEnabled,
+    weaveMode,
     weavePercent,
+    weavePercentExplicit,
     weaveStyle,
     readerSettingsRef,
     viewRef,
@@ -2385,14 +2571,17 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     [flashNavigationTarget],
   );
 
-  const navigateToSource = useCallback(async (source: AnchorTarget): Promise<AnchorOutcome> => {
+  const navigateToSource = useCallback(async (
+    source: AnchorTarget, recordJump = true, request?: number,
+  ): Promise<AnchorOutcome> => {
     if (isTextBook && source.charStart != null) {
       return await flashNavigationTarget(
         textLocation(source.charStart, source.charEnd ?? source.charStart),
+        recordJump,
       ) ? "anchored" : false;
     }
     if (book?.format === "pdf" && viewRef.current) {
-      pushJump(currentCfiRef.current, getCurrentJumpLabel());
+      if (recordJump) pushJump(currentCfiRef.current, getCurrentJumpLabel());
       await viewRef.current.goTo(source.sectionIndex);
       // A PDF page is the finest address the format offers, so arriving on it
       // is as anchored as a PDF citation ever gets.
@@ -2400,6 +2589,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }
     const view = viewRef.current;
     if (!view) return false;
+    const isCurrent = () => viewRef.current === view
+      && (request == null || request === quoteRequest.current);
     if (Number.isInteger(source.sectionIndex)) {
       for (const probe of citationSearchProbes(source)) {
         try {
@@ -2411,12 +2602,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               break;
             }
           }
+          if (!isCurrent()) return false;
           view.clearSearch();
           if (cfi) {
-            await flashNavigationTarget(cfi);
+            await flashNavigationTarget(cfi, recordJump);
             return "anchored";
           }
         } catch {
+          if (!isCurrent()) return false;
           view.clearSearch();
         }
       }
@@ -2433,17 +2626,37 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         // for the formats that do, the exact path above has already answered.
       });
       if (anchored) {
-        await flashNavigationTarget(anchored);
+        if (!isCurrent()) return false;
+        await flashNavigationTarget(anchored, recordJump);
         return "anchored";
       }
     }
+    if (!isCurrent()) return false;
     if (source.sectionHref) {
-      pushJump(currentCfiRef.current, getCurrentJumpLabel());
+      if (recordJump) pushJump(currentCfiRef.current, getCurrentJumpLabel());
       await view.goTo(source.sectionHref);
       return "section";
     }
     return false;
   }, [book?.format, flashNavigationTarget, getCurrentJumpLabel, isTextBook, pushJump, viewRef]);
+
+  /** Follow a sentence of this book, and remember it for the next question. */
+  const followSentence = useCallback(async (
+    source: Parameters<typeof navigateToSource>[0],
+    chapter?: string,
+    ...rest: [recordJump?: boolean, request?: number]
+  ) => {
+    const from = chapters[currentChapterIndex]?.title;
+    const outcome = await navigateToSource(source, ...rest).catch(() => false as const);
+    if (outcome === false) return false;
+    if (book) {
+      const here = { bookId: book.id, title: book.title };
+      // Only a line that was found and shown counts as one the reader saw.
+      const text = outcome === "anchored" ? source.snippet : undefined;
+      recordJumpBetween({ ...here, chapter: from }, { ...here, chapter, text });
+    }
+    return true;
+  }, [book, chapters, currentChapterIndex, navigateToSource]);
 
   // Load book metadata and default settings from DB
   useEffect(() => {
@@ -2619,6 +2832,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         sentenceContext: selectionSentenceContextOf(interaction),
         cfi: interaction.location,
         weaveQuote: interaction.weaveQuote,
+        weaveReplacements: interaction.weaveReplacements,
       });
     } else if (actionId === "speak") {
       speakSelection(interaction.text, interaction.kind);
@@ -2722,6 +2936,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     readerInteractionGenerationRef,
     forceClickSuppressedUntilRef,
     annotationClickDocumentRef,
+    touchTapRef,
     doubleClickQuickLookupRef,
     tripleClickQuickSelectRef,
     tripleClickScopeRef,
@@ -2747,7 +2962,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     handlePageTurnWheel,
     handleSwipePageTurn,
     handleReaderBinding,
-    onReturnJump: handleJumpBack,
+    onReturnJump: onChapterJumpBack,
     onOpenSearch: handleOpenSearch,
     onOpenChapterPalette: handleToggleChapterPalette,
     onEscape: forwardEscape,
@@ -2758,7 +2973,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     && settingsSettledBookId === bookId
     && !loading;
 
-  useFoliateView({
+  const attachViewer = useFoliateView({
     book,
     bookId,
     bookReady,
@@ -2779,6 +2994,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     readerInteractionGenerationRef,
     pendingWordClickRef,
     annotationClickDocumentRef,
+    touchTapRef,
     contextMenuRequestRef,
     zoomRef,
     fitPctRef,
@@ -2879,17 +3095,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     };
   }, [readerViewportEl]);
 
-  // The page area, for whoever needs to keep off the text — today the learning
-  // card, which parks itself in a blank side margin when one is wide enough to
-  // hold it. Only the reflowable paginator has margins worth docking in; the
-  // fixed-layout and PDF renderers have no `pageRect` and answer `null`, which
-  // sends the card back to opening beside the word.
-  const getReaderPageRect = useCallback((): SerializableRect | null => {
-    const rect = viewRef.current?.renderer?.pageRect;
-    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-    return serializableRect(rect);
-  }, []);
-
   // Toolbar buttons toggle their own panel open/closed. Traces reopens on
   // whichever of its tabs was last active (tracesTab persists across
   // close/reopen); the AI panel has only the conversation to reopen on.
@@ -2950,28 +3155,35 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     if (!isStandaloneWindow) navigate(location.pathname, { replace: true });
   }, [arrivalQuery, bookReady, location.state, location.pathname, navigate, setSidePanel]);
 
-  // Arriving from an example sentence in another book's chat. The jump is kept
-  // in component state because the router state is cleared immediately below —
-  // the return offer has to outlive it, and a reload should not re-run the jump.
+  // Spend each arrival once, including in a standalone reader window.
+  const spentQuoteKey = useRef<string | null>(null);
   useEffect(() => {
-    const jump = parseCrossBookJump(location.state);
-    if (!jump || !bookReady) return;
-    setCrossBookJump(jump);
+    if (!bookReady || !bookId || spentQuoteKey.current === location.key) return;
+    const arrival = parseBookArrival(location.state, bookId);
+    if (!arrival) return;
+    spentQuoteKey.current = location.key;
+    navigate(location.pathname, { replace: true });
+    setBookTrail(arrival.trail);
+    setShowQuoteHint(!!arrival.quote);
     setQuoteAnchorMissed(false);
-    void navigateToSource({
-      sectionIndex: jump.quote.sectionIndex,
-      sectionHref: jump.quote.sectionHref,
-      snippet: jump.quote.text,
-      prefix: jump.quote.prefix,
-      suffix: jump.quote.suffix,
-    }).then((outcome) => {
-      // Landed in the chapter but not on the sentence: say so rather than let
-      // the reader hunt down a page for a line that may not be printed there
-      // quite as the answer quoted it.
-      if (outcome !== "anchored") setQuoteAnchorMissed(true);
-    }).catch(() => setQuoteAnchorMissed(true));
-    if (!isStandaloneWindow) navigate(location.pathname, { replace: true });
-  }, [bookReady, location.state, location.pathname, navigate, navigateToSource]);
+    if (arrival.quote) {
+      const request = quoteRequest.current;
+      const { quote } = arrival;
+      const from = arrival.trail[arrival.trail.length - 1];
+      void navigateToSource(quoteTarget(quote), false, request).catch(() => false as const).then(outcome => {
+        if (request !== quoteRequest.current) return;
+        if (outcome !== "anchored") setQuoteAnchorMissed(true);
+        if (from) recordArrival(from, quote, outcome);
+      });
+    } else if (arrival.restore.page != null && book?.format === "pdf") {
+      viewRef.current?.goTo(arrival.restore.page).catch(() => {});
+    } else if (arrival.restore.cfi) {
+      void flashNavigationTarget(arrival.restore.cfi, false).catch(() => {});
+    }
+  }, [
+    bookReady, bookId, book?.format, location.key, location.state, location.pathname,
+    navigate, navigateToSource, flashNavigationTarget, viewRef,
+  ]);
 
   // Handle source navigation and the optional vocabulary side panel.
   // Supports both location.state (main window) and URL search params (standalone window).
@@ -3062,6 +3274,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // re-measure: the text is translated or the page is narrower by then, and
   // neither is the geometry the decision is about.
   const rightCardWidthRef = useRef(RIGHT_CARD_WIDTH);
+  // The graph stands beside the person card and leaves with it.
+  useEffect(() => { if (sidePanel !== "traces") closeGraph(); }, [closeGraph, sidePanel]);
   useEffect(() => { rightCardWidthRef.current = panelWidth ?? RIGHT_CARD_WIDTH; }, [panelWidth]);
   const rightOpensFloating = !isNarrow && sides.right.mode === "float";
   useLayoutEffect(() => {
@@ -3121,33 +3335,27 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   }, [closeNarrowPanels, flashNavigationTarget]);
 
   const navigateToCitedSource = useCallback((source: CitedSource) => {
-    navigateToSource(source).catch(() => {});
+    void followSentence(source, source.sectionTitle);
     closeNarrowPanels();
-  }, [closeNarrowPanels, navigateToSource]);
+  }, [closeNarrowPanels, followSentence]);
 
-  // Leave for another book, carrying the way back. The target is checked first
-  // rather than navigated to hopefully: a book deleted since the answer was
-  // written would otherwise land the reader on "book not found", with the book
-  // they were actually reading now two steps behind them.
   const navigateToQuote = useCallback((quote: QuotedSource) => {
-    void (async () => {
-      try {
-        await getBook(quote.bookId);
-      } catch {
-        setQuoteJumpUnavailable(quote.bookTitle);
-        return;
-      }
-      const jump: CrossBookJump = {
-        quote,
-        from: {
-          bookId: book?.id ?? "",
-          cfi: currentCfiRef.current ?? undefined,
-          title: book?.title ?? "",
-        },
-      };
-      navigate(`/reader/${quote.bookId}`, { state: { crossBookJump: jump } });
-    })();
-  }, [book?.id, book?.title, navigate]);
+    if (!book || book.id !== bookId) return;
+    if (quote.bookId === book.id) {
+      const request = ++quoteRequest.current;
+      void followSentence(quoteTarget(quote), undefined, true, request);
+      return;
+    }
+    // Capture before the asynchronous availability check, even on page zero.
+    const page = liveStore.getState().currentSectionIndex;
+    const from = {
+      bookId: book.id,
+      title: book.title,
+      chapter: chapters[currentChapterIndex]?.title,
+      ...(book.format === "pdf" && page >= 0 ? { page } : { cfi: currentCfiRef.current ?? undefined }),
+    };
+    void openQuoteBook({ bookId: quote.bookId, title: quote.bookTitle }, quoteRoute(quote, from, bookTrail));
+  }, [book, bookId, bookTrail, chapters, currentChapterIndex, followSentence, liveStore, openQuoteBook]);
 
   const navigateToQuotedSource = useCallback((quote: QuotedSource) => {
     closeNarrowPanels();
@@ -3189,9 +3397,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // Full-screen sheet curl synchronization: hide the static interactive outer
   // chrome synchronously on frame 0 of any curl drag/turn (avoiding React
   // re-render latency or double-rendered text). On narrow phones both the
-  // overlaid silent top strip and bottom readout hand off to the sheet; on
-  // desktop the window toolbar stays in-flow above ReaderLeftSide / AiPanel
-  // and only the center-column bottom footer hands off to the sheet.
+  // overlaid silent top strip and bottom readout hand off to the sheet. On a
+  // wide screen the bottom footer hands off the same way, and the left spine
+  // steps back for the turn so nothing stands still over the turning paper.
+  // On macOS the sheet also runs under the toolbar (`extendCurlUnderTitleBar`),
+  // so the toolbar fades as the turn starts — the whole window turns as one
+  // page, as on the phone. A pointer on the toolbar still holds it up.
   useEffect(() => {
     const setOuterChromeHidden = (active: boolean) => {
       if (silentHeaderRef.current) {
@@ -3200,6 +3411,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       if (silentFooterRef.current) {
         silentFooterRef.current.style.visibility = active ? "hidden" : "";
       }
+      const spine = readerBodyRowRef.current?.querySelector<HTMLElement>("[data-reader-spine]");
+      if (spine) spine.style.opacity = active && !isNarrow ? "0" : "";
+      if (active && extendCurlUnderTitleBar) noteChromeSheetTurn();
     };
     if (!bookReady || !isFullscreenCurlSheet) {
       setOuterChromeHidden(false);
@@ -3216,7 +3430,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       renderer.removeEventListener("curl-state", onCurlState);
       setOuterChromeHidden(false);
     };
-  }, [bookReady, isFullscreenCurlHeaderOverlay, isFullscreenCurlSheet]);
+  }, [
+    bookReady,
+    extendCurlUnderTitleBar,
+    isFullscreenCurlHeaderOverlay,
+    isFullscreenCurlSheet,
+    isNarrow,
+    noteChromeSheetTurn,
+  ]);
 
   const curlReadAloudBarVisible = continuousReadAloudAvailable
     && continuousReadAloud.state.status !== "idle"
@@ -3773,7 +3994,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // footer stop painting over it. The raised bars and cards stay opaque —
   // they sit over the text and need a solid ground of their own.
   const pageColor = backgroundPicture ? "transparent" : themeColors.body;
-  const inFlowChromeClass = isStandaloneWindow
+  const inFlowChromeClass = isStandaloneWindow || platform.hasTitleBarInset
     ? ""
     : backgroundPicture ? "" : "bg-bg-surface";
   // The wide top row. In the library window on macOS it is the window's own
@@ -3783,18 +4004,46 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const wideHeaderBox = resolveWideReaderHeaderBoxClass(platform, isStandaloneWindow);
   const toolSize = isStandaloneWindow ? "md" : "toolbar";
 
+  // Keep the Mac popover above the scrim even when the curl toolbar creates
+  // a stacking context. Switching animations must not remount an open panel.
+  const separateSettings = platform.hasTitleBarInset && !isNarrow;
+  const settingsPanel = (
+    <ReaderSettings
+      open={settingsOpen}
+      onClose={closeReaderSettings}
+      anchorRef={settingsAnchorRef}
+      measureTextRect={measureReaderTextRect}
+      settings={readerSettings}
+      globalSettings={globalReaderSettings}
+      onSettingsChange={handleReaderSettingsChange}
+      capabilities={capabilities}
+      passiveVocab={passiveVocab}
+      passiveVocabAvailable={passiveVocabAvailable}
+      onPassiveVocabChange={handlePassiveVocabChange}
+      onOpenPassiveVocabSettings={openPassiveVocabSettings}
+      bookId={bookId}
+      bookOverrides={bookOverrides}
+      onRestoreBookOverrides={restoreBookOverrides}
+      onUndoRestoreBookOverrides={undoRestoreBookOverrides}
+      onPromoteBookOverrides={promoteBookOverrides}
+      onUndoPromoteBookOverrides={undoPromoteBookOverrides}
+      onClearLookupMarks={bookId ? clearLookupMarks : undefined}
+    />
+  );
+
 
   // `relative` on the shell is the containing block for the raised chrome. The
   // two bars are absolute children of this box rather than flex siblings of
   // <main>, so opening and closing them costs no reflow inside the chapter.
   return (
     <ReaderMarkStoreContext.Provider value={markSource}>
+    <PanelSelectionContext.Provider value={openPanelSelectionMenu}>
     <div
       data-reader-shell
       className={`relative flex flex-col h-screen ${backgroundPicture ? "isolate" : "bg-bg-page"}${readerScheme ? ` scheme-${readerScheme}` : ""}`}
       style={{
         ...getReaderThemeVars(readerSettings.theme, readerSettings.customTheme),
-        ...(backgroundPicture ? { backgroundColor: themeColors.body } : null),
+        ...(backgroundPicture || platform.hasTitleBarInset ? { backgroundColor: themeColors.body } : null),
       } as React.CSSProperties}
     >
       <SheetHostContext.Provider value={sheetHost}>
@@ -3803,7 +4052,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           it, still inside the shell so they wear the reader theme, but not
           inside the box that scales. Same size as the shell, and positioned,
           so the raised chrome's absolute bars measure against the same box. */}
-      <div data-reader-stage className="motion-recede relative flex min-h-0 flex-1 flex-col">
+      <div
+        data-reader-stage
+        className="motion-recede relative flex min-h-0 flex-1 flex-col"
+        style={extendCurlUnderTitleBar ? { overflow: "hidden" } : undefined}
+      >
       {backgroundPicture && (
         <div
           aria-hidden
@@ -3838,7 +4091,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         ref={silentHeaderRef}
         className={isFullscreenCurlHeaderOverlay
           ? "pointer-events-none absolute inset-x-0 top-0 z-20"
-          : "shrink-0"}
+          : extendCurlUnderTitleBar ? "relative z-20 shrink-0" : "shrink-0"}
         {...chromeHoverHandlers}
       >
       <header
@@ -3853,7 +4106,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             ? "flex shrink-0 relative select-none pt-[max(0.5rem,var(--spacing-safe-top))] pl-[max(var(--spacing-section),var(--spacing-safe-left))] pr-[max(var(--spacing-section),var(--spacing-safe-right))]"
             : `flex items-center justify-between gap-1 ${wideHeaderBox} shrink-0 relative select-none transition-opacity duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${chromeFaded ? "opacity-0" : ""} ${inFlowChromeClass}`}
         inert={!useNativeReaderChrome && chromeFaded}
-        style={isFullscreenCurlHeaderOverlay ? {
+        style={isFullscreenCurlHeaderOverlay || extendCurlUnderTitleBar ? {
           backgroundColor: "transparent",
           ...(isStandaloneWindow ? { color: themeColors.text } : null),
         } : isStandaloneWindow ? {
@@ -4126,41 +4379,24 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             onClearLookupMarks={bookId ? clearLookupMarks : undefined}
           />
         ) : (
-          <ReaderSettings
-            open={settingsOpen}
-            onClose={closeReaderSettings}
-            anchorRef={settingsAnchorRef}
-            measureTextRect={measureReaderTextRect}
-            settings={readerSettings}
-            globalSettings={globalReaderSettings}
-            onSettingsChange={handleReaderSettingsChange}
-            capabilities={capabilities}
-            passiveVocab={passiveVocab}
-            passiveVocabAvailable={passiveVocabAvailable}
-            onPassiveVocabChange={handlePassiveVocabChange}
-            onOpenPassiveVocabSettings={openPassiveVocabSettings}
-            bookId={bookId}
-            bookOverrides={bookOverrides}
-            onRestoreBookOverrides={restoreBookOverrides}
-            onUndoRestoreBookOverrides={undoRestoreBookOverrides}
-            onPromoteBookOverrides={promoteBookOverrides}
-            onUndoPromoteBookOverrides={undoPromoteBookOverrides}
-            onClearLookupMarks={bookId ? clearLookupMarks : undefined}
-          />
+          !separateSettings && settingsPanel
         )}
       </header>
       </div>
+
+      {separateSettings && settingsPanel}
 
       {/* Body */}
       {/* `relative` is what the narrow panels position against — see `panelShellClass`. */}
       <div
         ref={readerBodyRowRef}
-        className="relative flex flex-1 overflow-hidden"
+        className={extendCurlUnderTitleBar ? "relative flex min-h-0 flex-1" : "relative flex flex-1 overflow-hidden"}
         style={{ backgroundColor: pageColor }}
       >
         {!isNarrow && (earHoldsCards || (aiStreaming && sidePanel !== "ai")) && (
           <ReaderBookmarkEar
             holds={earHoldsCards ? "cards" : "conversation"}
+            chip={foldedCards.chip}
             writing={earHoldsCards ? foldedCards.writing : true}
             // Folded cards come back first: they are what the page turn took
             // away. A conversation still answering keeps the ear after that.
@@ -4191,9 +4427,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             textArea={readerViewportEl}
             footerArea={silentFooterEl}
             textBox={spineTextBox}
-            slotWidth={useNativeReaderChrome
-              ? 0
-              : slotWidth(sides.left, LEFT_CARD_WIDTH, false)}
+            slotWidth={useNativeReaderChrome ? 0 : leftSlot}
             slotRef={leftSlotRef}
             chapterCount={tocChapterCount}
             canSearch={Boolean(supportsSearch && bookId)}
@@ -4236,6 +4470,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             className="reader-page-viewport flex-1 relative overflow-hidden"
             style={{
               backgroundColor: pageColor,
+              ...(extendCurlUnderTitleBar ? { overflow: "visible" } : null),
               ...(isFullscreenCurlSheet ? {
                 "--lantern-sheet-inset-top": isNarrow
                   ? (platform.hasTitleBarInset
@@ -4290,14 +4525,16 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   sentenceGlossEnabled={sentenceGlossEnabled}
                   onSentenceGlossTap={openSentenceGlossCard}
                   weaveEnabled={weaveEnabled}
+                  weaveMode={weaveMode}
                   weavePercent={weavePercent}
+                  weavePercentExplicit={weavePercentExplicit}
                   weaveStyle={weaveStyle}
                   onWeaveTap={openWeaveCard}
                 />
               ) : null
             ) : (
               <div
-                ref={viewerRef}
+                ref={attachViewer}
                 className="w-full h-full"
                 style={book.format === "pdf" ? { backgroundColor: "#ffffff" } : undefined}
                 onClick={handleViewerHostClick}
@@ -4340,7 +4577,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               </div>
             ) : null}
             {!bookReady && (
-              <div role="status" className="absolute inset-0 z-20 bg-bg-surface flex items-center justify-center">
+              <div role="status" aria-busy="true" className="absolute inset-0 z-20 bg-bg-surface flex items-center justify-center">
                 <div className="flex flex-col items-center gap-3">
                   <Spinner size="lg" className="text-text-muted" />
                   <LoadingNote className="text-callout text-text-muted">
@@ -4364,35 +4601,28 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 that pill offers to undo a jump inside a book the reader knows
                 they are in, and this one is the only thing saying why they are
                 somewhere else. */}
-            {crossBookJump && (
+            {showQuoteHint && previousBook && (
               <div
                 role="status"
                 className="absolute inset-x-0 top-0 z-20 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 border-b border-border bg-bg-surface/95 px-4 py-2 text-caption text-text-muted backdrop-blur"
               >
                 <span>
                   {quoteAnchorMissed
-                    ? t("reader.crossBookJump.arrivedAtChapter", { book: crossBookJump.from.title })
-                    : t("reader.crossBookJump.arrived", { book: crossBookJump.from.title })}
+                    ? t("reader.crossBookJump.arrivedAtChapter", { book: previousBook.title })
+                    : t("reader.crossBookJump.arrived", { book: previousBook.title })}
                 </span>
                 <button
                   type="button"
                   className="cursor-pointer font-medium text-accent-text hover:opacity-70"
-                  onClick={() => {
-                    const target = crossBookJump;
-                    setCrossBookJump(null);
-                    setQuoteAnchorMissed(false);
-                    navigate(`/reader/${target.from.bookId}`, {
-                      state: crossBookReturnState(target),
-                    });
-                  }}
+                  onClick={returnToBook}
                 >
-                  {t("reader.crossBookJump.return", { book: crossBookJump.from.title })}
+                  {t("reader.crossBookJump.return", { book: previousBook.title })}
                 </button>
                 <button
                   type="button"
                   className="cursor-pointer hover:text-text-primary"
                   onClick={() => {
-                    setCrossBookJump(null);
+                    setShowQuoteHint(false);
                     setQuoteAnchorMissed(false);
                   }}
                 >
@@ -4417,8 +4647,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             <ReaderMainReadAloudAndJumpOverlays
               liveStore={liveStore}
               isNarrow={isNarrow}
-              jumpHistoryLabel={jumpHistoryLabel}
-              jumpHistoryVisible={jumpHistoryVisible}
+              jumpHistoryLabel={jumpHistoryLabel ?? previousBook?.title ?? null}
+              jumpHistoryVisible={jumpHistoryLabel != null ? jumpHistoryVisible : !!previousBook}
               onJumpBack={handleJumpBack}
               readAloudBarVisible={readAloudBarVisible}
               continuousReadAloud={continuousReadAloud}
@@ -4540,7 +4770,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   currentScopeStartIndex={currentScope.start}
                   currentScopeEndIndex={currentScope.end}
                   currentScopeAmbiguous={currentScope.ambiguous}
-                  getViewportText={getViewportText}
+                  getViewportText={getChatViewport}
                   getSelectionQuote={getSelectionQuote}
                   context={aiContext}
                   initialChatId={initialChatId}
@@ -4580,8 +4810,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               xrayInteraction={xrayInteraction}
               getCurrentLocation={() => currentCfiRef.current}
               onClearXray={() => setXrayInteraction(null)}
+              onOpenGraph={(personId, wholeBook) => setGraphSubject({ personId, wholeBook })}
+              onCloseGraph={closeGraph}
+              onGraphScope={setGraphScope}
+              graphPick={graphPick}
               onNavigateSource={async (source) => {
-                const arrived = await navigateToSource(source) !== false;
+                const arrived = await followSentence(source);
                 if (arrived) closeNarrowPanels();
                 return arrived;
               }}
@@ -4594,6 +4828,26 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             </div>
           )}
         </div>,
+        )}
+        {bookId && (
+          <ReaderPeopleGraph
+            bookId={bookId}
+            subject={graphSubject}
+            cardWidth={(panelWidth ?? RIGHT_CARD_WIDTH) + CARD_INSET}
+            readPosition={readPeoplePosition}
+            onPointerDownCapture={blockPageTurnKeyboard}
+            onClose={closeGraph}
+            onOpenPerson={(name) => {
+              setGraphPick({ name });
+              if (isNarrow) closeGraph();
+            }}
+            onShowSentence={async (source) => {
+              if (!await followSentence(source)) return false;
+              closeGraph();
+              closeNarrowPanels();
+              return true;
+            }}
+          />
         )}
       </div>
 
@@ -4746,6 +5000,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           onCustomAction={(id) => {
             const item = learningCardConfig.selectionMenus[contextMenu.kind].find((entry) => entry.id === id);
             if (!item?.name || !item.prompt) return;
+            closeGlosses();
             setCustomAction({ interaction: contextMenu, action: { name: item.name, prompt: item.prompt } });
             setContextMenu(null);
           }}
@@ -4797,6 +5052,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             if (activeGloss?.feedback && !activeGloss.saved) void activeGloss.feedback(false, "lookup").catch(() => {});
             openLearningCard({ ...contextMenu, trigger: "word-quick-lookup" });
             setContextMenu(null);
+            closeGlosses();
           }}
           onQuote={() => {
             setAiContext({
@@ -4806,8 +5062,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             });
             openAiChat();
             setContextMenu(null);
+            closeGlosses();
           }}
-          onXray={contextMenu.location ? () => openXray(contextMenu) : undefined}
+          onXray={contextMenu.location && mayNamePerson(contextMenu.text) ? () => openXray(contextMenu) : undefined}
           // Only a single click on a word can end as a glance. A word reached
           // by dragging a selection gets the same card, but the gesture no
           // longer says "I stopped on this word" — and under-counting is the
@@ -4819,6 +5076,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             if (activeGloss?.feedback && !activeGloss.saved) void activeGloss.feedback(false, "lookup").catch(() => {});
             openLearningCard({ ...contextMenu, trigger: "word-quick-lookup" });
             setContextMenu(null);
+            closeGlosses();
           }}
           onNote={contextMenu.location ? (() => {
             setSelectedNoteAnchor({
@@ -4831,6 +5089,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             setContextMenu(null);
           }) : undefined}
           onTranslate={() => {
+            closeGlosses();
             setTranslation({
               x: contextMenu.anchorRect.right,
               y: contextMenu.anchorRect.top,
@@ -4839,6 +5098,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               sentenceContext: selectionSentenceContextOf(contextMenu),
               cfi: contextMenu.location || undefined,
               weaveQuote: contextMenu.weaveQuote,
+              weaveReplacements: contextMenu.weaveReplacements,
+              aiSurface: contextMenu.aiSurface,
+              aiAbout: contextMenu.aiAbout,
+              footnote: contextMenu.footnote,
             });
             setContextMenu(null);
           }}
@@ -5014,11 +5277,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             : undefined}
           config={learningCardConfig}
           readerRect={readerRect}
-          getTextRect={getReaderPageRect}
+          viewRef={viewRef}
           stackIndex={index}
           elevated={card.id === topLearningCardId}
           folded={Boolean(card.folded) && !isNarrow}
-          onLoadingChange={(loading) => setLearningCardLoading(card.id, loading)}
+          onLoadingChange={(loading, chip) => setLearningCardLoading(card.id, loading, chip)}
           onLookupWord={(event) => lookupWordInPanel(event, card.interaction)}
           onSelectText={(event) => openPanelSelectionMenu(event, card.interaction)}
           onClose={() => closeLearningCard(card.id)}
@@ -5060,7 +5323,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       <Presence>{customAction && bookId && (
         <Suspense fallback={null}>
           <ExplainPopover
-            key={`${customAction.interaction.location}:${customAction.action.name}`}
+            key={`${glossSequence}:${customAction.interaction.location}:${customAction.action.name}`}
             x={customAction.interaction.anchorRect.right}
             y={customAction.interaction.anchorRect.top}
             text={customAction.interaction.text}
@@ -5075,6 +5338,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             customAction={customAction.action}
             onClose={() => setCustomAction(null)}
             weaveQuote={customAction.interaction.weaveQuote}
+            weaveReplacements={customAction.interaction.weaveReplacements}
+            aiSurface={customAction.interaction.aiSurface}
+            aiAbout={customAction.interaction.aiAbout}
+            footnote={customAction.interaction.footnote}
             onAskFollowUp={(payload) => {
               handOffToAi(payload);
               openAiChat();
@@ -5085,6 +5352,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
 
       <Presence>{translation && (
         <TranslationPopover
+          key={glossSequence}
           x={translation.x}
           y={translation.y}
           text={translation.text}
@@ -5099,6 +5367,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           cfi={translation.cfi}
           onClose={() => setTranslation(null)}
           weaveQuote={translation.weaveQuote}
+          weaveReplacements={translation.weaveReplacements}
+          aiSurface={translation.aiSurface}
+          aiAbout={translation.aiAbout}
+          footnote={translation.footnote}
           onAskFollowUp={(payload) => {
             handOffToAi(payload);
             openAiChat();
@@ -5126,6 +5398,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       )}</Presence>
 
       <Presence>{readerToast && <Toast>{readerToast}</Toast>}</Presence>
+      <PeerProgressNotice peer={peerProgress.peer} onJump={peerProgress.jump} onStay={peerProgress.stay} />
       <ReaderDiagnosticsPanel
         open={diagnosticsPanelOpen}
         onClose={() => setDiagnosticsPanelOpen(false)}
@@ -5135,6 +5408,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       <div data-sheet-host ref={setSheetHost} />
       </SheetHostContext.Provider>
     </div>
+    </PanelSelectionContext.Provider>
     </ReaderMarkStoreContext.Provider>
   );
 }
@@ -5575,7 +5849,7 @@ const ReaderAiPanelSlot = memo(function ReaderAiPanelSlot({
   currentScopeStartIndex?: number;
   currentScopeEndIndex?: number;
   currentScopeAmbiguous?: boolean;
-  getViewportText: () => string | undefined;
+  getViewportText: () => ChatViewport | undefined;
   getSelectionQuote: () => ComposerQuote | undefined;
   context?: ComposerQuote;
   initialChatId?: string;
@@ -5655,6 +5929,10 @@ const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
   xrayInteraction,
   getCurrentLocation,
   onClearXray,
+  onOpenGraph,
+  onCloseGraph,
+  onGraphScope,
+  graphPick,
   onNavigateSource,
   onNavigateCurrent,
 }: {
@@ -5674,6 +5952,10 @@ const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
   xrayInteraction: ReaderInteraction | null;
   getCurrentLocation: () => string | null;
   onClearXray: () => void;
+  onOpenGraph: (personId: string, wholeBook: boolean) => void;
+  onCloseGraph: () => void;
+  onGraphScope: (wholeBook: boolean) => void;
+  graphPick: { name: string } | null;
   onNavigateSource: (source: AnchorTarget) => Promise<boolean>;
   onNavigateCurrent: (location: string) => Promise<boolean>;
 }) {
@@ -5700,9 +5982,12 @@ const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
         bookId,
         interaction: xrayInteraction,
         getCurrentLocation,
-        currentChapter: currentChapterTitle ?? undefined,
         progress,
         onClear: onClearXray,
+        onOpenGraph,
+        onCloseGraph,
+        onGraphScope,
+        turnTo: graphPick,
         // Only a jump that actually landed hands the screen back — a
         // failed one would close the panel and leave the reader looking
         // at the same page with nothing to say why.

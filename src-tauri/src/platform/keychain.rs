@@ -18,10 +18,11 @@ use crate::credential_sync::StoreError;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub const SERVICE: &str = "com.klaragraff.lantern.sync";
 
-/// Whether this platform has iCloud Keychain at all. Elsewhere the sync
-/// worker is not started.
+/// Whether this build may use iCloud Keychain. Elsewhere the sync worker never
+/// reaches for it: other platforms have none, and a test build that is an app
+/// of its own must not touch the released app's items.
 pub fn on_this_platform() -> bool {
-    cfg!(target_vendor = "apple")
+    cfg!(target_vendor = "apple") && !super::paths::is_separate_app()
 }
 
 /// The store this build has, if any.

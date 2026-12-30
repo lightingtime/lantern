@@ -38,6 +38,7 @@ import {
   type ReaderTheme,
 } from "./reader-settings";
 import { getReaderCjkFontOptions } from "./reader-cjk-font-options";
+import { useCustomFonts } from "./custom-fonts";
 import {
   AUTO_LINE_SPACING_THUMB,
   isAutoLineSpacing,
@@ -277,6 +278,7 @@ function ReaderSettings({
   measureTextRect,
 }: ReaderSettingsProps) {
   const { t } = useTranslation();
+  const customFonts = useCustomFonts(open && capabilities.supportsReflowSettings);
   const isNarrow = useIsNarrow();
   const popoverRef = useRef<HTMLDivElement>(null);
   const textRectRef = useRef<PlacementRect | null>(null);
@@ -683,9 +685,10 @@ function ReaderSettings({
         <div className="mt-3 flex flex-col gap-1">
           <span className="text-caption text-text-muted">{t("readerSettings.fontCjk")}</span>
           <Select
+            triggerLabel={t("readerSettings.fontCjk")}
             value={settings.cjkFont}
             onChange={(v) => update({ cjkFont: v })}
-            options={getReaderCjkFontOptions(t)}
+            options={getReaderCjkFontOptions(t, settings.cjkFont, customFonts)}
           />
         </div>
       </div>

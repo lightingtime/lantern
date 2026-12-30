@@ -89,7 +89,7 @@ async function loadUseFoliateViewHelpers() {
             export const emit = async () => {};
             export const listen = async () => () => {};
             export const getCurrentWebviewWindow = () => ({ label: "main" });
-            export const arch = () => "aarch64";
+            export const arch = () => "aarch64"; export const version = () => "26.1";
             export const platform = () => "macos";
             export const ArrowRight = noop;
             export const autoUpdate = noop;
@@ -406,6 +406,8 @@ function buildScrollSnapHarnessHtml(): string {
     URL.createObjectURL(new Blob([makeChapterHtml('Chapter 1', 28)], { type: 'text/html' })),
     URL.createObjectURL(new Blob([makeChapterHtml('Chapter 2', 26)], { type: 'text/html' })),
     URL.createObjectURL(new Blob([makeChapterHtml('Chapter 3 Long', 140)], { type: 'text/html' })),
+    URL.createObjectURL(new Blob([makeChapterHtml('Chapter 4 One page', 1)], { type: 'text/html' })),
+    URL.createObjectURL(new Blob([makeChapterHtml('Chapter 5', 12)], { type: 'text/html' })),
   ];
 
   const paginator = document.createElement('foliate-paginator');
@@ -539,6 +541,8 @@ function buildScrollSnapHarnessHtml(): string {
       const sr = window.__getShadow(paginator);
       const container = sr.getElementById('container');
       const curIndex = paginator.getContents()[0]?.index ?? -1;
+      this.touch('touchstart');
+      this.touch('touchend');
       container.scrollLeft = 0;
       container.dispatchEvent(new Event('scroll'));
       container.dispatchEvent(new Event('scrollend'));
@@ -548,6 +552,36 @@ function buildScrollSnapHarnessHtml(): string {
       }
       await waitFrames(6);
       return this.inspect();
+    },
+    touch(type) {
+      const touch = { identifier: 1, screenX: 100, screenY: 400, clientX: 100, clientY: 400 };
+      const event = new Event(type);
+      event.changedTouches = [touch];
+      event.touches = type === 'touchstart' ? [touch] : [];
+      paginator.dispatchEvent(event);
+    },
+    // One swipe over a chapter's edge, on iPhone's own scroller: it glides on
+    // after the next chapter is placed and puts the old chapter's offset into it.
+    async crossWithGlide(from, dir) {
+      const container = window.__getShadow(paginator).getElementById('container');
+      await paginator.goTo({ index: from, anchor: () => dir > 0 ? 1 : 0 });
+      await waitFrames(4);
+      const oldOffset = dir > 0 ? (paginator.pages - 1) * paginator.size : 0;
+      const relocated = relocates.length;
+      this.touch('touchstart');
+      container.scrollLeft = oldOffset;
+      container.dispatchEvent(new Event('scroll'));
+      this.touch('touchend');
+      const deadline = performance.now() + 5000;
+      while (relocates.length === relocated && performance.now() < deadline) await waitMs(5);
+      const held = getComputedStyle(container).overflowX;
+      for (let i = 0; i < 6; i++) {
+        container.scrollLeft = oldOffset;
+        await waitMs(30);
+      }
+      container.dispatchEvent(new Event('scrollend'));
+      await waitMs(500);
+      return { held, relocated: relocates.slice(relocated).map(r => r.index), state: this.inspect() };
     },
     async testBookStartClamp() {
       await paginator.goTo({ index: 0, anchor: () => 0 });
@@ -577,6 +611,73 @@ function buildScrollSnapHarnessHtml(): string {
       await waitFrames(2);
       const after = this.inspect();
       return { during, after };
+    },
+    // Crosses from section 1 to section 2 and returns as soon as it is placed;
+    // 'during' runs once while the chapter is being swapped.
+    async crossTo2(during) {
+      const container = window.__getShadow(paginator).getElementById('container');
+      await paginator.goTo({ index: 1, anchor: () => 1 });
+      await waitFrames(4);
+      const relocated = relocates.length;
+      if (during) paginator.addEventListener('load', during, { once: true });
+      this.touch('touchstart');
+      this.touch('touchend');
+      container.scrollLeft = (paginator.pages - 1) * paginator.size;
+      const deadline = performance.now() + 5000;
+      while (relocates.length === relocated && performance.now() < deadline) await waitMs(5);
+      return container;
+    },
+    async swipeStartedDuringSwap() {
+      const container = await this.crossTo2(() => this.touch('touchstart'));
+      await waitMs(60);
+      container.scrollLeft = 2 * paginator.size;
+      await waitMs(60);
+      this.touch('touchend');
+      await waitMs(500);
+      return this.inspect();
+    },
+    async swipeStartedDuringEdgeTap() {
+      const container = window.__getShadow(paginator).getElementById('container');
+      await paginator.goTo({ index: 1, anchor: () => 1 });
+      await waitFrames(4);
+      const turn = paginator.next();
+      await waitMs(60);
+      this.touch('touchstart');
+      await turn;
+      container.scrollLeft = 2 * paginator.size;
+      await waitMs(60);
+      this.touch('touchend');
+      await waitMs(500);
+      return this.inspect();
+    },
+    async edgeTapThenGlide() {
+      const container = window.__getShadow(paginator).getElementById('container');
+      await paginator.goTo({ index: 1, anchor: () => 0 });
+      await waitFrames(4);
+      const turn = paginator.prev();
+      const deadline = performance.now() + 5000;
+      while (relocates.at(-1).index !== 0 && performance.now() < deadline) await waitMs(5);
+      container.scrollLeft = 0;
+      await turn;
+      await waitMs(500);
+      return this.inspect();
+    },
+    async rotateAfterCrossing() {
+      await this.crossTo2();
+      await waitMs(60);
+      paginator.style.width = '320px';
+      paginator.style.height = '393px';
+      await waitMs(1500);
+      const rotated = this.inspect();
+      paginator.style.width = '';
+      paginator.style.height = '';
+      await waitMs(500);
+      return rotated;
+    },
+    async lastChapter() {
+      await paginator.goTo({ index: 4, anchor: () => 1 });
+      await waitFrames(6);
+      return this.inspect();
     },
     async jumpToLongChapter() {
       const t0 = performance.now();
@@ -755,9 +856,41 @@ test("headless Chromium: native CSS scroll-snap activates cleanly, enforces Rang
     assert.equal(longCh.state.sectionIndex, 2);
     assert.ok(longCh.state.pages >= 20, `expected long chapter >= 20 pages, got ${longCh.state.pages}`);
     assert.equal(longCh.state.slotCount, longCh.state.pages);
-    assert.equal(longCh.state.lastSlotSnap, "0", "last chapter has no next chapter so trailing slot must not snap");
+    assert.equal(longCh.state.lastSlotSnap, "1", "a next chapter follows so trailing slot must snap");
 
-    // 9. Automatic fallback on unsupported turn-style="curl", and seamless re-activation on "slide".
+    const lastCh = await cdp.eval<SnapState>(`window.__SNAP_TEST__.lastChapter()`);
+    assert.equal(lastCh.lastSlotSnap, "0", "last chapter has no next chapter so trailing slot must not snap");
+
+    // 9. The system scroller gliding on into the new chapter: one swipe is one
+    // chapter, it lands on the page next to the edge, and only that is saved.
+    for (const [from, dir] of [[0, 1], [1, 1], [2, 1], [3, 1], [4, -1], [3, -1], [2, -1], [1, -1]]) {
+      const crossed = await cdp.eval<{ held: string; relocated: number[]; state: SnapState }>(
+        `window.__SNAP_TEST__.crossWithGlide(${from}, ${dir})`,
+      );
+      const label = `from section ${from}, direction ${dir}`;
+      assert.equal(crossed.held, "hidden", `native scrolling is off while the chapter changes: ${label}`);
+      assert.deepEqual(crossed.relocated, [from + dir], label);
+      assert.equal(crossed.state.sectionIndex, from + dir, label);
+      assert.equal(crossed.state.page, dir > 0 ? 1 : crossed.state.pages - 2, label);
+      assert.equal(crossed.state.overflowX, "auto", `native scrolling is back on: ${label}`);
+    }
+
+    // 10. A finger that comes down while the chapter is swapped turns its page.
+    const second = await cdp.eval<SnapState>(`window.__SNAP_TEST__.swipeStartedDuringSwap()`);
+    assert.deepEqual([second.sectionIndex, second.page], [2, 2]);
+    const afterTap = await cdp.eval<SnapState>(`window.__SNAP_TEST__.swipeStartedDuringEdgeTap()`);
+    assert.deepEqual([afterTap.sectionIndex, afterTap.page], [2, 2]);
+
+    // 11. The glide reaching a chapter opened by an edge tap is undone too.
+    const tapped = await cdp.eval<SnapState>(`window.__SNAP_TEST__.edgeTapThenGlide()`);
+    assert.deepEqual([tapped.sectionIndex, tapped.page], [0, tapped.pages - 2]);
+
+    // 12. Resizing (rotation) right after a crossing keeps the page it landed on.
+    const rotated = await cdp.eval<SnapState>(`window.__SNAP_TEST__.rotateAfterCrossing()`);
+    assert.ok(rotated.size < 330, `rotated width, got ${rotated.size}`);
+    assert.deepEqual([rotated.sectionIndex, rotated.page, rotated.scrollLeft], [2, 1, rotated.size]);
+
+    // 13. Automatic fallback on unsupported turn-style="curl", and seamless re-activation on "slide".
     const curlFallback = await cdp.eval<SnapState>(`window.__SNAP_TEST__.setTurnStyle('curl')`);
     assert.equal(curlFallback.activeAttr, false);
     assert.equal(curlFallback.hasTrack, false);

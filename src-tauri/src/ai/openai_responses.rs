@@ -212,7 +212,7 @@ pub async fn stream_chat<R: Runtime>(
         let bytes = tokio::time::timeout(crate::ai::STREAM_IDLE_TIMEOUT, response.bytes())
             .await
             .map_err(|_| AppError::Ai("AI_STREAM_IDLE_TIMEOUT".to_string()))?
-            .map_err(|error| AppError::Ai(format!("AI_STREAM_INTERRUPTED: {error}")))?;
+            .map_err(crate::ai::stream_interrupted)?;
         let payload: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
             AppError::Ai("AI_STREAM_PROTOCOL_ERROR: invalid JSON response".to_string())
         })?;
@@ -227,7 +227,7 @@ pub async fn stream_chat<R: Runtime>(
         .await
         .map_err(|_| AppError::Ai("AI_STREAM_IDLE_TIMEOUT".to_string()))?
     {
-        let chunk = chunk.map_err(|e| AppError::Ai(format!("AI_STREAM_INTERRUPTED: {e}")))?;
+        let chunk = chunk.map_err(crate::ai::stream_interrupted)?;
         for data in decoder.push(&chunk)? {
             if process_data(app, event_name, &data, &emitted, &usage, &mut state)? {
                 return Ok(());
@@ -251,8 +251,19 @@ struct ResponseStreamState {
 }
 
 fn response_output(payload: &serde_json::Value) -> AppResult<(String, bool)> {
-    if payload["status"].as_str() != Some("completed") {
-        return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string()));
+    if payload["incomplete_details"]["reason"].as_str() == Some("content_filter") {
+        return Err(crate::ai::content_refused());
+    }
+    match payload["status"].as_str() {
+        Some("completed") => {}
+        Some("incomplete") => return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string())),
+        // Not an answer that broke off: a failure, or no response at all but
+        // some other JSON from a wrong address.
+        _ => {
+            return Err(AppError::Ai(
+                "AI_STREAM_PROTOCOL_ERROR: not a completed response".to_string(),
+            ))
+        }
     }
     let mut text = String::new();
     let mut has_tool_call = false;
@@ -408,6 +419,10 @@ fn process_data<R: Runtime>(
             ));
         }
         "response.incomplete" => {
+            if parsed["response"]["incomplete_details"]["reason"].as_str() == Some("content_filter")
+            {
+                return Err(crate::ai::content_refused());
+            }
             return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string()));
         }
         "response.completed" => {
@@ -801,6 +816,10 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("AI_RESPONSE_INCOMPLETE"));
+        for other in [r#"{"code":401,"msg":"log in"}"#, r#"{"status":"failed"}"#] {
+            let error = response_output(&serde_json::from_str(other).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("AI_STREAM_PROTOCOL_ERROR"));
+        }
     }
 
     #[test]

@@ -31,6 +31,9 @@ struct LatestJson {
 }
 
 pub async fn check(app: &AppHandle) -> AppResult<UpdateStatus> {
+    if super::test_build().is_some() {
+        return Ok(UpdateStatus::up_to_date());
+    }
     let client = crate::ai::http_client();
     let latest: LatestJson = client
         .get(LATEST_JSON_URL)

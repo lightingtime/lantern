@@ -147,3 +147,13 @@ test("a sentence that only repeats the selection is dropped", () => {
   assert.equal(payload.nextSentence, "Nobody answered from the dark.");
   assert.equal(payload.focusWord, undefined);
 });
+
+test("a footnote quote keeps the footnote's marker, also when it has none", () => {
+  const quoteOf = (footnote?: string) => composerQuoteFromHandoff(handoffFromInteraction({ ...interaction, footnote }, "context_menu"));
+  assert.equal(quoteOf("3").footnote, "3");
+  assert.equal(quoteOf("").footnote, "");
+  assert.equal("footnote" in quoteOf(), false);
+  // By way of a translation or an explanation of it.
+  const stashed = handoffFromStashedSelection({ text: "lantern", footnote: "3" }, "translation");
+  assert.equal(composerQuoteFromHandoff(stashed).footnote, "3");
+});

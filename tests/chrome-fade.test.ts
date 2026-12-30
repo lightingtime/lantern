@@ -33,3 +33,13 @@ test("turns after the bar has faded keep the same state object", () => {
   assert.equal(faded.faded, true);
   assert.equal(chromeFade(faded, "turn", false), faded);
 });
+
+test("a whole-window page curl fades the bar on its first turn", () => {
+  const faded = chromeFade(CHROME_SHOWN, "sheet", false);
+  assert.equal(faded.faded, true);
+  assert.equal(chromeFade(faded, "sheet", false), faded);
+  // A pointer on the bar still holds it up through the curl.
+  assert.deepEqual(chromeFade(CHROME_SHOWN, "sheet", true), CHROME_SHOWN);
+  // Waking it starts the count again.
+  assert.deepEqual(chromeFade(faded, "wake", false), CHROME_SHOWN);
+});

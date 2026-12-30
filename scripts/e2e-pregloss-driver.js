@@ -254,6 +254,20 @@
     return page.books.map((book) => ({ id: book.id, title: book.title, format: book.format }));
   };
 
+  /**
+   * Turns pages, with the reader's own key, until `paragraph()` is on screen.
+   * A chapter of a text book starts a new page (#501), so a book opened for
+   * the first time shows its title alone, and the second chapter is further on.
+   */
+  async function turnToParagraph(paragraph, turns) {
+    for (let turn = 0; turn < turns; turn += 1) {
+      const left = paragraph()?.getClientRects()[0]?.left;
+      if (left !== undefined && left < innerWidth) return;
+      dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await sleep(1500);
+    }
+  }
+
   /** Opens the EPUB (`epub`) or the plain-text book (`text`), from the shelf. */
   steps.open = async (kind) => {
     const books = await steps.books();
@@ -271,6 +285,7 @@
         (view.renderer?.getContents?.() ?? []).some(({ doc }) => doc?.body?.textContent.includes("Usher"))), "the EPUB chapter", 90_000);
     } else {
       await waitFor(() => document.querySelector(".text-book-reader")?.textContent.includes("Usher"), "the text book", 90_000);
+      await turnToParagraph(() => document.querySelector(".text-book-reader :is(h2, h3) ~ p"), 3);
     }
     return { book, viewport: { width: innerWidth, height: innerHeight } };
   };
@@ -334,6 +349,26 @@
         .every((key) => checks[key].length === 0)
       && (checks.glossTwice ?? []).length === 0;
     return { glosses, checks };
+  };
+
+  /**
+   * The text book's second chapter: turns to it and runs the same gloss checks
+   * there, plus one gloss of that chapter's own on screen. A chapter is its own
+   * pregloss section, and only the first is on the book's first pages.
+   */
+  steps.waitForChapterTwo = async () => {
+    await steps.closeSentenceCard();
+    const heading = () => [...document.querySelectorAll(".text-book-reader :is(h2, h3)")]
+      .find((element) => element.textContent.trim() === "Chapter 2");
+    const paragraph = () => heading()?.parentElement.querySelector(":is(h2, h3) ~ p");
+    await turnToParagraph(paragraph, 8);
+    const own = () => glossElements("text").filter(({ element, frame }) =>
+      heading()?.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING && onScreen(pageRect(element, frame)));
+    await waitFor(() => own().length > 0, "a gloss of chapter 2 on screen", real ? 240_000 : 60_000);
+    const result = await steps.waitForGlosses({ kind: "text" });
+    result.checks.chapterTwo = own().length;
+    result.checks.pass &&= result.checks.chapterTwo > 0;
+    return result;
   };
 
   /** The first gloss on screen: its word, and where to tap it. */
@@ -696,6 +731,22 @@
     await pregloss(kind);
     await sentences(kind, came);
   };
+  /** The text book's second chapter, after everything on its first. */
+  const chapterTwo = async () => {
+    const result = {};
+    report.textChapterTwo = result;
+    try {
+      Object.assign(result, await steps.waitForChapterTwo());
+      await hold("text-chapter-2");
+      if (!result.checks.pass) throw new Error(`glosses: ${JSON.stringify(result.checks)}`);
+      result.status = "pass";
+    } catch (error) {
+      result.status = "fail";
+      result.page = steps.probe();
+      report.failures.push(`textChapterTwo: ${error?.message ?? error}`);
+      await hold("text-chapter-2-failed", 2000);
+    }
+  };
   /** After the reload into English: a pregloss card's footer on one line. */
   const english = async () => {
     const result = {};
@@ -740,6 +791,7 @@
       await log(real ? "START real" : "START");
       await book("epub");
       await book("text");
+      await chapterTwo();
       try {
         report.useEnglish = await steps.useEnglish();
         sessionStorage.setItem(CARRY, JSON.stringify(report));

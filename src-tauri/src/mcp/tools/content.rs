@@ -266,7 +266,7 @@ fn list_visible_sections(
                 .query_map(rusqlite::params![book_id, offset], section_from_row)
                 .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
         }
-        // `SectionPrefix` is only ever constructed by ai_xray, never passed
+        // `SectionPrefix` is only ever constructed for the reader's own screen, never passed
         // to this MCP tool, but the match must stay exhaustive. Mirror
         // `SpoilerCutoff::allows_complete_chunk`'s own conservative
         // section-level treatment of this variant: only sections strictly

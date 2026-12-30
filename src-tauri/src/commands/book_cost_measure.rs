@@ -442,8 +442,8 @@ async fn book_cost_measure() {
         .unwrap();
     // The stand-in answer names this book's people; another book retries it twice (tiny either way).
     let _ = aliases::ensure_person_aliases(&handle, &db, &secrets, BOOK).await;
-    // On the first discussion: the book's summaries.
-    summarize::generate_book_summaries(&handle, &db, &secrets, BOOK, "cost-summary", false, "auto")
+    // The book's summaries, for a reader who gets to its end.
+    summarize::generate_book_summaries(&handle, &db, &secrets, BOOK, "cost-summary", summarize::Run::Fill)
         .await
         .unwrap();
     // While reading: every chapter opened once.

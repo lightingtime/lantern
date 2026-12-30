@@ -290,11 +290,14 @@ fn read_vocab_words<'de, D: serde::Deserializer<'de>>(
     struct Word(VocabRow);
     impl<'de> Deserialize<'de> for Word {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            let raw = serde_json::Value::deserialize(d)?;
-            let complete = crate::sync::validation::complete_review(&raw);
+            // Let Serde skip unknown fields, including JSON numbers outside f64.
+            let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
             let mut row: VocabRow =
-                serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
-            if !complete && row.field_clocks.is_some() {
+                serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+            if row.field_clocks.is_some()
+                && !serde_json::from_str(raw.get())
+                    .is_ok_and(|v| crate::sync::validation::complete_review(&v))
+            {
                 row.field_clocks = Some(BTreeMap::new());
             }
             Ok(Word(row))
@@ -311,8 +314,8 @@ fn read_vocab_words<'de, D: serde::Deserializer<'de>>(
 fn read_vocab_clocks<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<VocabClocks>, D::Error> {
-    let raw = serde_json::Value::deserialize(d)?;
-    Ok(Some(serde_json::from_value(raw).unwrap_or_default()))
+    let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+    Ok(Some(serde_json::from_str(raw.get()).unwrap_or_default()))
 }
 
 fn omit_vocab_clocks(clocks: &Option<VocabClocks>) -> bool {

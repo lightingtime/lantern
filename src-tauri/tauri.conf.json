@@ -1,12 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Lantern",
-  "version": "4.2.2",
+  "version": "4.4.1",
   "identifier": "com.klaragraff.lantern",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1430",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "node scripts/tauri.mjs check-name && npm run build",
+    "beforeBundleCommand": "node scripts/tauri.mjs check-name",
     "frontendDist": "../dist"
   },
   "app": {

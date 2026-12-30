@@ -265,6 +265,181 @@ fn p9_repair_snapshot_replaces_existing_source_and_converges_in_both_orders() {
     }
 }
 
+/// Two split libraries wrote different editions at one source clock and
+/// each published a snapshot. Either order keeps both editions as
+/// recoverable alternatives and marks the source conflicting, like the event
+/// path (`merge::apply_book_source`); a newer source resolves it.
+#[test]
+fn equal_clock_snapshot_sources_keep_both_editions_in_any_order() {
+    use super::apply::dump_state_mode;
+
+    fn deliver(db: &mut Connection, event: &Event) {
+        let tx = db.transaction().unwrap();
+        merge::apply_event_mode(&tx, event, true).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let birth = ev(10, "dev-A", import("b1"));
+    let repair_v = crate::sync::compat::ReaderVersions::for_sync_repair(true).snapshot;
+    let publish = |device: &str, source: &Event| -> Snapshot {
+        let mut sender = open_db();
+        deliver(&mut sender, &birth);
+        deliver(&mut sender, source);
+        let snapshot = Snapshot {
+            v: repair_v,
+            writer_v: Some(repair_v),
+            state: dump_state_mode(&sender, true).unwrap(),
+            ..Snapshot::from_legacy_db(&sender, device).unwrap()
+        };
+        serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap()
+    };
+    let one = publish("dev-A", &source_event(20, "books/b1-one.epub", "11"));
+    let two = publish("dev-B", &source_event(20, "books/b1-two.epub", "22"));
+    let receive = |db: &mut Connection, snapshot: &Snapshot| {
+        let tx = db.transaction().unwrap();
+        let ApplyStart::Rows(mut rows) = snapshot
+            .begin_apply_mode(&tx, &snapshot.device, false, true)
+            .unwrap()
+        else {
+            panic!("expected a new snapshot")
+        };
+        assert!(rows.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+        rows.finish(&tx).unwrap();
+        tx.commit().unwrap();
+    };
+    let state = |db: &Connection| -> (String, Vec<String>) {
+        let quality = db
+            .query_row("SELECT source_quality FROM books WHERE id='b1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let alternatives = db
+            .prepare(
+                "SELECT alternative FROM _sync_repair_conflicts WHERE entity_id='b1' ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (quality, alternatives)
+    };
+    let mut seen = Vec::new();
+    for order in [[&one, &two], [&two, &one]] {
+        let mut db = open_db();
+        deliver(&mut db, &birth);
+        for snapshot in order {
+            receive(&mut db, snapshot);
+        }
+        let (quality, alternatives) = state(&db);
+        assert_eq!(quality, "conflicting");
+        assert_eq!(alternatives.len(), 2);
+        assert!(alternatives.iter().any(|a| a.contains("b1-one")));
+        assert!(alternatives.iter().any(|a| a.contains("b1-two")));
+        // Receiving either snapshot again changes nothing.
+        for snapshot in order {
+            let mut again = snapshot.clone();
+            again.id = ulid::Ulid::new().to_string();
+            receive(&mut db, &again);
+        }
+        assert_eq!(
+            state(&db),
+            ("conflicting".to_string(), alternatives.clone())
+        );
+        seen.push(alternatives);
+        deliver(&mut db, &source_event(30, "books/b1-three.epub", "33"));
+        assert_eq!(state(&db).0, "complete");
+        assert_eq!(source_path(&db), "books/b1-three.epub");
+    }
+    assert_eq!(seen[0], seen[1]);
+
+    // A same-clock edition the source rules refuse (another format) is left
+    // out on its own; the snapshot still lands.
+    let mut mobi = two.clone();
+    mobi.id = ulid::Ulid::new().to_string();
+    let book = mobi.state.books.get_mut("b1").unwrap();
+    book.file_path = "books/b1-two.mobi".into();
+    book.source_file_path = Some(book.file_path.clone());
+    book.format = "mobi".into();
+    book.source_format = Some("mobi".into());
+    book.render_format = Some("mobi".into());
+    let mut db = open_db();
+    deliver(&mut db, &birth);
+    receive(&mut db, &one);
+    receive(&mut db, &mobi);
+    assert_eq!(state(&db), ("complete".to_string(), Vec::new()));
+    assert_eq!(source_path(&db), "books/b1-one.epub");
+
+    // A same-clock copy without a hash (a peer that has not hashed the book
+    // yet) is skipped and changes nothing.
+    let mut unhashed = two.clone();
+    unhashed.id = ulid::Ulid::new().to_string();
+    unhashed.state.books.get_mut("b1").unwrap().source_sha256 = None;
+    receive(&mut db, &unhashed);
+    assert_eq!(state(&db), ("complete".to_string(), Vec::new()));
+    assert_eq!(source_path(&db), "books/b1-one.epub");
+}
+
+/// The usual snapshot case: both peers share the same file at the same
+/// source clock. Receiving the peer's snapshot, once or again, never marks a
+/// conflict or records an alternative.
+#[test]
+fn equal_clock_snapshot_of_the_same_file_changes_nothing() {
+    use super::apply::dump_state_mode;
+
+    fn deliver(db: &mut Connection, event: &Event) {
+        let tx = db.transaction().unwrap();
+        merge::apply_event_mode(&tx, event, true).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let birth = ev(10, "dev-A", import("b1"));
+    let source = source_event(20, "books/b1-one.epub", "11");
+    let repair_v = crate::sync::compat::ReaderVersions::for_sync_repair(true).snapshot;
+    let mut sender = open_db();
+    deliver(&mut sender, &birth);
+    deliver(&mut sender, &source);
+    let snapshot = Snapshot {
+        v: repair_v,
+        writer_v: Some(repair_v),
+        state: dump_state_mode(&sender, true).unwrap(),
+        ..Snapshot::from_legacy_db(&sender, "dev-A").unwrap()
+    };
+    let snapshot: Snapshot =
+        serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let mut db = open_db();
+    deliver(&mut db, &birth);
+    deliver(&mut db, &source);
+    let before = dump_state_mode(&db, true).unwrap();
+    for round in 0..2 {
+        let mut copy = snapshot.clone();
+        if round == 1 {
+            copy.id = ulid::Ulid::new().to_string();
+        }
+        let tx = db.transaction().unwrap();
+        let ApplyStart::Rows(mut rows) = copy.begin_apply_mode(&tx, "dev-A", false, true).unwrap()
+        else {
+            panic!("expected a new snapshot")
+        };
+        assert!(rows.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+        rows.finish(&tx).unwrap();
+        tx.commit().unwrap();
+        let quality: String = db
+            .query_row("SELECT source_quality FROM books WHERE id='b1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(quality, "complete");
+        let conflicts: i64 = db
+            .query_row("SELECT count(*) FROM _sync_repair_conflicts", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(conflicts, 0);
+        assert_eq!(dump_state_mode(&db, true).unwrap().books, before.books);
+    }
+}
+
 #[test]
 fn p11_repair_snapshot_applies_vocabulary_groups_and_rejects_partial_clocks() {
     let mut sender = open_db();
@@ -590,10 +765,14 @@ fn write_then_read_roundtrip() {
             updated_by_device: "dev-A".into(),
         },
     );
+    let notes = crate::sync::SYNC_REPAIR_ENABLED.then_some(super::rows::SectionWire {
+        v: 15,
+        min_reader: None,
+    });
     let snap = Snapshot {
         // Stamped on write with what the sections ask (`compat`), not this
-        // build's version: nothing here asks more than the baseline.
-        v: crate::sync::compat::SNAPSHOT_BASELINE,
+        // build's version: only repair notes ask more than the baseline.
+        v: notes.map_or(crate::sync::compat::SNAPSHOT_BASELINE, |section| section.v),
         device: "dev-A".into(),
         id: "01HYZX0000000000000000FFFF".into(),
         generated_at: 1_714_770_000_000,
@@ -602,7 +781,7 @@ fn write_then_read_roundtrip() {
         min_reader: None,
         // Stamped on write with this build's version.
         writer_v: Some(SNAPSHOT_SCHEMA_VERSION),
-        sections: Default::default(),
+        sections: notes.map(|req| ("notes".into(), req)).into_iter().collect(),
     };
     let path = tmp.path().join("logs/dev-A.snapshot.json");
     snap.write_atomic(&path).unwrap();
@@ -2831,7 +3010,9 @@ fn snapshot_equivalence_events_vs_snapshot_yields_same_state() {
     );
     assert_eq!(
         explanation.as_deref(),
-        Some("Meaning in this context\nto that place, in older English."),
+        // A repair reader takes displaced text only from an event that names it.
+        (!crate::sync::SYNC_REPAIR_ENABLED)
+            .then_some("Meaning in this context\nto that place, in older English."),
         "the displaced blob travels in the snapshot's own column"
     );
 }
@@ -4450,6 +4631,143 @@ mod p7 {
         }
     }
 
+    /// A snapshot whose kept rows name an origin with no known policy here
+    /// parks those rows and finishes, instead of failing whole on every tick;
+    /// the policy wakes them and they land (Keep) or stay out (Drop).
+    #[test]
+    fn snapshot_rows_with_unknown_policy_park_and_wake() {
+        let mut source = db();
+        deliver(&mut source, &policy(NotePolicy::Keep)).unwrap();
+        deliver(&mut source, &fallback()).unwrap();
+        let blank = Event {
+            v: 19,
+            ..ev(
+                30,
+                "dev-A",
+                EventBody::NotePreserve(NotePreservePayload {
+                    retained_from: "b".into(),
+                    value: PreservedValue::Blank("empty".into()),
+                    legacy_proof: false,
+                    updated_at: 30,
+                    updated_by_device: "dev-A".into(),
+                }),
+            )
+        };
+        deliver(&mut source, &blank).unwrap();
+        let mut s = compact(&source);
+        // The receiver has not seen the delete: no policy for `b` arrives.
+        s.state.tombstones.remove("book");
+        assert_eq!(s.state.notes["n"].retained_from.as_deref(), Some("b"));
+        assert!(s.state.blank_positions.contains_key("empty"));
+        for (choice, kept) in [(NotePolicy::Keep, true), (NotePolicy::Drop, false)] {
+            let mut c = open_db();
+            chunks(&mut c, &s, None);
+            chunks(&mut c, &s, None); // a re-read does not park twice
+            let parked = |c: &Connection| -> Vec<(String, String, bool, String)> {
+                let mut stmt = c
+                    .prepare(
+                        "SELECT note, book, ready, event_json FROM _parked_notes ORDER BY note",
+                    )
+                    .unwrap();
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            let rows = parked(&c);
+            assert_eq!(
+                rows.iter().map(|r| (&*r.0, &*r.1, r.2)).collect::<Vec<_>>(),
+                [("empty", "b", false), ("n", "b", false)]
+            );
+            assert!(dump_state_mode(&c, true).unwrap().notes.is_empty());
+            assert_eq!(
+                c.query_row(
+                    "SELECT last_snapshot_id FROM _replay_state WHERE peer_device='dev-A'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                s.id
+            );
+
+            deliver(&mut c, &ev(35, "dev-A", import("b"))).unwrap();
+            deliver(
+                &mut c,
+                &ev(36, "dev-A", EventBody::BookDelete { id: "b".into() }),
+            )
+            .unwrap();
+            deliver(&mut c, &policy(choice)).unwrap();
+            let rows = parked(&c);
+            assert!(rows.iter().all(|r| r.2), "the policy wakes every row");
+            // What replay's parked-note retry does for each ready row.
+            for (_, _, _, json) in rows {
+                let row: super::super::ParkedSnapshotEdit = serde_json::from_str(&json).unwrap();
+                let tx = c.transaction().unwrap();
+                crate::sync::merge::merge_edit(&tx, row.snapshot_edit).unwrap();
+                tx.commit().unwrap();
+            }
+            let state = dump_state_mode(&c, true).unwrap();
+            assert_eq!(
+                state.notes.get("n").map(|n| &*n.content),
+                kept.then_some("old")
+            );
+            assert_eq!(state.blank_positions.contains_key("empty"), kept);
+        }
+    }
+
+    /// Two edits of one note at the same millisecond by different devices
+    /// park as two rows: the clock's device is part of the parked ID.
+    #[test]
+    fn same_clock_edits_from_two_devices_both_park() {
+        let mut source = db();
+        deliver(&mut source, &policy(NotePolicy::Keep)).unwrap();
+        deliver(&mut source, &fallback()).unwrap();
+        let mut first = compact(&source);
+        first.state.tombstones.remove("book");
+        first.state.blank_positions.clear();
+        let mut second = first.clone();
+        second.id = ulid::Ulid::new().to_string();
+        let row = second.state.notes.get_mut("n").unwrap();
+        row.updated_by_device = "dev-Z".into();
+        row.content = "other".into();
+        let mut c = open_db();
+        chunks(&mut c, &first, None);
+        chunks(&mut c, &second, None);
+        let parked: Vec<(String, i64, String)> = c
+            .prepare("SELECT note, ts, event_json FROM _parked_notes ORDER BY event_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let ts = first.state.notes["n"].updated_at;
+        let mut devices = Vec::new();
+        let mut edits = Vec::new();
+        for (note, at, json) in parked {
+            assert_eq!((&*note, at), ("n", ts));
+            let row: super::super::ParkedSnapshotEdit = serde_json::from_str(&json).unwrap();
+            devices.push(row.snapshot_edit.updated_by_device.clone());
+            edits.push(row.snapshot_edit);
+        }
+        devices.sort();
+        assert_eq!(devices, ["dev-A", "dev-Z"]);
+        // Retried once the policy lands, the larger device wins the tie.
+        deliver(&mut c, &ev(35, "dev-A", import("b"))).unwrap();
+        deliver(
+            &mut c,
+            &ev(36, "dev-A", EventBody::BookDelete { id: "b".into() }),
+        )
+        .unwrap();
+        deliver(&mut c, &policy(NotePolicy::Keep)).unwrap();
+        for edit in edits {
+            let tx = c.transaction().unwrap();
+            crate::sync::merge::merge_edit(&tx, edit).unwrap();
+            tx.commit().unwrap();
+        }
+        let n = &dump_state_mode(&c, true).unwrap().notes["n"];
+        assert_eq!((&*n.content, &*n.updated_by_device), ("other", "dev-Z"));
+    }
+
     #[test]
     fn malformed_or_understamped_inputs_fail_before_writes() {
         let mut c = db();
@@ -4519,20 +4837,20 @@ fn p7_off_mode_omits_repair_state_and_keeps_legacy_delete_semantics() {
         INSERT INTO blank_positions VALUES ('blank','b',0,1,'migration');",
     )
     .unwrap();
-    apply_to(
-        &mut c,
-        &[ev(
-            20,
-            "dev-A",
-            EventBody::BookmarkAdd(BookmarkPayload {
-                id: "bmk".into(),
-                book_id: "b".into(),
-                cfi: "loc".into(),
-                label: Some("late".into()),
-            }),
-        )],
+    let late = ev(
+        20,
+        "dev-A",
+        EventBody::BookmarkAdd(BookmarkPayload {
+            id: "bmk".into(),
+            book_id: "b".into(),
+            cfi: "loc".into(),
+            label: Some("late".into()),
+        }),
     );
-    let s = dump_state(&c).unwrap();
+    let tx = c.transaction().unwrap();
+    merge::apply_event_mode(&tx, &late, false).unwrap();
+    tx.commit().unwrap();
+    let s = super::apply::dump_state_mode(&c, false).unwrap();
     assert!(s.notes.is_empty());
     assert!(s.blank_positions.is_empty());
     assert_eq!(s.tombstones["book"][0].note_policy, None);
@@ -4575,7 +4893,10 @@ mod p11 {
 
     fn legacy(ts: i64) -> Snapshot {
         let mut s = Snapshot::from_events("dev-C", &[ev(1, "dev-A", import("b1")), add()]).unwrap();
+        // As a build before repair wrote it, whichever way the switch is set.
+        s.v = 14;
         let r = s.state.vocab_words.get_mut("v1").unwrap();
+        r.field_clocks = None;
         r.updated_at = ts;
         r.updated_by_device = "dev-C".into();
         r.review_count = 3;
@@ -5059,6 +5380,15 @@ mod p11 {
             s.write_import_atomic(&peer, "dev-D").unwrap();
             let saved: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&peer).unwrap()).unwrap();
+            if crate::sync::SYNC_REPAIR_ENABLED {
+                // Broken clocks stay refused after the relay.
+                assert_eq!(saved["writer_v"], 15);
+                assert_eq!(
+                    accepts(&Snapshot::read_from(&peer).unwrap(), true),
+                    accepts(&upgraded, true)
+                );
+                continue;
+            }
             assert_eq!(saved["writer_v"], 14);
             assert!(saved["state"]["vocab_words"]["v1"]
                 .get("field_clocks")
@@ -5284,8 +5614,12 @@ mod p11 {
             .get_mut("v1")
             .unwrap()
             .context_explanation = Some("keep".into());
-        old.write_atomic(&dir.path().join("shared/logs/dev-C.snapshot.json"))
-            .unwrap();
+        // The bytes a legacy build left, not what this build would stamp.
+        std::fs::write(
+            dir.path().join("shared/logs/dev-C.snapshot.json"),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
         engine.tick(&db).unwrap();
         assert_eq!(queued(), 0);
         let r = &snapshot(&db.reader()).state.vocab_words["v1"];

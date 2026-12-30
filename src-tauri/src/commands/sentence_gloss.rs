@@ -29,8 +29,8 @@ use crate::ai::grounding::source::{extract_source_text, resolve_readable_source,
 use crate::commands::ai::learner::LearnerSettings;
 use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss::{
-    chunk_section, chunks_in_window, in_variant, mostly_latin, variant_hash, PreglossChunk,
-    CHUNK_TOKEN_BUDGET,
+    chunk_section, chunks_in_window, in_variant, mostly_latin, variant_hash, CallFailures, Filled,
+    PreglossChunk, CHUNK_TOKEN_BUDGET,
 };
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -45,8 +45,10 @@ pub const JOB_ID: &str = "sentence_gloss";
 pub const PROMPT_VERSION: i64 = 1;
 /// The `pregloss_feedback.sense` sentence verdicts are stored under.
 pub const FEEDBACK_SENSE: &str = "sentence";
-const MAX_OUTPUT_TOKENS: u32 = 4_000;
-const MAX_TRANSLATION_CHARS: usize = 300;
+/// Room for a passage dense with hard words: at 4,000 some answers were cut off,
+/// and a cut answer is thrown away and paid for again at the next opening.
+const MAX_OUTPUT_TOKENS: u32 = 8_000;
+pub(crate) const MAX_TRANSLATION_CHARS: usize = 300;
 /// How far one "这句我懂" (up) or one translated unglossed sentence (down)
 /// moves the threshold, in CEFR steps: three taps make a whole level.
 const THRESHOLD_STEP: f64 = 0.34;
@@ -204,7 +206,7 @@ pub fn prompt(sentences: &[String]) -> Vec<ChatMessage> {
 /// What besides the chunk's text changes the answer: only the language the
 /// explanation is written in. `None` for Chinese, the rows every cache
 /// written before this existed holds.
-fn cache_variant(learner: &LearnerSettings) -> Option<&'static str> {
+pub(crate) fn cache_variant(learner: &LearnerSettings) -> Option<&'static str> {
     learner.explains_in_english().then_some("en")
 }
 
@@ -271,7 +273,6 @@ struct RawItem {
 
 #[derive(Deserialize)]
 struct RawEnvelope {
-    #[serde(default)]
     items: Vec<RawItem>,
 }
 
@@ -307,21 +308,20 @@ fn has_han(text: &str) -> bool {
 /// longer than any sentence needs. A repeated number keeps the first.
 #[cfg(test)]
 pub fn parse_items(response: &str, sentences: &[String]) -> Vec<SentenceItem> {
-    parse_items_for(response, sentences, false)
+    parse_items_for(response, sentences, false).unwrap_or_default()
 }
 
 /// As [`parse_items`], for explanations asked in English when `english`:
-/// then the text must be English rather than Chinese.
+/// then the text must be English rather than Chinese. `None` for a reply that
+/// is no answer at all, as against one that found no hard sentence.
 pub(crate) fn parse_items_for(
     response: &str,
     sentences: &[String],
     english: bool,
-) -> Vec<SentenceItem> {
-    let Ok(envelope) = serde_json::from_str::<RawEnvelope>(strip_code_fence(response)) else {
-        return Vec::new();
-    };
+) -> Option<Vec<SentenceItem>> {
+    let envelope = serde_json::from_str::<RawEnvelope>(strip_code_fence(response)).ok()?;
     let mut seen = HashSet::new();
-    envelope
+    let items = envelope
         .items
         .into_iter()
         .filter_map(|raw| {
@@ -354,7 +354,8 @@ pub(crate) fn parse_items_for(
             };
             seen.insert(n).then_some(item)
         })
-        .collect()
+        .collect();
+    Some(items)
 }
 
 fn cached(
@@ -388,7 +389,7 @@ fn store(
            (book_id, section_index, chunk_hash, prompt_version, chunk_char_start, items_json, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(book_id, section_index, chunk_hash, prompt_version)
-         DO UPDATE SET items_json = ?6, chunk_char_start = ?5, created_at = ?7",
+         DO UPDATE SET items_json = ?6, chunk_char_start = ?5, created_at = ?7, from_sync = 0",
         params![
             book_id,
             section_index,
@@ -403,7 +404,7 @@ fn store(
 }
 
 /// Calls `complete` for every chunk not cached yet and caches what comes
-/// back. A failed call is not cached, so a network hiccup is retried on the
+/// back. A failed call or an unreadable reply is not cached, so a network hiccup is retried on the
 /// next open. A successful answer is cached even when it picked nothing: a
 /// chapter of plain sentences is a real answer, and asking again would
 /// spend the same tokens for the same nothing.
@@ -436,7 +437,10 @@ where
         }
         match complete(prompt_for(&sentences, &learner)).await {
             Ok(text) => {
-                let items = parse_items_for(&text, &sentences, english);
+                let Some(items) = parse_items_for(&text, &sentences, english) else {
+                    log::warn!("sentence_gloss: unreadable reply for {book_id}#{section_index}");
+                    continue;
+                };
                 let conn = db
                     .conn
                     .lock()
@@ -588,30 +592,46 @@ pub async fn sentence_gloss_section<R: Runtime>(
         from_char,
         to_char,
     );
-    fill_chunks(&app, &db, &secrets, &book_id, section_index, &chunks).await?;
+    if count_answers(&db, &book_id, section_index, &chunks)?.0 > 0 {
+        crate::sync::ai_notes::lookup::look_first(&app, &db, &book_id).await;
+    }
+    let calls = CallFailures::default();
+    fill_chunks(
+        &app,
+        &db,
+        &secrets,
+        &calls,
+        &book_id,
+        section_index,
+        &chunks,
+    )
+    .await?;
     visible_for(&db, &book_id, section_index)
 }
 
 /// Generates and caches whatever these chunks of one section are missing.
-/// `false` when the section is not in this job's language and nothing was
+/// `fits` is false when the section is not in this job's language and nothing was
 /// asked. Shared by the command and the whole-book run
 /// (`commands::shelf_auto_status`); the caller checks the switch.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fill_chunks<R: Runtime>(
     app: &AppHandle<R>,
     db: &Db,
     secrets: &Secrets,
+    calls: &CallFailures,
     book_id: &str,
     section_index: i64,
     chunks: &[PreglossChunk],
-) -> AppResult<bool> {
+) -> AppResult<Filled> {
     if !mostly_latin(chunks) {
-        return Ok(false);
+        return Ok(Filled::default());
     }
     let (db_ref, secrets_ref) = (db, secrets);
     ensure_chunks(db_ref, book_id, section_index, chunks, |messages| {
         let app = app.clone();
         async move {
-            crate::ai::router::complete_with_failover_cached(
+            calls.check()?;
+            let answer = crate::ai::router::complete_with_failover_cached(
                 &app,
                 db_ref,
                 secrets_ref,
@@ -631,11 +651,38 @@ pub(crate) async fn fill_chunks<R: Runtime>(
                 None,
             )
             .await
-            .map(|completion| completion.text)
+            .map(|completion| completion.text);
+            calls.keep(answer)
         }
     })
     .await?;
-    Ok(true)
+    Ok(calls.section_done())
+}
+
+/// How many of these chunks have no answer yet, and how many have one, as the
+/// reader's settings stand now. `(0, 0)` for a section `fill_chunks` skips.
+pub(crate) fn count_answers(
+    db: &Db,
+    book_id: &str,
+    section_index: i64,
+    chunks: &[PreglossChunk],
+) -> AppResult<(i64, i64)> {
+    if !mostly_latin(chunks) {
+        return Ok((0, 0));
+    }
+    let learner = LearnerSettings::load(db);
+    let variant = cache_variant(&learner);
+    let conn = db.reader();
+    let (mut missing, mut answered) = (0, 0);
+    for chunk in chunks {
+        let hash = variant_hash(&chunk.hash, variant);
+        if cached(&conn, book_id, section_index, &hash)?.is_some() {
+            answered += 1;
+        } else if !split_sentences(&chunk.text).is_empty() {
+            missing += 1;
+        }
+    }
+    Ok((missing, answered))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -696,7 +743,7 @@ fn record_feedback(db: &Db, sync: &SyncWriter, input: &SentenceFeedbackInput) ->
 /// "这句我懂" on a sentence translation, or a hand translation of a sentence
 /// nothing translated. Pins that sentence for every book on every device and
 /// moves the threshold. Never touches the declared level.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sentence_gloss_feedback(
     input: SentenceFeedbackInput,
     db: State<'_, Db>,
@@ -985,8 +1032,12 @@ mod tests {
         let sentences = vec!["Had she known, she would never have come.".to_string()];
         let english = r#"{"items":[{"n":1,"level":"C1","reason":"syntax","translation":"If she had known, she would not have come."}]}"#;
         let chinese = r#"{"items":[{"n":1,"level":"C1","reason":"syntax","translation":"她要是早知道，就绝不会来。"}]}"#;
-        assert_eq!(parse_items_for(english, &sentences, true).len(), 1);
-        assert!(parse_items_for(chinese, &sentences, true).is_empty());
-        assert!(parse_items_for(english, &sentences, false).is_empty());
+        assert_eq!(parse_items_for(english, &sentences, true).unwrap().len(), 1);
+        assert!(parse_items_for(chinese, &sentences, true)
+            .unwrap()
+            .is_empty());
+        assert!(parse_items_for(english, &sentences, false)
+            .unwrap()
+            .is_empty());
     }
 }

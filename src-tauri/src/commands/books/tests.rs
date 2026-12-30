@@ -1222,6 +1222,7 @@ fn test_list_books_returns_format() {
                 conversion_version: row.get::<_, Option<i32>>(11)?.unwrap_or(0),
                 preparation_state: row.get(19)?,
                 preparation_error: row.get(20)?,
+                language: None,
                 genre: row.get(12)?,
                 pages: row.get(13)?,
                 status: row.get(14)?,
@@ -1396,6 +1397,29 @@ fn test_update_metadata_nonexistent_book() {
 }
 
 #[test]
+fn a_book_is_listed_with_its_language() {
+    let (_dir, db) = setup();
+    insert_book(&db, "b1", "epub");
+    let conn = db.conn.lock().unwrap();
+    let read = || {
+        conn.query_row(
+            &format!(
+                "SELECT {} FROM books WHERE id = 'b1'",
+                super::query::BOOK_COLUMNS
+            ),
+            [],
+            |row| super::query::row_to_book(row, None),
+        )
+        .unwrap()
+        .language
+    };
+    assert_eq!(read(), None);
+    conn.execute("UPDATE books SET language = 'zh-CN' WHERE id = 'b1'", [])
+        .unwrap();
+    assert_eq!(read().as_deref(), Some("zh-CN"));
+}
+
+#[test]
 fn test_get_book_returns_format() {
     let (_dir, db) = setup();
     insert_book(&db, "b1", "pdf");
@@ -1410,7 +1434,7 @@ fn test_get_book_returns_format() {
             format: row.get(6)?, source_format: row.get(7)?, render_format: row.get(8)?,
             source_file_path: row.get(9)?, source_sha256: row.get(10)?, conversion_version: row.get::<_, Option<i32>>(11)?.unwrap_or(0),
             preparation_state: row.get(19)?, preparation_error: row.get(20)?,
-            genre: row.get(12)?, pages: row.get(13)?, status: row.get(14)?, progress: row.get(15)?, current_cfi: row.get(16)?,
+            language: None, genre: row.get(12)?, pages: row.get(13)?, status: row.get(14)?, progress: row.get(15)?, current_cfi: row.get(16)?,
             created_at: row.get(17)?, updated_at: row.get(18)?, available: true, file_missing: false, has_cover: false, cover_thumb: None, cover_data: None,
         }),
     ).unwrap();
@@ -1446,10 +1470,11 @@ fn converted_book(id: &str, state: &str) -> Book {
         source_format: Some("mobi".into()),
         render_format: Some("epub".into()),
         source_file_path: Some(format!("books/{id}.azw3")),
-        source_sha256: Some("hash".into()),
+        source_sha256: Some("ab".repeat(32)),
         conversion_version: super::CONVERSION_VERSION,
         preparation_state: state.into(),
         preparation_error: None,
+        language: None,
         genre: None,
         pages: None,
         status: "reading".into(),
@@ -1465,16 +1490,44 @@ fn converted_book(id: &str, state: &str) -> Book {
     }
 }
 
+/// Store `book` and write its converted EPUB where this build looks for it.
+fn store_with_artifact(db: &Db, book: &Book) -> std::path::PathBuf {
+    use super::convert_prepare::{converted_document_path, edition_path};
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO books
+             (id, title, author, file_path, format, source_format, render_format,
+              source_file_path, source_sha256, conversion_version, preparation_state,
+              status, progress, created_at, updated_at)
+             VALUES (?1, 'B', 'A', ?2, 'mobi', 'mobi', 'epub', ?2, ?3, ?4, ?5,
+                     'reading', 0, 1, 1)",
+            params![
+                book.id,
+                book.file_path,
+                book.source_sha256,
+                book.conversion_version,
+                book.preparation_state
+            ],
+        )
+        .unwrap();
+    let local_dir = db.local_data_dir().unwrap();
+    let artifact = if crate::sync::SYNC_REPAIR_ENABLED {
+        edition_path(&local_dir, book).unwrap()
+    } else {
+        converted_document_path(&local_dir, &book.id)
+    };
+    std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+    std::fs::write(&artifact, b"PK\x03\x04epub").unwrap();
+    artifact
+}
+
 #[test]
 fn resolve_paths_redirects_ready_converted_book_to_local_artifact() {
     let (_dir, db) = setup();
-    // Write the local converted artifact where the machine would place it.
-    let local_dir = db.local_data_dir().unwrap();
-    let artifact = super::convert_prepare::converted_document_path(&local_dir, "cv1");
-    std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
-    std::fs::write(&artifact, b"PK\x03\x04epub").unwrap();
-
     let mut book = converted_book("cv1", "ready");
+    let artifact = store_with_artifact(&db, &book);
     super::query::resolve_book_paths(&mut book, &db, None).unwrap();
 
     assert_eq!(book.file_path, artifact.to_string_lossy());
@@ -1519,21 +1572,8 @@ fn resolve_paths_repends_ready_converted_book_with_missing_artifact() {
     let (_dir, db) = setup();
     // DB row says ready, but no artifact exists on disk (cache cleared or a
     // CONVERSION_VERSION bump moved the expected path).
-    {
-        let conn = db.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO books
-             (id, title, author, file_path, format, source_format, render_format,
-              source_file_path, source_sha256, conversion_version, preparation_state,
-              status, progress, created_at, updated_at)
-             VALUES ('cv3', 'B', 'A', 'books/cv3.azw3', 'mobi', 'mobi', 'epub',
-                     'books/cv3.azw3', 'hash', ?1, 'ready', 'reading', 0, 1, 1)",
-            params![super::CONVERSION_VERSION],
-        )
-        .unwrap();
-    }
-
     let mut book = converted_book("cv3", "ready");
+    std::fs::remove_file(store_with_artifact(&db, &book)).unwrap();
     super::query::resolve_book_paths(&mut book, &db, None).unwrap();
 
     // Reported and persisted state both self-heal to pending; the reader is
@@ -1553,14 +1593,10 @@ fn resolve_paths_repends_ready_converted_book_with_missing_artifact() {
 #[test]
 fn resolve_paths_does_not_redirect_before_ready() {
     let (_dir, db) = setup();
-    let local_dir = db.local_data_dir().unwrap();
-    let artifact = super::convert_prepare::converted_document_path(&local_dir, "cv2");
-    std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
-    std::fs::write(&artifact, b"PK\x03\x04epub").unwrap();
-
     // Still preparing: reader must not point at the artifact yet; it resolves
     // to the (source) blob path instead.
     let mut book = converted_book("cv2", "preparing");
+    let artifact = store_with_artifact(&db, &book);
     super::query::resolve_book_paths(&mut book, &db, None).unwrap();
     assert_ne!(book.file_path, artifact.to_string_lossy());
     assert!(book.file_path.ends_with("cv2.azw3"));
@@ -1573,24 +1609,27 @@ fn resolve_paths_redirects_pdf_to_latest_verified_ocr_asset() {
     let source = dir.path().join("books/pdf-ocr.pdf");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::write(&source, b"source").unwrap();
+    let source_hash = source_sha256(&source).unwrap();
+    let relative = crate::commands::ocr::assets::expected_relative_path("pdf-ocr", "asset-1");
+    std::fs::write(dir.path().join(&relative), b"data").unwrap();
+    let asset_hash = source_sha256(&dir.path().join(&relative)).unwrap();
     {
         let conn = db.conn.lock().unwrap();
         conn.execute(
             "UPDATE books SET source_format = 'pdf', source_file_path = file_path,
-                 source_sha256 = 'source-hash' WHERE id = 'pdf-ocr'",
-            [],
+                 source_sha256 = ?1 WHERE id = 'pdf-ocr'",
+            [&source_hash],
         )
         .unwrap();
-        let relative = crate::commands::ocr::assets::expected_relative_path("pdf-ocr", "asset-1");
         crate::commands::ocr::assets::insert_asset(
             &conn,
             crate::commands::ocr::assets::NewBookAsset {
                 id: "asset-1",
                 book_id: "pdf-ocr",
                 relative_path: &relative,
-                content_sha256: "asset-hash",
+                content_sha256: &asset_hash,
                 byte_size: 4,
-                source_sha256: "source-hash",
+                source_sha256: &source_hash,
                 pipeline_version: Some("test"),
                 language_profile: "chi_sim+eng",
                 quality_profile: "fast",
@@ -1611,7 +1650,6 @@ fn resolve_paths_redirects_pdf_to_latest_verified_ocr_asset() {
             3,
         )
         .unwrap();
-        std::fs::write(dir.path().join(&relative), b"data").unwrap();
     }
 
     let mut book = super::query::query_book(&db, "pdf-ocr").unwrap();
@@ -2196,7 +2234,7 @@ fn bookmark_with_text_survives_book_delete_as_a_detached_note() {
         .unwrap();
     }
 
-    let sync = SyncWriter::new("dev-A".into());
+    let sync = SyncWriter::new("dev-A".into()).without_repair();
     sync.set_should_queue(true);
     do_delete_book_with_note_policy("b1", true, &db, &sync).unwrap();
 
@@ -2241,7 +2279,7 @@ fn bookmark_with_text_survives_book_delete_as_a_detached_note() {
     assert_eq!(
         events.iter().filter(|(kind, _)| kind == "book.delete").count(),
         1,
-        "repair gate is off, so deletion keeps the legacy book.delete event"
+        "without repair, deletion keeps the legacy book.delete event"
     );
     let published: Vec<&serde_json::Value> = events
         .iter()
@@ -2268,6 +2306,71 @@ fn bookmark_with_text_survives_book_delete_as_a_detached_note() {
     };
     crate::sync::validation::validate_event(&event, "dev-A")
         .expect("a peer must accept the note this delete publishes");
+}
+
+#[test]
+fn repair_keeps_a_bookmark_with_text_and_tells_peers_why() {
+    use crate::sync::events::{Event, NotePolicy, PreservedValue};
+    let (_dir, db) = setup();
+    insert_book(&db, "b1", "epub");
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO notes
+             (id, book_id, anchor_kind, scope, location, content, content_format,
+              created_at, updated_at, updated_by_device)
+             VALUES ('note-place', 'b1', 'position', 'book', 'epubcfi(/6/4!/2)',
+                     '  a thought worth keeping  ', 'plain_text', 5, 5, 'dev-A')",
+            [],
+        )
+        .unwrap();
+    let sync = SyncWriter::new("dev-A".into()).with_repair();
+    sync.set_should_queue(true);
+    do_delete_book_with_note_policy("b1", true, &db, &sync).unwrap();
+
+    let stored: (Option<String>, String, String, Option<String>, String) = db
+        .reader()
+        .query_row(
+            "SELECT book_id, anchor_kind, scope, location, content FROM notes
+             WHERE id = 'note-place' AND retained_from = 'b1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    let text = "  a thought worth keeping  ";
+    assert_eq!(
+        stored,
+        (None, "selection".into(), "detached".into(), None, text.into())
+    );
+
+    let bodies: Vec<EventBody> = queued_events(&db)
+        .into_iter()
+        .map(|(kind, payload)| {
+            serde_json::from_value(serde_json::json!({"type": kind, "payload": payload})).unwrap()
+        })
+        .collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(matches!(
+        &bodies[0],
+        EventBody::BookDeletePolicy { id, note_policy: NotePolicy::Keep } if id == "b1"
+    ));
+    assert!(matches!(&bodies[1], EventBody::NotePreserve(kept)
+        if kept.retained_from == "b1"
+            && matches!(&kept.value, PreservedValue::Note(n)
+                if n.anchor_kind == "selection" && n.content == text)));
+    for body in bodies {
+        let event = Event {
+            id: ulid::Ulid::new().to_string(),
+            ts: crate::time::now_ms(),
+            device: "dev-A".into(),
+            v: 19,
+            body,
+            extra: serde_json::Map::new(),
+        };
+        crate::sync::validation::validate_event_mode(&event, "dev-A", true)
+            .expect("a repair peer must accept what this delete publishes");
+    }
 }
 
 /// The other half of the product decision: a kept place with nothing written on
@@ -2329,7 +2432,7 @@ fn passage_note_is_detached_exactly_as_before() {
         .unwrap();
     }
 
-    let sync = SyncWriter::new("dev-A".into());
+    let sync = SyncWriter::new("dev-A".into()).without_repair();
     sync.set_should_queue(true);
     do_delete_book_with_note_policy("b1", true, &db, &sync).unwrap();
 
@@ -2436,6 +2539,26 @@ fn delete_book_removes_all_ocr_revisions_but_keeps_other_books_assets() {
     assert!(!dir.path().join(first).exists());
     assert!(!dir.path().join(second).exists());
     assert!(dir.path().join(other).exists());
+}
+
+/// The whole of a deletion: the record is written and the lock let go before
+/// the notes files are looked at, and only this book's go.
+#[test]
+fn delete_book_removes_the_notes_files_every_device_wrote() {
+    let (dir, db) = setup();
+    insert_book(&db, "b1", "epub");
+    insert_book(&db, "b2", "epub");
+    let device = |n: u8| uuid::Uuid::from_bytes([n; 16]);
+    let rels = ["b1", "b1", "b2"].map(String::from);
+    let rels: Vec<String> = rels.iter().zip(1..).map(|(book, n)| format!("ai-notes/{book}.{}.json.gz", device(n))).collect();
+    fs::create_dir_all(dir.path().join("ai-notes")).unwrap();
+    for rel in &rels {
+        fs::write(dir.path().join(rel), "x").unwrap();
+    }
+    let sync = SyncWriter::new("dev-A".into());
+    let removed = do_delete_book_with_note_policy("b1", false, &db, &sync).unwrap();
+    assert!(removed.contains(&rels[0]) && removed.contains(&rels[1]) && !removed.contains(&rels[2]));
+    assert_eq!(fs::read_dir(dir.path().join("ai-notes")).unwrap().count(), 1);
 }
 
 #[test]
@@ -2640,7 +2763,7 @@ fn delete_book_command_persists_book_and_chat_tombstones() {
 fn queued_events(db: &Db) -> Vec<(String, serde_json::Value)> {
     let conn = db.reader();
     let mut statement = conn
-        .prepare("SELECT body_json FROM _pending_publish ORDER BY created_at, id")
+        .prepare("SELECT body_json FROM _pending_publish ORDER BY created_at, rowid")
         .unwrap();
     let rows: Vec<String> = statement
         .query_map([], |row| row.get(0))
@@ -3562,4 +3685,351 @@ fn progress_is_released_before_background_compaction() {
     let engine = crate::sync::replay::ReplayEngine::new(dir.path().into(), "dev-A".into(), log);
     assert_eq!(engine.tick(&db).unwrap().outbox_flushed, 1);
     assert!(queued_events(&db).is_empty());
+}
+
+#[test]
+fn repair_mode_keeps_conflicting_source_identity_unavailable() {
+    let (_dir, db) = setup();
+    insert_book(&db, "source-conflict", "epub");
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE books SET source_quality='conflicting' WHERE id='source-conflict'",
+            [],
+        )
+        .unwrap();
+
+    let probe = super::query::probe_with_cache(
+        &db,
+        "source-conflict",
+        None,
+        super::query::Probe::Read,
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(!probe.available);
+    assert_eq!(probe.status, "missing");
+
+    let mut book = super::query::query_book(&db, "source-conflict").unwrap();
+    super::query::resolve_paths_with_cache(&mut book, &db, None, false).unwrap();
+    assert!(book.file_path.ends_with("books/test.epub"));
+}
+
+#[test]
+fn delivered_pdf_rejects_old_ocr_and_wrong_bytes_then_uses_matching_ocr() {
+    use crate::ai::grounding::source::{readable_with_cache, BookSource};
+    use crate::commands::ocr::assets;
+    let (dir, db) = setup();
+    let id = "delivered";
+    insert_book(&db, id, "pdf");
+    let path = dir.path().join("books/new.pdf");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let add_asset = |asset_id: &str, source_hash: &str| {
+        let relative = assets::expected_relative_path(id, asset_id);
+        let asset_path = dir.path().join(&relative);
+        fs::write(&asset_path, b"data").unwrap();
+        let hash = source_sha256(&asset_path).unwrap();
+        let conn = db.conn.lock().unwrap();
+        assets::insert_asset(
+            &conn,
+            assets::NewBookAsset {
+                id: asset_id,
+                book_id: id,
+                relative_path: &relative,
+                content_sha256: &hash,
+                byte_size: 4,
+                source_sha256: source_hash,
+                pipeline_version: Some("test"),
+                language_profile: "eng",
+                quality_profile: "fast",
+                page_count: 1,
+                supersedes_asset_id: None,
+                created_at: 2,
+                updated_at: 2,
+                updated_by_device: "a",
+            },
+        )
+        .unwrap();
+        assets::set_local_state(&conn, asset_id, "available_verified", Some(3), None, 3).unwrap();
+        asset_path
+    };
+    let old = "ab".repeat(32);
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE books SET source_quality='complete',source_sha256=?1,
+         file_path='books/old.pdf',source_file_path='books/old.pdf'",
+            [&old],
+        )
+        .unwrap();
+    add_asset("old", &old);
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE books SET source_quality='provisional',source_sha256=NULL,
+         file_path='books/new.pdf',source_file_path='books/new.pdf'",
+            [],
+        )
+        .unwrap();
+    let probe = || query::probe_with_cache(&db, id, None, query::Probe::Read, None, true).unwrap();
+    let reader = || {
+        let mut book = query_book(&db, id).unwrap();
+        query::resolve_paths_with_cache(&mut book, &db, None, true).unwrap();
+        book
+    };
+    assert!(!probe().available);
+    fs::write(&path, b"new").unwrap();
+    let hash = source_sha256(&path).unwrap();
+    assert!(!reader().available);
+    assert!(
+        query::probe_with_cache(&db, id, None, query::Probe::Read, None, false)
+            .unwrap()
+            .available
+    );
+    assert_eq!(query_book(&db, id).unwrap().source_sha256, None);
+    crate::commands::books::source_hash_backfill::apply_authority(&db, id, b"new");
+    assert!(probe().available);
+    assert_eq!(Path::new(&reader().file_path), path);
+    fs::write(&path, b"bad").unwrap();
+    assert!(!probe().available);
+    assert!(!reader().available);
+    assert_eq!(
+        query_book(&db, id).unwrap().source_sha256.as_ref(),
+        Some(&hash)
+    );
+    assert!(matches!(
+        readable_with_cache(&db, id, true).unwrap(),
+        BookSource::Unsupported { .. }
+    ));
+    let matching = add_asset("matching", &hash);
+    assert!(probe().available);
+    assert_eq!(Path::new(&reader().file_path), matching);
+    let BookSource::Ready(source) = readable_with_cache(&db, id, true).unwrap() else {
+        panic!("verified OCR was unavailable");
+    };
+    assert_eq!(source.path, matching);
+    db.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE books SET source_quality='conflicting'", [])
+        .unwrap();
+    assert!(!probe().available);
+    assert!(!reader().available);
+    assert!(matches!(
+        readable_with_cache(&db, id, true).unwrap(),
+        BookSource::Unsupported { .. }
+    ));
+}
+
+fn verified_pdf_fixture() -> (TempDir, Db, PathBuf, PathBuf) {
+    use crate::commands::ocr::assets;
+    let (dir, db) = setup();
+    let id = "edition";
+    insert_book(&db, id, "pdf");
+    let path = dir.path().join("books/original.pdf");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"%PDF-1.4 old edition").unwrap();
+    let hash = source_sha256(&path).unwrap();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE books SET file_path='books/original.pdf',source_file_path='books/original.pdf',
+         source_sha256=?1, source_quality='complete' WHERE id='edition'",
+            [&hash],
+        )
+        .unwrap();
+    let asset_id = "ocr";
+    let asset = {
+        let relative = assets::expected_relative_path(id, asset_id);
+        let asset_path = dir.path().join(&relative);
+        fs::write(&asset_path, b"data").unwrap();
+        let content_hash = source_sha256(&asset_path).unwrap();
+        let conn = db.conn.lock().unwrap();
+        assets::insert_asset(
+            &conn,
+            assets::NewBookAsset {
+                id: asset_id,
+                book_id: id,
+                relative_path: &relative,
+                content_sha256: &content_hash,
+                byte_size: 4,
+                source_sha256: &hash,
+                pipeline_version: Some("test"),
+                language_profile: "eng",
+                quality_profile: "fast",
+                page_count: 1,
+                supersedes_asset_id: None,
+                created_at: 2,
+                updated_at: 2,
+                updated_by_device: "a",
+            },
+        )
+        .unwrap();
+        assets::set_local_state(&conn, asset_id, "available_verified", Some(3), None, 3).unwrap();
+        asset_path
+    };
+    (dir, db, path, asset)
+}
+
+fn keyed_pdf(db: &Db) -> Book {
+    let mut book = query_book(db, "edition").unwrap();
+    query::resolve_paths_with_cache(&mut book, db, None, true).unwrap();
+    book
+}
+
+#[test]
+fn edition_provisional_first_delivery_needs_independent_evidence() {
+    use crate::sync::merge::book_source::{self, Evidence};
+    let (dir, db, original, asset) = verified_pdf_fixture();
+    assert_eq!(Path::new(&keyed_pdf(&db).file_path), asset);
+    let mut seen = book_source::load(&db.reader(), "edition").unwrap().unwrap();
+    seen.clock.updated_at += 1;
+    let target = "books/new-12345678.pdf";
+    {
+        let mut conn = db.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        assert!(book_source::apply(&tx, "edition", &seen.clock, Evidence::Path(target)).unwrap());
+        tx.commit().unwrap();
+    }
+    let path = dir.path().join(target);
+    let probe =
+        || query::probe_with_cache(&db, "edition", None, query::Probe::Read, None, true).unwrap();
+    let correct = dir.path().join("authoritative.pdf");
+    fs::write(&correct, b"%PDF-1.4 new edition").unwrap();
+    for copy in [&original, &correct] {
+        fs::copy(copy, &path).unwrap();
+        assert!(!source_hash_backfill::repair_one(&db, "edition").unwrap());
+        assert!(!probe().available);
+        assert_eq!(probe().status, "missing");
+        assert!(!keyed_pdf(&db).available);
+        use crate::ai::grounding::source::{readable_with_cache, BookSource};
+        assert!(matches!(
+            readable_with_cache(&db, "edition", true).unwrap(),
+            BookSource::Unsupported { .. }
+        ));
+        let waiting = book_source::load(&db.reader(), "edition").unwrap().unwrap();
+        assert_eq!(waiting.quality, "provisional");
+        assert!(waiting.source.source_sha256.is_none());
+    }
+    fs::copy(&original, &path).unwrap();
+    source_hash_backfill::apply_authority(&db, "edition", b"%PDF-1.4 new edition");
+    assert!(!probe().available);
+    assert!(!keyed_pdf(&db).available);
+    fs::copy(correct, &path).unwrap();
+    assert!(probe().available);
+    assert_eq!(Path::new(&keyed_pdf(&db).file_path), path);
+}
+
+#[test]
+fn edition_same_size_ocr_replacement_requires_verified_original() {
+    let (_dir, db, original, asset) = verified_pdf_fixture();
+    let probe =
+        || query::probe_with_cache(&db, "edition", None, query::Probe::Read, None, true).unwrap();
+    assert_eq!(Path::new(&keyed_pdf(&db).file_path), asset);
+    fs::write(&asset, b"fake").unwrap();
+    assert_eq!(Path::new(&keyed_pdf(&db).file_path), original);
+    assert!(probe().available);
+    fs::write(&original, b"%PDF-1.4 bad edition").unwrap();
+    assert!(!probe().available);
+    assert!(!keyed_pdf(&db).available);
+}
+
+#[test]
+fn watched_legacy_pdf_accepts_only_matching_intervening_probe() {
+    use crate::commands::remote_sync::{drive_db, watched_delivery};
+    for tamper in [false, true] {
+        let root = TempDir::new().unwrap();
+        let db = drive_db(root.path());
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(LocalDir(root.path().into()));
+        app.manage(query::RepairMode);
+        insert_book(&db, "pdf", "pdf");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET file_path='books/test.pdf'", [])
+            .unwrap();
+        let other = db.clone();
+        let phases = watched_delivery(app.handle(), "pdf", "books/test.pdf", move |path| {
+            fs::write(&path, b"good").unwrap();
+            assert!(
+                query::probe_with_cache(&other, "pdf", None, query::Probe::Stat, None, true)
+                    .unwrap()
+                    .available
+            );
+            if tamper {
+                fs::write(path, b"evil").unwrap();
+            }
+        });
+        assert_eq!(
+            phases,
+            ["downloading", if tamper { "failed" } else { "ready" }]
+        );
+    }
+}
+
+#[test]
+fn watched_delivery_rejects_wrong_pdf_stale_path_and_missing_row() {
+    use crate::commands::remote_sync::{drive_db, watched_delivery};
+    let root = TempDir::new().unwrap();
+    let db = drive_db(root.path());
+    let app = tauri::test::mock_app();
+    app.manage(db.clone());
+    app.manage(LocalDir(root.path().into()));
+    app.manage(query::RepairMode);
+    insert_book(&db, "pdf", "pdf");
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE books SET file_path='books/test.pdf',source_file_path='books/test.pdf',
+         source_quality='complete',source_sha256=?1",
+            [format!("{:x}", Sha256::digest(b"good"))],
+        )
+        .unwrap();
+    let deliver = |bytes: &'static [u8]| {
+        watched_delivery(app.handle(), "pdf", "books/test.pdf", move |path| {
+            fs::write(path, bytes).unwrap()
+        })
+    };
+    assert_eq!(deliver(b"evil"), ["downloading", "failed"]);
+    let probe = query::probe_with_cache(&db, "pdf", None, query::Probe::Read, None, true).unwrap();
+    assert_eq!(probe.status, "missing");
+    assert_eq!(deliver(b"good"), ["downloading", "ready"]);
+    let changed = db.clone();
+    assert_eq!(
+        watched_delivery(app.handle(), "pdf", "books/test.pdf", move |path| {
+            fs::write(path, b"good").unwrap();
+            changed
+                .conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE books SET file_path='books/new.pdf'", [])
+                .unwrap();
+        }),
+        ["downloading", "failed"]
+    );
+    db.conn
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM books", [])
+        .unwrap();
+    assert_eq!(deliver(b"good"), ["downloading", "failed"]);
+}
+
+#[test]
+fn mismatched_pdf_ends_availability_polling() {
+    let (_dir, db, source, asset) = verified_pdf_fixture();
+    fs::remove_file(asset).unwrap();
+    fs::write(source, b"wrong").unwrap();
+    let result =
+        query::probe_with_cache(&db, "edition", None, query::Probe::Stat, None, true).unwrap();
+    assert!(!result.available);
+    assert_eq!(result.status, "missing");
 }

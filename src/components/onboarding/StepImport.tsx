@@ -126,7 +126,8 @@ export default function StepImport({
           {!importing && <span className="text-caption text-text-muted">{bookFormatList(platform.hasFormatConvert)}</span>}
           {importing && importSlow && (
             <span className="max-w-[280px] text-caption leading-4 text-text-muted">
-              {t("home.importingSlow")} {t("onboarding.step2.importSlowNonBlocking")}
+              <span className="block">{t("home.importingSlow")}</span>
+              <span className="block">{t("onboarding.step2.importSlowNonBlocking")}</span>
             </span>
           )}
         </button>

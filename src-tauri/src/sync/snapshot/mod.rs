@@ -25,13 +25,16 @@
 mod apply;
 pub use apply::{ApplyStart, ChunkBudget, ReaderView, SnapshotApply};
 mod compact;
+mod publish;
 mod rows;
 
 pub(crate) use apply::dump_state;
+pub(in crate::sync) use apply::ParkedSnapshotEdit;
 pub use compact::{
     compact_own_log, make_room_for_append, should_compact, upload_pause, UploadPause,
     MAX_APPEND_BATCH_BYTES, MAX_APPEND_BATCH_EVENTS,
 };
+pub use publish::publish_requested_snapshot;
 pub use rows::*;
 
 /// Compaction is triggered when the log crosses any of these

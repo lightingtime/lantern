@@ -91,10 +91,12 @@ export default function Toast({ children, icon, className = "", variant = "row" 
     // that is the notch or the Dynamic Island, which sits in front of the page
     // and would otherwise swallow the top half of the toast; in a window with
     // no inset the term is zero and this is plain `top-5`.
+    // The native settings bar on iOS draws over the page, so there the toast
+    // starts under it; its clearance is zero whenever that bar is not up.
     <div
       role="status"
       aria-live="polite"
-      className={`fixed top-[calc(var(--spacing-safe-top)+1.25rem)] left-1/2 z-(--layer-toast) max-w-[calc(100vw-2rem)] -translate-x-1/2 ${closing ? "pointer-events-none" : ""} ${className}`}
+      className={`fixed top-[max(calc(var(--spacing-safe-top)+1.25rem),calc(var(--native-settings-topbar-clearance,0px)+0.5rem))] left-1/2 z-(--layer-toast) max-w-[calc(100vw-2rem)] -translate-x-1/2 ${closing ? "pointer-events-none" : ""} ${className}`}
     >
       {body}
     </div>

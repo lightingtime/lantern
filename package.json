@@ -1,7 +1,7 @@
 {
   "name": "lantern",
   "private": true,
-  "version": "4.2.2",
+  "version": "4.4.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -19,8 +19,8 @@
     "smoke:ci": "node scripts/smoke-ci.mjs",
     "patrol": "node scripts/patrol.mjs",
     "preview": "vite preview",
-    "tauri": "tauri",
-    "package": "tauri build",
+    "tauri": "node scripts/tauri.mjs",
+    "package": "node scripts/tauri.mjs build",
     "lint": "eslint src/ harness/ && node scripts/check-ci-paths.mjs && node scripts/check-type-scale.mjs && node scripts/check-settings-selection.mjs && node scripts/check-color-scheme.mjs && node scripts/check-platform-cfg.mjs && node scripts/check-workflow-concurrency.mjs && node scripts/check-headless-browser.mjs && node scripts/check-design.mjs"
   },
   "dependencies": {
@@ -37,7 +37,9 @@
     "@tauri-apps/plugin-os": "2.4.0",
     "@tauri-apps/plugin-process": "2.4.0",
     "@tauri-apps/plugin-updater": "2.14.1",
+    "@use-gesture/react": "^10.3.1",
     "approx-string-match": "^2.0.0",
+    "d3-force": "^3.0.1",
     "i18next": "^26.7.2",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
@@ -51,6 +53,7 @@
     "@eslint/js": "^10.0.1",
     "@tailwindcss/vite": "^4.2.1",
     "@tauri-apps/cli": "2.13.0",
+    "@types/d3-force": "^3.0.10",
     "@types/node": "^22.20.5",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",

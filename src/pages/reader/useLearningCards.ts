@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { readerMenuRows } from "../../components/reader-bindings";
 import type { ReaderInteraction } from "../../components/reader-interaction";
 import type { CardDesignConfigV1 } from "../../components/learning-card";
+import { cardsForLookup, type CardChip } from "./answer-fold";
 import { readerMenuAction } from "./menu-actions";
 import { supportsNativeTextShare } from "../../services/native-ios-chrome";
 
@@ -16,6 +17,7 @@ export interface OpenLearningCard {
   folded?: boolean;
   /** Its answer is still being written. */
   loading?: boolean;
+  chip?: CardChip;
 }
 
 interface LearningCardsOptions {
@@ -59,12 +61,13 @@ export function useLearningCards({
     // than by reordering them — moving a card's node would drop the pointer
     // capture that a drag starting on that same click depends on.
     const id = `${interaction.kind}:${interaction.location}:${interaction.text}`;
-    setLearningCards((current) => (
-      current.some((card) => card.id === id)
+    setLearningCards((cards) => {
+      const current = cardsForLookup(cards, id);
+      return current.some((card) => card.id === id)
         // Asking again for a card the ear holds brings it back.
         ? current.map((card) => (card.id === id && card.folded ? { ...card, folded: false } : card))
-        : [...current, { id, interaction }].slice(-MAX_LEARNING_CARDS)
-    ));
+        : [...current, { id, interaction }].slice(-MAX_LEARNING_CARDS);
+    });
     setTopLearningCardId(id);
   }, [learningCardConfig, onToast, t]);
 
@@ -91,10 +94,10 @@ export function useLearningCards({
     setTopLearningCardId(folded[folded.length - 1].id);
   }, []);
 
-  const setLearningCardLoading = useCallback((id: string, loading: boolean) => {
+  const setLearningCardLoading = useCallback((id: string, loading: boolean, chip?: CardChip) => {
     setLearningCards((current) => (
-      current.some((card) => card.id === id && Boolean(card.loading) !== loading)
-        ? current.map((card) => (card.id === id ? { ...card, loading } : card))
+      current.some((card) => card.id === id && (Boolean(card.loading) !== loading || card.chip !== chip))
+        ? current.map((card) => (card.id === id ? { ...card, loading, chip } : card))
         : current
     ));
   }, []);

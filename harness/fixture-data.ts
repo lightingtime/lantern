@@ -695,9 +695,10 @@ export const SETTINGS: Record<string, string> = {
   ai_vector_retrieval: "false",
   reading_mode: "paginated",
   // This device has had its reading-mode default settled already (App.tsx
-  // writes it once, a few seconds after startup). Without it every harness
+  // writes each marker once, seconds after startup). Without them every harness
   // load writes it again, inside the perf probes' open window (perf budgets).
   reading_mode_default_v1: "1",
+  reading_mode_default_v2: "1",
   font_family: "Bookerly",
   font_size: "18",
   line_height: "1.6",
@@ -753,6 +754,8 @@ export function resolveSettings(): Record<string, string> {
   const bgModel = params.get("bgmodel");
   if (bgModel === "none") delete settings.ai_background_profile_id;
   else if (bgModel) settings.ai_background_profile_id = "profile-1";
+  // `?askbook=demo` or `failing` (see `invoke-fixtures.ts`): 问整本书 turned on.
+  if (["demo", "failing"].includes(params.get("askbook") ?? "")) settings.ai_vector_retrieval = "true";
   // `?aimodels=demo` (see `invoke-fixtures.ts`): Terra for discussions, Luna
   // for lookups and the background work.
   if (params.get("aimodels") === "demo") {

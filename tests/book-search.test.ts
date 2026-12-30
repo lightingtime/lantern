@@ -7,6 +7,8 @@ import {
   filterGroupsByScope,
   isSearchableQuery,
   normalizeExcerpt,
+  searchHitPosition,
+  stepSearchHit,
   type SearchChapterGroup,
 } from "../src/pages/reader/book-search.ts";
 import type { CfiModule } from "../src/pages/reader/book-search.ts";
@@ -118,4 +120,31 @@ test("highlight search collapses each hit and highlight only once per endpoint",
   const misses = [{ label: "One", hits: [hit(40), hit(50)] }];
   assert.deepEqual(filterGroupsByScope(misses, "highlights", locations, counted), []);
   assert.equal(collapses, 2 * (locations.length + misses[0].hits.length));
+});
+
+const stepGroups: SearchChapterGroup[] = [
+  { label: "I", hits: [{ cfi: "a", excerpt: { pre: "", match: "x", post: "" } }, { cfi: "b", excerpt: { pre: "", match: "x", post: "" } }] },
+  { label: "II", hits: [{ cfi: "c", excerpt: { pre: "", match: "x", post: "" } }] },
+];
+
+test("next and previous walk hits in reading order across chapters and wrap", () => {
+  assert.equal(stepSearchHit(stepGroups, "a", 1), "b");
+  assert.equal(stepSearchHit(stepGroups, "b", 1), "c");
+  assert.equal(stepSearchHit(stepGroups, "c", 1), "a");
+  assert.equal(stepSearchHit(stepGroups, "a", -1), "c");
+  assert.equal(stepSearchHit(stepGroups, "c", -1), "b");
+});
+
+test("with no current hit, or one the scope hid, next starts at the first and previous at the last", () => {
+  assert.equal(stepSearchHit(stepGroups, null, 1), "a");
+  assert.equal(stepSearchHit(stepGroups, null, -1), "c");
+  assert.equal(stepSearchHit(stepGroups, "gone", 1), "a");
+  assert.equal(stepSearchHit([], null, 1), null);
+});
+
+test("the position counts hits across chapters, 0 when the current hit is not shown", () => {
+  assert.equal(searchHitPosition(stepGroups, "c"), 3);
+  assert.equal(searchHitPosition(stepGroups, "a"), 1);
+  assert.equal(searchHitPosition(stepGroups, "gone"), 0);
+  assert.equal(searchHitPosition(stepGroups, null), 0);
 });

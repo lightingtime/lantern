@@ -5,10 +5,6 @@
 //   [1] PassthroughTabHostView -> LanternTabBarController.view (child VC)
 //   [2] PassthroughOverlayView (N3/N4/N5/N8/N9 overlay container slots)
 //
-// Zero-file-conflict extensibility: discovers optional N2–N9 `ChromeOverlayModule`
-// classes at runtime via `NSClassFromString` so subsequent M2 tasks only add a
-// single `.swift` file each without touching N1 files.
-//
 // WKWebView scrollView pinch & touch coexistence inspired by `readium/swift-toolkit`
 // (https://github.com/readium/swift-toolkit, BSD-3-Clause).
 
@@ -68,19 +64,22 @@ public struct NativeChromeInspectionSnapshot: Encodable {
 
 @MainActor
 public final class NativeChromeCoordinator: NSObject {
-  public static let optionalModuleClassNames: [String] = [
-    "NativeTabBarModule",
-    "NativeMenuModule",
-    "NativeNavBarModule",
-    "NativeToolbarModule",
-    "NativeSearchResultsModule",
-    "NativeSettingsNavBarModule",
-    "NativeIPadChromeModule",
-    "NativeReaderChromeModule",
-    "NativeReaderPanelsModule",
-    "NativeReaderSearchModule",
-    "NativeBookTransitionOverlay",
+  // Direct references pull each module's object file into the app from the static library.
+  private static let moduleFactories: [(name: String, make: @MainActor () -> ChromeOverlayModule)] = [
+    ("NativeTabBarModule", { NativeTabBarModule() }),
+    ("NativeMenuModule", { NativeMenuModule() }),
+    ("NativeNavBarModule", { NativeNavBarModule() }),
+    ("NativeToolbarModule", { NativeToolbarModule() }),
+    ("NativeSearchResultsModule", { NativeSearchResultsModule() }),
+    ("NativeSettingsNavBarModule", { NativeSettingsNavBarModule() }),
+    ("NativeIPadChromeModule", { NativeIPadChromeModule() }),
+    ("NativeReaderChromeModule", { NativeReaderChromeModule() }),
+    ("NativeReaderPanelsModule", { NativeReaderPanelsModule() }),
+    ("NativeReaderSearchModule", { NativeReaderSearchModule() }),
+    ("NativeBookTransitionOverlay", { NativeBookTransitionOverlay() }),
   ]
+
+  public static let optionalModuleClassNames = moduleFactories.map(\.name)
 
   public private(set) weak var plugin: LanternIOSPlugin?
   public private(set) weak var webview: WKWebView?
@@ -165,7 +164,7 @@ public final class NativeChromeCoordinator: NSObject {
     gestureBridge.registerEdgeBackFadeView(navBarContainer)
     gestureBridge.registerEdgeBackFadeView(toolbarContainer)
 
-    discoverAndAttachModules()
+    attachModules()
     applyChromeVisibility(animated: false)
     applyPinchState()
   }
@@ -230,22 +229,16 @@ public final class NativeChromeCoordinator: NSObject {
     }
   }
 
-  private func discoverAndAttachModules() {
+  private func attachModules() {
     guard loadedModules.isEmpty else { return }
-    for className in Self.optionalModuleClassNames {
-      guard let rawClass = NSClassFromString(className) as? NSObject.Type else {
-        continue
-      }
-      let instance = rawClass.init()
-      guard let module = instance as? ChromeOverlayModule else {
-        continue
-      }
+    for (name, makeModule) in Self.moduleFactories {
+      let module = makeModule()
+      assert(module.moduleName == name)
       module.attach(to: self)
       loadedModules.append(module)
     }
   }
 
-  /// Looks up a dynamically loaded optional module by class/module name.
   public func module(named name: String) -> ChromeOverlayModule? {
     loadedModules.first { $0.moduleName == name }
   }

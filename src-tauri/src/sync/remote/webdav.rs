@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use quick_xml::events::Event as XmlEvent;
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 
 use super::store::{
@@ -66,6 +66,9 @@ const PROPFIND_BODY: &str = concat!(
 /// A PROPFIND reply larger than this is refused. A `Depth: 1` listing of
 /// `books/` with a few thousand entries is well under 2 MB.
 const MAX_PROPFIND_BYTES: usize = 16 * 1024 * 1024;
+
+/// A download is sent on at most this many times.
+const MAX_REDIRECTS: u32 = 5;
 
 /// How a single request is retried before the store gives up on it.
 #[derive(Debug, Clone)]
@@ -131,6 +134,14 @@ pub struct WebDavConfig {
     /// For one whole request, body included. Generous because a book upload
     /// on a slow line is one request.
     pub request_timeout: Duration,
+    /// Give up only when nothing arrives for this long, however long the whole
+    /// request takes; replaces `request_timeout`. For reading a large book
+    /// from a slow drive. A request that timed out is then not sent again:
+    /// someone is waiting for the answer.
+    pub idle_timeout: Option<Duration>,
+    /// Follow a download the server sends to another address (a drive's own
+    /// link). Off for sync, where a redirect is an unexpected reply.
+    pub follow_redirects: bool,
 }
 
 /// 坚果云's WebDAV host: refuses MOVE onto an existing file (measured
@@ -160,6 +171,8 @@ impl WebDavConfig {
             retry: RetryPolicy::default(),
             connect_timeout: Duration::from_secs(15),
             request_timeout: Duration::from_secs(10 * 60),
+            idle_timeout: None,
+            follow_redirects: false,
         }
     }
 
@@ -198,11 +211,14 @@ pub struct WebDavStore {
     temp_tag: String,
     request_timeout: Duration,
     retry: RetryPolicy,
+    /// Off when a person waits (`idle_timeout`): each try is a long silence.
+    retry_timeouts: bool,
     /// The server refused a `MOVE` onto an existing file (坚果云 answers
     /// 409 even with `Overwrite: T`). From then on, replacing an existing
     /// file is a direct `PUT` with `If-Match`; new files still go through a
     /// temporary name and `MOVE` with `Overwrite: F`, which it honours.
     move_overwrite_refused: AtomicBool,
+    follow_redirects: bool,
 }
 
 impl fmt::Debug for WebDavStore {
@@ -266,8 +282,12 @@ impl WebDavStore {
         crate::tls::install_crypto_provider();
         let client = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        let client = match config.idle_timeout {
+            Some(idle) => client.read_timeout(idle),
+            None => client.timeout(config.request_timeout),
+        };
+        let client = client
             .build()
             .map_err(|e| RemoteError::Config(format!("http client: {e}")))?;
 
@@ -285,7 +305,9 @@ impl WebDavStore {
                 .collect(),
             request_timeout: config.request_timeout,
             retry: config.retry,
+            retry_timeouts: config.idle_timeout.is_none(),
             move_overwrite_refused: AtomicBool::new(config.move_overwrite_refused),
+            follow_redirects: config.follow_redirects,
         })
     }
 
@@ -308,9 +330,30 @@ impl WebDavStore {
     }
 
     fn request(&self, method: Method, url: Url) -> RequestBuilder {
-        self.client
-            .request(method, url)
-            .basic_auth(&self.username, Some(&self.password))
+        // The password goes to the drive the user typed and nowhere else, not
+        // to an address it redirects to.
+        let own = url.origin() == self.root.origin();
+        let anonymous = self.username.is_empty() && self.password.is_empty();
+        let request = self.client.request(method, url);
+        if own && !anonymous {
+            request.basic_auth(&self.username, Some(&self.password))
+        } else {
+            request
+        }
+    }
+
+    /// Where a redirected download goes next: only http(s), and never from an
+    /// encrypted address to a plain one.
+    fn redirect_target(from: &Url, headers: &HeaderMap) -> RemoteResult<Url> {
+        let next = headers
+            .get(LOCATION)
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+            .and_then(|v| from.join(v).ok())
+            .ok_or_else(|| RemoteError::Protocol("redirect without an address".into()))?;
+        match (from.scheme(), next.scheme()) {
+            (_, "https") | ("http", "http") => Ok(next),
+            _ => Err(RemoteError::Protocol("redirect to an unsafe address".into())),
+        }
     }
 
     /// Send a request built by `build`, retrying transient failures. `build`
@@ -339,6 +382,7 @@ impl WebDavStore {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
+            let mut timed_out = false;
             let outcome = match build()?.send().await {
                 Ok(response) => {
                     let status = response.status();
@@ -355,13 +399,17 @@ impl WebDavStore {
                         Ok(response)
                     }
                 }
-                Err(error) => Err(network_error(&error)),
+                Err(error) => {
+                    timed_out = error.is_timeout();
+                    Err(network_error(&error))
+                }
             };
             match outcome {
                 Ok(response) => return Ok(response),
                 Err(error)
                     if error.is_transient()
                         && attempt < attempts
+                        && (self.retry_timeouts || !timed_out)
                         && (!large_body || matches!(error, RemoteError::Throttled { .. })) =>
                 {
                     let backoff = self
@@ -388,7 +436,12 @@ impl WebDavStore {
         }
     }
 
-    async fn propfind(&self, path: &str, is_dir: bool, depth: &'static str) -> RemoteResult<Option<Vec<Listed>>> {
+    pub(super) async fn propfind(
+        &self,
+        path: &str,
+        is_dir: bool,
+        depth: &'static str,
+    ) -> RemoteResult<Option<Vec<Listed>>> {
         let url = self.url(path, is_dir);
         let method = Method::from_bytes(b"PROPFIND").expect("valid method");
         let response = self
@@ -611,7 +664,8 @@ impl RemoteStore for WebDavStore {
         max_bytes: u64,
         sink: &mut dyn ChunkSink,
     ) -> RemoteResult<GetOutcome> {
-        let url = self.url(path, false);
+        let mut url = self.url(path, false);
+        let mut redirects = 0u32;
         // Resume only against a real etag: `If-Range` with a date is too
         // coarse to trust for a file that is rewritten in place.
         let mut resume_etag = if offset > 0 {
@@ -652,6 +706,25 @@ impl RemoteStore for WebDavStore {
                 StatusCode::OK => break (response, false),
                 // The file shrank under us: fetch it again from the start.
                 StatusCode::RANGE_NOT_SATISFIABLE if ranged.is_some() => resume_etag = None,
+                StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+                    if self.follow_redirects =>
+                {
+                    redirects += 1;
+                    if redirects > MAX_REDIRECTS {
+                        return Err(RemoteError::Protocol("too many redirects".into()));
+                    }
+                    url = Self::redirect_target(&url, response.headers())?;
+                    // The other address knows nothing of this etag, and may
+                    // answer the range without comparing: start again rather
+                    // than join two editions.
+                    resume_etag = None;
+                }
+                // The other address refused its own link; the password is fine.
+                StatusCode::UNAUTHORIZED if redirects > 0 => return Err(RemoteError::Forbidden),
                 StatusCode::NOT_FOUND => return Err(RemoteError::NotFound),
                 status => return Err(status_error(status)),
             }
@@ -747,9 +820,11 @@ impl RemoteStore for WebDavStore {
 
 /// One `<response>` of a multistatus reply.
 #[derive(Debug, Default)]
-struct Listed {
-    is_dir: bool,
-    entry: Option<RemoteEntry>,
+pub(super) struct Listed {
+    pub(super) is_dir: bool,
+    pub(super) entry: Option<RemoteEntry>,
+    /// The entry's whole path on the server, decoded, without the last `/`.
+    pub(super) path: String,
 }
 
 fn parse_multistatus(xml: &str) -> RemoteResult<Vec<Listed>> {
@@ -843,7 +918,7 @@ fn parse_multistatus(xml: &str) -> RemoteResult<Vec<Listed>> {
                         etag: Some(etag.trim().to_string()).filter(|v| !v.is_empty()),
                         modified: Some(modified.trim().to_string()).filter(|v| !v.is_empty()),
                     });
-                    out.push(Listed { is_dir, entry });
+                    out.push(Listed { is_dir, entry, path: path_from_href(&href) });
                 }
                 _ => {}
             },
@@ -875,17 +950,25 @@ fn parse_multistatus(xml: &str) -> RemoteResult<Vec<Listed>> {
 /// Last path segment of an `href` (absolute URL or absolute path),
 /// percent-decoded. `None` when there is no usable name.
 fn name_from_href(href: &str) -> Option<String> {
-    let href = href.trim();
-    let path = match Url::parse(href) {
-        Ok(url) => url.path().to_string(),
-        Err(_) => href.split(['?', '#']).next().unwrap_or("").to_string(),
-    };
+    let path = raw_path(href);
     let last = path.trim_end_matches('/').rsplit('/').next()?;
     let name = percent_decode_str(last).decode_utf8().ok()?.into_owned();
     if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
         None
     } else {
         Some(name)
+    }
+}
+
+fn path_from_href(href: &str) -> String {
+    percent_decode_str(raw_path(href).trim_end_matches('/')).decode_utf8_lossy().into_owned()
+}
+
+fn raw_path(href: &str) -> String {
+    let href = href.trim();
+    match Url::parse(href) {
+        Ok(url) => url.path().to_string(),
+        Err(_) => href.split(['?', '#']).next().unwrap_or("").to_string(),
     }
 }
 
@@ -899,7 +982,8 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 
 fn status_error(status: StatusCode) -> RemoteError {
     match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => RemoteError::Auth,
+        StatusCode::UNAUTHORIZED => RemoteError::Auth,
+        StatusCode::FORBIDDEN => RemoteError::Forbidden,
         StatusCode::NOT_FOUND => RemoteError::NotFound,
         StatusCode::PRECONDITION_FAILED => RemoteError::Precondition("server refused".into()),
         StatusCode::INSUFFICIENT_STORAGE => RemoteError::Full,
@@ -968,6 +1052,18 @@ async fn read_capped(mut response: Response, cap: usize) -> RemoteResult<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redirect_never_leaves_https() {
+        let target = |from: &str, to: &'static str| {
+            let headers = HeaderMap::from_iter([(LOCATION, HeaderValue::from_static(to))]);
+            WebDavStore::redirect_target(&Url::parse(from).unwrap(), &headers).map(String::from)
+        };
+        assert!(target("https://a.example/x", "http://a.example/x").is_err());
+        assert_eq!(target("https://a.example/x", "//b.example/y").unwrap(), "https://b.example/y");
+        assert_eq!(target("http://a.example/x", "http://b.example/y").unwrap(), "http://b.example/y");
+        assert_eq!(target("http://a.example/x", "https://b.example/y").unwrap(), "https://b.example/y");
+    }
 
     #[test]
     fn parses_a_typical_multistatus_reply() {

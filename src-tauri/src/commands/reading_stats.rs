@@ -257,7 +257,7 @@ pub fn save_cached_review_inner(
         .ok_or_else(|| AppError::Other("READING_REVIEW_CACHE_UNAVAILABLE".to_string()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_reading_review(
     facts: ReviewFacts,
     scope_book_id: Option<String>,
@@ -400,7 +400,7 @@ pub fn checkpoint_reading_session_inner(
     record_reading_session_inner(&input, db)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn checkpoint_reading_session(
     input: ReadingSessionInput,
     checkpoint_key: String,

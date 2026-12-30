@@ -5,15 +5,14 @@
 //! the vocabulary book. Every candidate is one of two kinds
 //! (docs: /mnt/project-files/annotation-split-2026-12-08/):
 //!
-//! - a **new** word, a little above the reader (they know it with 20–70%
+//! - a **new** word, a little above the reader (they know it with 10–70%
 //!   probability, or said they don't know it): learnt from the Chinese around
 //!   it, so it carries the small Chinese hint once per book;
 //! - a **base** word the reader knows (70–99.5%), or a whole simple sentence:
 //!   drawn without a hint, it is the English the reader reads fluently.
 //!
-//! The reader's `weave_mode` picks the mix: 巩固 (`consolidate`) only base,
-//! 进阶 (`stretch`) only new, 混合 (`mixed`, the default) both; the page then
-//! keeps new words to a quarter of its budget and at most 2% of the text.
+//! The reader's `weave_mode` selects progressively more and harder words and
+//! sentences. The page sets each mode's sentence share and caps total swaps.
 //!
 //! | priority | what | Chinese hint |
 //! | --- | --- | --- |
@@ -47,8 +46,10 @@ use crate::db::Db;
 use crate::error::AppResult;
 use crate::word_frequency::{lookup_with, FormIndex};
 
-/// Below this the reader probably cannot work the word out.
-const MIN_KNOWN: f64 = 0.2;
+/// Minimum probability of knowing a word in each approach.
+const REVIEW_MIN: f64 = 0.85;
+const MIXED_MIN: f64 = 0.2;
+const STRETCH_MIN: f64 = 0.1;
 /// From here up a word counts as known: a base word, not a new one.
 const BASE_KNOWN: f64 = 0.7;
 /// Above this a word is too easy even to be worth reading in English.
@@ -57,44 +58,23 @@ const MAX_KNOWN: f64 = 0.995;
 /// each comes back often enough to be learnt.
 const MAX_FRESH_NEW_PER_SECTION: usize = 8;
 
-pub const WEAVE_MODE_KEY: &str = "weave_mode";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum WeaveMode {
-    /// 巩固: only words the reader knows, and whole sentences.
+    /// 巩固: easiest known words and sentences.
     Consolidate,
-    /// 混合: both; the default.
+    /// 混合: known and edge words, and a wider sentence band; the default.
     Mixed,
-    /// 进阶: only words a little above the reader.
+    /// 进阶: harder edge words and sentences.
     Stretch,
-}
-
-impl WeaveMode {
-    pub fn parse(value: Option<&str>) -> Self {
-        match value {
-            Some("consolidate") => Self::Consolidate,
-            Some("stretch") => Self::Stretch,
-            _ => Self::Mixed,
-        }
-    }
-}
-
-fn load_mode(conn: &Connection) -> WeaveMode {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            params![WEAVE_MODE_KEY],
-            |row| row.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    WeaveMode::parse(value.as_deref())
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VisibleWeave {
+    /// All harder approaches can use the same candidate, even after a
+    /// settings change while this cache read or fill was in flight.
+    pub min_mode: WeaveMode,
     pub quote: String,
     pub english: String,
     pub lemma: String,
@@ -155,8 +135,7 @@ fn priority(
     context: &Context<'_>,
     in_vocab: bool,
     rank: Option<u32>,
-) -> Option<u8> {
-    let mode = context.mode;
+) -> Option<(u8, WeaveMode)> {
     if item.sentence {
         if context
             .overrides
@@ -165,35 +144,37 @@ fn priority(
         {
             return None;
         }
-        return (mode != WeaveMode::Stretch).then_some(5);
+        // Keep candidates for planWeave to toggle locally in every mode.
+        return Some((5, WeaveMode::Consolidate));
     }
     if in_vocab {
-        return Some(0);
+        return Some((0, WeaveMode::Consolidate));
     }
-    let priority = match context.overrides.get(&(item.lemma.clone(), String::new())) {
-        Some(false) => 1,
-        Some(true) => 4,
-        None => {
-            let p = probability_known(context.estimate.effective(), difficulty(item, rank));
-            if (BASE_KNOWN..=MAX_KNOWN).contains(&p) {
-                4
-            } else if (MIN_KNOWN..BASE_KNOWN).contains(&p) && item.guess < 3 {
-                if context.used_before.contains(&item.lemma) {
-                    2
-                } else {
-                    3
-                }
-            } else {
-                return None;
-            }
-        }
+    match context.overrides.get(&(item.lemma.clone(), String::new())) {
+        Some(false) => return Some((1, WeaveMode::Mixed)),
+        Some(true) => return Some((4, WeaveMode::Consolidate)),
+        None => {}
+    }
+    let known = probability_known(context.estimate.effective(), difficulty(item, rank));
+    if !(STRETCH_MIN..=MAX_KNOWN).contains(&known) {
+        return None;
+    }
+    let min_mode = if known >= REVIEW_MIN {
+        WeaveMode::Consolidate
+    } else if known >= MIXED_MIN {
+        WeaveMode::Mixed
+    } else {
+        WeaveMode::Stretch
     };
-    let wanted = match mode {
-        WeaveMode::Consolidate => priority == 4,
-        WeaveMode::Stretch => priority != 4,
-        WeaveMode::Mixed => true,
-    };
-    wanted.then_some(priority)
+    if known >= BASE_KNOWN {
+        Some((4, min_mode))
+    } else if item.guess >= 3 {
+        None
+    } else if context.used_before.contains(&item.lemma) {
+        Some((2, min_mode))
+    } else {
+        Some((3, min_mode))
+    }
 }
 
 pub fn select(
@@ -202,8 +183,8 @@ pub fn select(
     rank_of: impl Fn(&str) -> Option<u32>,
 ) -> Vec<VisibleWeave> {
     let mut seen = HashSet::new();
-    let mut fresh = HashSet::new();
-    items
+    let mut mixed = HashSet::new();
+    let mut candidates: Vec<_> = items
         .into_iter()
         .filter_map(|(chunk_char_start, item)| {
             if !seen.insert(item.quote.clone()) {
@@ -215,15 +196,16 @@ pub fn select(
             let vocab_hint = in_vocab
                 && (context.vocab_hints.contains(&item.lemma)
                     || context.vocab_hints.contains(&item.english.to_lowercase()));
-            let priority = priority(&item, context, in_vocab, rank_of(&item.lemma))?;
-            if priority == 3
-                && !fresh.contains(&item.lemma)
-                && fresh.len() >= MAX_FRESH_NEW_PER_SECTION
-            {
-                return None;
+            let (priority, mut min_mode) = priority(&item, context, in_vocab, rank_of(&item.lemma))?;
+            if priority == 3 && min_mode == WeaveMode::Mixed {
+                if mixed.len() < MAX_FRESH_NEW_PER_SECTION {
+                    mixed.insert(item.lemma.clone());
+                } else if !mixed.contains(&item.lemma) {
+                    min_mode = WeaveMode::Stretch;
+                }
             }
-            if priority == 3 {
-                fresh.insert(item.lemma.clone());
+            if min_mode > context.mode {
+                return None;
             }
             let is_new = (1..=3).contains(&priority);
             let hinted = is_new || vocab_hint;
@@ -236,6 +218,7 @@ pub fn select(
                 })
                 .map(|anchor| anchor.ordinal);
             Some(VisibleWeave {
+                min_mode,
                 needs_anchor: hinted && anchor.is_none(),
                 gloss_ordinal,
                 in_vocab,
@@ -250,7 +233,17 @@ pub fn select(
                 level: item.level,
             })
         })
-        .collect()
+        .collect();
+
+    // Reserve Mixed's lemmas first, even when Stretch-only words come
+    // earlier in the chapter. Both approaches can then share one response.
+    candidates.retain(|item| {
+        if item.priority != 3 || mixed.contains(&item.lemma) {
+            return true;
+        }
+        mixed.len() < 2 * MAX_FRESH_NEW_PER_SECTION && mixed.insert(item.lemma.clone())
+    });
+    candidates
 }
 
 fn person_names(conn: &Connection, book_id: &str) -> AppResult<Vec<String>> {
@@ -441,7 +434,7 @@ pub(crate) fn visible_for(
     book_id: &str,
     section_index: i64,
 ) -> AppResult<Vec<VisibleWeave>> {
-    let (book, estimate, overrides, (vocab, vocab_hints), anchors, mode) = {
+    let (book, estimate, overrides, (vocab, vocab_hints), anchors) = {
         let conn = db.reader();
         (
             book_items(&conn, book_id)?,
@@ -449,7 +442,6 @@ pub(crate) fn visible_for(
             overrides(&conn)?,
             vocab_words(&conn)?,
             anchors(&conn, book_id)?,
-            load_mode(&conn),
         )
     };
     let (items, used_before) = section_items(book, section_index);
@@ -461,7 +453,7 @@ pub(crate) fn visible_for(
         used_before: &used_before,
         anchors: &anchors,
         section_index,
-        mode,
+        mode: WeaveMode::Stretch,
     };
     let forms = FormIndex::new(db);
     Ok(select(items, &context, |lemma| {
@@ -655,17 +647,54 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_picks_base_words_new_words_or_both() {
+    fn harder_modes_add_harder_words_without_losing_sentences() {
         let mut world = World::new();
         world.mode = WeaveMode::Consolidate;
         assert_eq!(
             summary(&world.run(edge_words(), 0)),
-            vec!["door:4", "heavy:4", "quiet:4", ":5"]
+            vec!["door:4", "heavy:4", ":5"]
+        );
+        world.mode = WeaveMode::Mixed;
+        assert_eq!(
+            summary(&world.run(edge_words(), 0)),
+            vec!["door:4", "hesitate:3", "heavy:4", "quiet:4", ":5"]
         );
         world.mode = WeaveMode::Stretch;
-        assert_eq!(summary(&world.run(edge_words(), 0)), vec!["hesitate:3"]);
-        assert_eq!(WeaveMode::parse(None), WeaveMode::Mixed);
-        assert_eq!(WeaveMode::parse(Some("stretch")), WeaveMode::Stretch);
+        assert_eq!(
+            summary(&world.run(edge_words(), 0)),
+            vec![
+                "door:4",
+                "hesitate:3",
+                "gaunt:3",
+                "heavy:4",
+                "quiet:4",
+                ":5"
+            ]
+        );
+        let visible = world.run(edge_words(), 0);
+        let modes: Vec<_> = visible.iter().map(|item| item.min_mode).collect();
+        use WeaveMode::{Consolidate, Mixed, Stretch};
+        assert_eq!(
+            modes,
+            [Consolidate, Mixed, Stretch, Consolidate, Mixed, Consolidate]
+        );
+    }
+
+    #[test]
+    fn earlier_stretch_words_do_not_crowd_out_mixed_lemmas() {
+        let mut world = World::new();
+        world.estimate = Estimate::seeded("B1");
+        world.mode = WeaveMode::Stretch;
+        let items = (0..24)
+            .map(|i| {
+                let level = if i < 16 { "B2" } else { "B1" };
+                item(&format!("词{i}"), &format!("word{i}"), level, 1)
+            })
+            .collect();
+        let visible = world.run(items, 0);
+        assert_eq!(visible.len(), 16);
+        assert!(visible[..8].iter().all(|i| i.min_mode == WeaveMode::Stretch));
+        assert!(visible[8..].iter().all(|i| i.min_mode == WeaveMode::Mixed));
     }
 
     #[test]
@@ -857,6 +886,41 @@ mod tests {
             params![id, book_id, canonical, alias, kind],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn changing_modes_keeps_cached_v2_sentences_for_the_reader_switch() {
+        let (_dir, db) = setup_book_db();
+        {
+            let conn = db.conn.lock().unwrap();
+            seed_weave_cache(
+                &conn,
+                "book1",
+                0,
+                "c1",
+                2,
+                &[
+                    sentence("门忽然打开了。", "The door suddenly opened."),
+                    item("独立书店", "independent bookshop", "B2", 1),
+                ],
+            );
+        }
+        for mode in ["consolidate", "mixed", "stretch"] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                    params!["weave_mode", mode],
+                )
+                .unwrap();
+            let visible = visible_for(&db, "book1", 0).unwrap();
+            assert_eq!(summary(&visible), vec![":5", "independent bookshop:3"]);
+            assert!(visible[0].sentence);
+            let json = serde_json::to_value(visible).unwrap();
+            assert_eq!(json[0]["minMode"], "consolidate");
+            assert_eq!(json[1]["minMode"], "stretch");
+        }
     }
 
     #[test]

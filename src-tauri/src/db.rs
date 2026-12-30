@@ -253,6 +253,16 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (101, include_str!("../migrations/101_source_quality.sql")),
     (102, include_str!("../migrations/102_vocab_clocks.sql")),
     (103, include_str!("../migrations/103_sync_repair.sql")),
+    (104, include_str!("../migrations/104_parked_notes.sql")),
+    (105, include_str!("../migrations/105_book_relations.sql")),
+    (
+        106,
+        include_str!("../migrations/106_search_service_keys.sql"),
+    ),
+    (107, include_str!("../migrations/107_passage_names.sql")),
+    (108, include_str!("../migrations/108_passage_name_sort.sql")),
+    (109, include_str!("../migrations/109_ai_notes_files.sql")),
+    (110, include_str!("../migrations/110_weave_hint_places.sql")),
 ];
 
 fn register_sqlite_vec() {
@@ -987,6 +997,8 @@ impl Db {
                         && tx.table_exists(None, "blank_positions")?
                 }
                 101 => tx.column_exists(None, "books", "source_quality")?,
+                108 => tx.column_exists(None, "book_passage_names", "sort")?,
+                109 => tx.column_exists(None, "sentence_gloss_cache", "from_sync")?,
                 _ => false,
             };
             if let Err(error) = tx.execute_batch(if already_applied { "" } else { sql }) {
@@ -1215,7 +1227,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(DB_FILE_NAME);
-        drop(Db::init(dir.path()).unwrap());
+        Db::upgrade_library(&Connection::open(&path).unwrap(), false).unwrap();
         assert!(matches!(
             Db::open_mcp_writer(&path, true),
             Err(AppError::Other(reason)) if reason == "SYNC_REPAIR_ACTIVATION_REQUIRED"
@@ -1231,7 +1243,7 @@ mod tests {
                  VALUES ('v','quiz','word','definition',1,5);",
                 )
                 .unwrap();
-            let writer = SyncWriter::new("mcp".into());
+            let writer = SyncWriter::new("mcp".into()).without_repair();
             record_vocab_review_inner("v", VocabReviewRating::Good, &mcp, &writer).unwrap();
             let conn = mcp.conn.lock().unwrap();
             // Model the explicit stamp left by a writer that bypassed activation.
@@ -1270,7 +1282,7 @@ mod tests {
              VALUES ('peer', 'covered', 1);",
         )
         .unwrap();
-        Db::run_migrations_on(&conn).unwrap();
+        Db::upgrade_library(&conn, false).unwrap();
         assert!(conn.table_exists(None, "_deferred_updates").unwrap());
         assert_eq!(
             repair_scalar(&conn, "SELECT reread_pending FROM _replay_state"),
@@ -1319,7 +1331,8 @@ mod tests {
 
     #[test]
     fn repair_fresh_and_scratch_databases_get_schema_without_activation() {
-        for migrate in [Db::run_migrations_on, Db::run_migrations_on_scratch] {
+        let without_repair = |conn: &Connection| Db::upgrade_library(conn, false);
+        for migrate in [without_repair, Db::run_migrations_on_scratch] {
             let conn = Connection::open_in_memory().unwrap();
             migrate(&conn).unwrap();
             assert_eq!(
@@ -1341,6 +1354,11 @@ mod tests {
         }
         let conn = Connection::open_in_memory().unwrap();
         Db::run_migrations_on(&conn).unwrap();
+        // The app's own entry point activates only with the switch on.
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM _sync_repair"),
+            i64::from(crate::sync::SYNC_REPAIR_ENABLED)
+        );
         Db::activate_sync_repair(&conn, true).unwrap();
         assert_eq!(
             repair_scalar(&conn, "SELECT publish_pending FROM _sync_repair"),
@@ -1350,7 +1368,17 @@ mod tests {
 
     #[test]
     fn repair_restored_097_library_seeds_only_at_activation_and_only_once() {
-        use crate::sync::{compat::ReaderVersions, snapshot::Snapshot};
+        use crate::sync::snapshot::{Snapshot, SNAPSHOT_SCHEMA_VERSION};
+        // Compare rows. Activation adds clocks, which only a repair build dumps.
+        let dump = |conn: &Connection| {
+            let mut snapshot = Snapshot::from_legacy_db(conn, "dev").unwrap();
+            if crate::sync::SYNC_REPAIR_ENABLED {
+                for word in snapshot.state.vocab_words.values_mut() {
+                    word.field_clocks = None;
+                }
+            }
+            snapshot
+        };
         let backup = TempDir::new().unwrap();
         let path = backup.path().join(DB_FILE_NAME);
         {
@@ -1369,17 +1397,15 @@ mod tests {
             .unwrap();
         }
         let restored = TempDir::new().unwrap();
-        fs::copy(path, restored.path().join(DB_FILE_NAME)).unwrap();
-        let db = Db::init(restored.path()).unwrap();
+        let restored = restored.path().join(DB_FILE_NAME);
+        fs::copy(path, &restored).unwrap();
+        let open = || {
+            let conn = Connection::open(&restored).unwrap();
+            Db::upgrade_library(&conn, false).unwrap();
+            conn
+        };
         {
-            let conn = db.conn.lock().unwrap();
-            assert_eq!(
-                ReaderVersions::CURRENT,
-                ReaderVersions {
-                    event: 18,
-                    snapshot: 14
-                }
-            );
+            let conn = open();
             assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM _sync_repair"), 0);
             assert_eq!(
                 repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
@@ -1418,11 +1444,9 @@ mod tests {
             )
             .unwrap();
         }
-        drop(db);
-        let db = Db::init(restored.path()).unwrap();
-        let conn = db.conn.lock().unwrap();
-        let before = Snapshot::from_legacy_db(&conn, "dev").unwrap();
-        assert_eq!(before.v, 14);
+        let conn = open();
+        let before = dump(&conn);
+        assert_eq!(before.v, SNAPSHOT_SCHEMA_VERSION);
         assert_eq!(
             repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
             0
@@ -1472,10 +1496,7 @@ mod tests {
             ),
             2
         );
-        assert_eq!(
-            Snapshot::from_legacy_db(&conn, "dev").unwrap().state,
-            before.state
-        );
+        assert_eq!(dump(&conn).state, before.state);
     }
 
     #[test]
@@ -1485,7 +1506,7 @@ mod tests {
         let previous = repair_scalar(&conn, "SELECT version FROM schema_version");
         conn.execute_batch("CREATE TABLE blank_positions (bad TEXT);")
             .unwrap();
-        assert!(Db::run_migrations_on(&conn).is_err());
+        assert!(Db::upgrade_library(&conn, false).is_err());
         assert_eq!(
             repair_scalar(&conn, "SELECT version FROM schema_version"),
             previous
@@ -1495,7 +1516,7 @@ mod tests {
             .unwrap());
         assert!(!conn.column_exists(None, "notes", "retained_from").unwrap());
         conn.execute_batch("DROP TABLE blank_positions;").unwrap();
-        Db::run_migrations_on(&conn).unwrap();
+        Db::upgrade_library(&conn, false).unwrap();
         conn.execute_batch(
             "INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at)
                 VALUES ('v','quiz','word','definition',1,5);
@@ -2143,6 +2164,267 @@ mod tests {
             assert_eq!(summary.as_deref(), summary_after, "seeded {seeded:?}");
             assert_eq!(background_after, background_before, "seeded {seeded:?}");
         }
+    }
+
+    /// Migration 105 on a library with an indexed book: nothing already there
+    /// changes. Then the version before it opens the upgraded library, and its
+    /// own statements still work and still clear the rows it knows nothing of.
+    #[test]
+    fn test_migration_105_keeps_the_library_and_lets_the_older_version_open_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        let conn = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&conn, 104).unwrap();
+        conn.execute_batch(
+            "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES ('b1','T','A','books/b1.epub','reading',42,1,1);
+             INSERT INTO book_index_state (book_id, source_sha256, index_version, chunk_count, status, indexed_at)
+                 VALUES ('b1','sha',1,1,'ready',1);
+             INSERT INTO book_chunks (id, book_id, chunk_index, section_index, text, snippet, token_estimate, created_at)
+                 VALUES ('c1','b1',0,0,'body','body',1,1);",
+        )
+        .unwrap();
+        let count = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        Db::run_migrations_on(&conn).unwrap();
+        for table in ["books", "book_index_state", "book_chunks"] {
+            assert_eq!(count(&conn, table), 1, "{table}");
+        }
+        conn.execute_batch(
+            "INSERT INTO book_relation_passages VALUES ('b1','p',0,0,0,'done');
+             INSERT INTO book_name_links VALUES ('b1','a','b','same','q',0,0,NULL);
+             INSERT INTO book_passage_names VALUES ('b1','p','a','',0,0,'given');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let older = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&older, 104).unwrap();
+        older
+            .execute(
+                "UPDATE book_index_state SET status = 'building' WHERE book_id = 'b1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(count(&older, "book_relation_passages"), 0);
+        assert_eq!(count(&older, "book_name_links"), 0);
+        assert_eq!(count(&older, "book_passage_names"), 0);
+        older
+            .execute("DELETE FROM book_index_state WHERE book_id = 'b1'", [])
+            .unwrap();
+        assert_eq!(count(&older, "books"), 1);
+    }
+
+    /// Migration 108 on answers of 107: they stay, without a sort. Then the
+    /// version before it opens the library and makes the index anew.
+    #[test]
+    fn test_migration_108_keeps_the_answers_on_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        let conn = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&conn, 107).unwrap();
+        conn.execute_batch(
+            "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES ('b1','T','A','books/b1.epub','reading',42,1,1);
+             INSERT INTO book_index_state (book_id, source_sha256, index_version, chunk_count, status, indexed_at)
+                 VALUES ('b1','sha',1,1,'ready',1);
+             INSERT INTO book_passage_names VALUES ('b1','p','Ann','',1,3), ('b1','p','Ann','Annie',0,2);",
+        )
+        .unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        let rows = |conn: &Connection| -> Vec<String> {
+            let mut statement = conn
+                .prepare(
+                    "SELECT name || '/' || other_name || '/' || several || '/' || since_chunk || '/' || sort
+                     FROM book_passage_names ORDER BY other_name",
+                )
+                .unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(rows(&conn), ["Ann//1/3/", "Ann/Annie/0/2/"]);
+        drop(conn);
+
+        let older = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&older, 107).unwrap();
+        for status in ["building", "ready"] {
+            older
+                .execute("UPDATE book_index_state SET status = ?1", [status])
+                .unwrap();
+        }
+        assert!(rows(&older).is_empty());
+    }
+
+    /// Migration 109 on a library of 4.4.1 (schema 108): every table that was
+    /// there keeps every row and value, the notes made so far are marked for
+    /// sharing, and 4.4.1 can still open the library and write notes.
+    #[test]
+    fn test_migration_109_keeps_a_4_4_1_library() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        let conn = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&conn, 108).unwrap();
+        let note = "(book_id, section_index, chunk_hash, prompt_version, chunk_char_start, items_json, created_at)";
+        conn.execute_batch(&format!(
+            "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES ('b1','T','A','books/b1.epub','reading',42,1,1), ('b2','U','B','books/b2.epub','unread',0,1,1);
+             INSERT INTO pregloss_cache {note} VALUES ('b1',0,'h',1,NULL,'[]',5), ('b1',1,'en:h',1,9,'[{{}}]',6);
+             INSERT INTO sentence_gloss_cache {note} VALUES ('b1',0,'h',1,0,'[]',7);
+             INSERT INTO weave_cache {note} VALUES ('b2',0,'h',1,0,'[]',8);
+             INSERT INTO _tombstones (entity, id, ts) VALUES ('book','gone',3);"
+        ))
+        .unwrap();
+        let strings = |conn: &Connection, sql: &str| -> Vec<String> {
+            let mut statement = conn.prepare(sql).unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let tables = strings(
+            &conn,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'schema_version'
+               AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'sqlite_%'",
+        );
+        // Each old table's rows, over the columns it had.
+        let selects: Vec<String> = tables
+            .iter()
+            .map(|table| {
+                let columns = strings(&conn, &format!("SELECT quote(name) FROM pragma_table_info('{table}')"));
+                let columns = columns.iter().map(|c| format!("quote({})", c.replace('\'', "\""))).collect::<Vec<_>>();
+                format!("SELECT {} FROM \"{table}\" ORDER BY 1", columns.join(" || ',' || "))
+            })
+            .collect();
+        let dump = |conn: &Connection| selects.iter().map(|sql| strings(conn, sql)).collect::<Vec<_>>();
+        let before = dump(&conn);
+        assert!(before.iter().any(|rows| !rows.is_empty()));
+
+        // Without the sync repair, which marks the library as its own where it is on.
+        Db::upgrade_library(&conn, false).unwrap();
+        // A second run, as after a rewound watermark.
+        conn.execute("UPDATE schema_version SET version = 108", []).unwrap();
+        Db::upgrade_library(&conn, false).unwrap();
+        assert_eq!(dump(&conn), before);
+        assert_eq!(strings(&conn, "SELECT book_id || changed || published FROM ai_notes_own"), ["b110"]);
+        drop(conn);
+
+        let older = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&older, 108).unwrap();
+        older
+            .execute_batch(&format!(
+                "INSERT INTO pregloss_cache {note} VALUES ('b2',0,'h',1,0,'[]',9);
+                 DELETE FROM sentence_gloss_cache WHERE book_id = 'b1';"
+            ))
+            .unwrap();
+        assert_eq!(strings(&older, "SELECT book_id || changed FROM ai_notes_own ORDER BY 1"), ["b11", "b21"]);
+    }
+
+    /// Migration 110 forgets the hint places of single characters, and nothing else.
+    #[test]
+    fn test_migration_110_forgets_one_character_hint_places() {
+        let conn = Connection::open_in_memory().unwrap();
+        Db::run_migrations_up_to(&conn, 109).unwrap();
+        conn.execute_batch(
+            "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES ('b','T','A','books/b.epub','reading',42,1,1);
+             INSERT INTO weave_anchor (book_id, lemma, quote, section_index, ordinal, created_at)
+                 VALUES ('b','anger','气',3,0,1), ('b','hesitate','犹豫',1,2,1);",
+        )
+        .unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        let left: (i64, String, i64) = conn
+            .query_row("SELECT COUNT(*), MAX(quote), MAX(ordinal) FROM weave_anchor", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(left, (1, "犹豫".to_string(), 2));
+        let books: i64 = conn.query_row("SELECT COUNT(*) FROM books", [], |row| row.get(0)).unwrap();
+        assert_eq!(books, 1);
+    }
+
+    /// Migration 106: which keyless services are taken to have had a key, and
+    /// that neither a second run nor the version before it upsets the answer.
+    #[test]
+    fn test_migration_106_marks_only_services_that_had_a_key() {
+        let library = |vectors: bool| {
+            let conn = Connection::open_in_memory().unwrap();
+            Db::run_migrations_up_to(&conn, 105).unwrap();
+            let profile = |id: &str, provider: &str, latency: Option<i64>| {
+                conn.execute(
+                    "INSERT INTO ai_profiles (id, label, provider, auth_mode, model, last_latency_ms, created_at, updated_at)
+                     VALUES (?1, ?1, ?2, 'api_key', 'm', ?3, 1, 1)",
+                    params![id, provider, latency],
+                )
+                .unwrap();
+            };
+            profile("untouched", "openai", None);
+            profile("answered", "deepseek", Some(9));
+            profile("deepseek", "deepseek", None);
+            profile("keyed", "custom", Some(9));
+            profile("listed", "deepseek", None);
+            profile("was-local", "deepseek", None);
+            if !vectors {
+                profile("relay-no-list", "openai", None);
+                profile("signed-in", "openai", None);
+                profile("signed-in-v1", "openai", None);
+            }
+            conn.execute_batch(
+                "INSERT INTO ai_credentials (id, profile_id, label, secret_ref, masked_suffix, created_at, updated_at)
+                 VALUES ('k', 'keyed', 'K', 'r', 'x', 1, 1);
+                 INSERT INTO ai_model_checks VALUES
+                 ('listed', 'deepseek https://a.example', 'old', 'offered', '[]', 1),
+                 ('was-local', 'ollama http://127.0.0.1', 'old', 'offered', '[]', 1),
+                 ('relay-no-list', 'openai https://relay.example/v1', 'old', 'unlisted', '[]', 1),
+                 ('signed-in', 'openai https://api.openai.com', 'old', 'unlisted', '[]', 1),
+                 ('signed-in-v1', 'openai https://api.openai.com/v1', 'old', 'unlisted', '[]', 1);",
+            )
+            .unwrap();
+            if vectors {
+                add_vector(&conn);
+            }
+            conn
+        };
+        fn add_vector(conn: &Connection) {
+            conn.execute_batch(
+                "INSERT INTO book_chunk_embeddings (chunk_id, book_id, embedding, dimensions, model, source_sha256, created_at)
+                 VALUES ('c', 'b', x'00', 1536, 'text-embedding-3-small', 's', 1);",
+            )
+            .unwrap();
+        }
+        let marked = |conn: &Connection| -> Vec<String> {
+            conn.prepare("SELECT profile_id FROM ai_embedding_capabilities ORDER BY profile_id")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+
+        let conn = library(true);
+        Db::run_migrations_on(&conn).unwrap();
+        assert_eq!(marked(&conn), ["answered", "listed", "untouched"]);
+
+        let conn = library(false);
+        Db::run_migrations_on(&conn).unwrap();
+        assert_eq!(marked(&conn), ["answered", "listed", "relay-no-list"]);
+        // The working service makes vectors later; a second run learns nothing
+        // from them about the entry that never had a key.
+        add_vector(&conn);
+        conn.execute_batch(include_str!("../migrations/106_search_service_keys.sql"))
+            .unwrap();
+        assert_eq!(marked(&conn), ["answered", "listed", "relay-no-list"]);
+
+        // The version before this one opens the library and removes a key.
+        Db::run_migrations_up_to(&conn, 105).unwrap();
+        conn.execute("DELETE FROM ai_credentials WHERE id = 'k'", [])
+            .unwrap();
+        assert_eq!(
+            marked(&conn),
+            ["answered", "keyed", "listed", "relay-no-list"]
+        );
     }
 
     /// Migration 086 on a library that still has the vec0 chunk-vector table,

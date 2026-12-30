@@ -10,8 +10,8 @@ use tauri::{AppHandle, State};
 use super::context::learner::LearnerSettings;
 use super::lookup::learning_card_memory_block;
 use super::prompt::{
-    book_reference_block, checked_learning_text, explanation_matches_translation,
-    learning_language_strategy, strip_single_json_fence,
+    book_reference_block, card_language_reminder, checked_learning_text,
+    explanation_matches_translation, learning_language_strategy, strip_single_json_fence,
 };
 use super::stream::ensure_stream_credentials_ready;
 use super::ChatMessage;
@@ -93,6 +93,11 @@ pub struct LearningCardResponse {
     /// `parse_learning_card_response`).
     #[serde(default = "complete_by_default")]
     pub complete: bool,
+    /// The requested modules an incomplete card lost, so only those are asked
+    /// for again. A module the model left out on purpose is not among them.
+    /// Every requested module when what was lost cannot be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<LearningCardProvenance>,
 }
@@ -121,6 +126,8 @@ pub(super) struct LearningCardRequestShape {
     example_count: u64,
     key_term_count: u64,
     default_density: String,
+    /// The card has other modules, asked for in requests of their own.
+    part_of_card: bool,
 }
 
 impl LearningCardRequestShape {
@@ -230,6 +237,7 @@ fn default_learning_request(kind: &str) -> AppResult<LearningCardRequestShape> {
         example_count: 1,
         key_term_count: 3,
         default_density: "standard".to_string(),
+        part_of_card: false,
     })
 }
 
@@ -346,6 +354,7 @@ fn learning_request_from_config(kind: &str, raw: &str) -> AppResult<LearningCard
         example_count: bounded_integer(card.get("exampleCount"), 1, 0, 3),
         key_term_count: bounded_integer(card.get("keyTermCount"), 3, 1, 8),
         default_density,
+        part_of_card: false,
     })
 }
 
@@ -623,19 +632,24 @@ fn value_end(text: &str, start: usize) -> Option<usize> {
 }
 
 /// One module as the answer wrote it.
-struct ScannedModule {
+struct ScannedModule<'a> {
     id: String,
+    /// Its value, word for word.
+    written: &'a str,
     /// `None` when the value is not valid JSON, or the answer stopped in it.
     value: Option<serde_json::Value>,
 }
 
 /// The modules of a card answer, in the order they were written.
-struct ScannedCard {
-    modules: Vec<ScannedModule>,
+struct ScannedCard<'a> {
+    modules: Vec<ScannedModule<'a>>,
     /// The `modules` object closed, so nothing the model meant to write in it
     /// is missing. False when the answer stopped before that, or wrote
     /// something other than a module where a module belongs and lost the thread.
     closed: bool,
+    /// Not closed, but only because the text ended there: nothing was written
+    /// after the last module.
+    ran_out: bool,
 }
 
 /// Just inside the first `"modules": {` in the answer.
@@ -723,16 +737,20 @@ fn mended_json(written: &str) -> String {
 /// a missing or trailing comma, a forgotten closing brace — costs nothing.
 ///
 /// `None` when the answer has no `"modules": {` at all.
-fn scan_card_modules(text: &str) -> Option<ScannedCard> {
+fn scan_card_modules(text: &str) -> Option<ScannedCard<'_>> {
     let bytes = text.as_bytes();
     let mut at = modules_object_start(text)?;
     let mut modules = Vec::new();
+    let mut ran_out = false;
     let closed = loop {
         at = skip_gap(text, at, true);
         match bytes.get(at) {
             Some(b'"') => {}
             Some(b'}') => break true,
-            _ => break false,
+            other => {
+                ran_out = other.is_none();
+                break false;
+            }
         }
         let Some(key_end) = string_end(text, at) else {
             break false;
@@ -746,19 +764,28 @@ fn scan_card_modules(text: &str) -> Option<ScannedCard> {
         }
         let start = skip_gap(text, colon + 1, false);
         let Some(end) = value_end(text, start) else {
-            modules.push(ScannedModule { id, value: None });
+            modules.push(ScannedModule {
+                id,
+                written: &text[start..],
+                value: None,
+            });
             break false;
         };
         let written = &text[start..end];
         modules.push(ScannedModule {
             id,
+            written,
             value: serde_json::from_str(written)
                 .or_else(|_| serde_json::from_str(&mended_json(written)))
                 .ok(),
         });
         at = end;
     };
-    Some(ScannedCard { modules, closed })
+    Some(ScannedCard {
+        modules,
+        closed,
+        ran_out,
+    })
 }
 
 fn text_field(value: Option<&serde_json::Value>) -> Option<String> {
@@ -892,14 +919,35 @@ fn is_blank(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Another requested module written inside this one's object. The card shows
-/// neither as that module, so its words never reach the reader.
-fn nests_a_module(value: &serde_json::Value, requested: &BTreeSet<&str>) -> bool {
-    value.as_object().is_some_and(|fields| {
-        fields
-            .iter()
-            .any(|(key, nested)| requested.contains(key.as_str()) && !is_blank(nested))
-    })
+/// Other requested modules written inside this one, and inside those. The card
+/// shows none of them as that module, so their words never reach the reader.
+/// Only a module's own fields count: a row of `synonyms` may well have a
+/// `usage` of its own.
+fn nested_modules(value: &serde_json::Value, requested: &BTreeSet<&str>) -> Vec<String> {
+    let mut found = Vec::new();
+    for (key, nested) in value.as_object().into_iter().flatten() {
+        if requested.contains(key.as_str()) && !is_blank(nested) {
+            found.push(key.clone());
+            found.extend(nested_modules(nested, requested));
+        }
+    }
+    found
+}
+
+/// Whether an answer without a single module is a whole card that says so,
+/// rather than one with its content written somewhere else.
+fn is_empty_card(raw: &str) -> bool {
+    const ENVELOPE: [&str; 3] = ["version", "kind", "sourceText"];
+    let card = strip_single_json_fence(raw);
+    // Of a key written twice the parser keeps only the last.
+    card.matches("\"modules\"").count() == 1
+        && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(card).is_ok_and(
+            |fields| {
+                fields
+                    .iter()
+                    .all(|(key, value)| ENVELOPE.contains(&key.as_str()) || is_blank(value))
+            },
+        )
 }
 
 /// The model's answer, reduced to the modules that were asked for and are
@@ -916,6 +964,10 @@ fn nests_a_module(value: &serde_json::Value, requested: &BTreeSet<&str>) -> bool
 /// in fields the card does not read, or nested inside another module). Fields
 /// the card does not use, a module written as a string or a list, prose around
 /// the card and slips between modules lose nothing, so they cost nothing.
+///
+/// When the reader's card has modules this request did not ask for
+/// (`part_of_card`), an answer with nothing to say about its share — no fixed
+/// expression in this sentence — is an answer, not a silent model.
 fn parse_learning_card_response(
     raw: &str,
     kind: &str,
@@ -941,9 +993,13 @@ fn parse_learning_card_response(
     let mut modules = BTreeMap::new();
     // A requested module the reader cannot be shown.
     let mut lost = false;
+    let mut lost_ids = BTreeSet::new();
+    let mut nested_ids = Vec::new();
+    // Requested modules the model wrote down as empty.
+    let mut left_out = BTreeSet::new();
     // Anything written that the card has no place for.
     let mut unplaced = false;
-    for ScannedModule { id, value } in card.modules {
+    for ScannedModule { id, written, value } in card.modules {
         let blank = value.as_ref().is_some_and(is_blank);
         if !requested_ids.contains(id.as_str()) {
             unplaced |= !blank;
@@ -953,18 +1009,38 @@ fn parse_learning_card_response(
             .as_ref()
             .and_then(module_from_value)
             .filter(module_has_content);
-        if (content.is_none() && !blank)
-            || value
-                .as_ref()
-                .is_some_and(|value| nests_a_module(value, &requested_ids))
-        {
+        if let Some(value) = &value {
+            nested_ids.extend(nested_modules(value, &requested_ids));
+        }
+        if content.is_none() && !blank {
             lost = true;
+            lost_ids.insert(id.clone());
+            // A stray quote or a missing brace can swallow the modules after
+            // this one; their names are still in its text.
+            if value.is_none() {
+                let swallowed = |other: &&&str| written.contains(&format!("\"{other}\""));
+                lost_ids.extend(
+                    requested_ids
+                        .iter()
+                        .filter(swallowed)
+                        .map(|id| id.to_string()),
+                );
+            }
+        }
+        if blank {
+            left_out.insert(id.clone());
         }
         if let Some(content) = content {
             modules.insert(id, content);
         }
     }
-    if modules.is_empty() {
+    // One that is also there in its own place is not lost.
+    nested_ids.retain(|id| !modules.contains_key(id));
+    lost |= !nested_ids.is_empty();
+    lost_ids.extend(nested_ids);
+    let nothing_to_say =
+        requested.part_of_card && card.closed && !lost && !unplaced && is_empty_card(raw);
+    if modules.is_empty() && !nothing_to_say {
         // Something was written, just nothing the card can show: that is the
         // model missing the format, not a model with nothing to say.
         return Err(AppError::Ai(if lost || unplaced {
@@ -973,12 +1049,33 @@ fn parse_learning_card_response(
             "LEARNING_CARD_PROTOCOL_EMPTY".to_string()
         }));
     }
+    // A forgotten closing brace after the last module costs nothing.
+    let whole = card.ran_out
+        && requested_ids
+            .iter()
+            .all(|id| modules.contains_key(*id) || left_out.contains(*id));
+    let complete = !lost && (card.closed || whole);
+    let mut missing = Vec::new();
+    if !complete {
+        let ids = || requested.modules.iter().map(|module| module.id.clone());
+        // An answer that stopped early never reached the rest of its modules.
+        missing = ids()
+            .filter(|id| {
+                !modules.contains_key(id)
+                    && (lost_ids.contains(id) || (!card.closed && !left_out.contains(id)))
+            })
+            .collect();
+        if missing.is_empty() {
+            missing = ids().collect();
+        }
+    }
     Ok(LearningCardResponse {
         version: LEARNING_CARD_SCHEMA_VERSION,
         kind: kind.to_string(),
         source_text: source_text.to_string(),
         modules,
-        complete: card.closed && !lost,
+        complete,
+        missing,
         provenance: None,
     })
 }
@@ -1003,14 +1100,111 @@ fn learning_card_max_tokens(request: &LearningCardRequestShape) -> u32 {
 }
 
 /// What the reader's side sends for one card.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LearningCardReplacement {
+    pub english: String,
+    pub original: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReadingAssistReplacements {
+    pub pairs: Vec<LearningCardReplacement>,
+    pub order: Vec<[usize; 2]>,
+    pub omitted_occurrence_count: usize,
+}
+
+pub(crate) const READING_ASSIST_SOURCE_RULE: &str = "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.";
+
+pub(super) const READING_ASSIST_FORMAT: &str = " Each order entry is [zero-based pair index, consecutive count]. Missing selected means the entire English replacement was selected. omittedOccurrenceCount counts omitted trailing occurrences.";
+
+pub(crate) fn validate_reading_assist_replacements(
+    replacements: &ReadingAssistReplacements,
+) -> AppResult<()> {
+    const MAX_PAIRS: usize = 400;
+    const MAX_RUNS: usize = 2_000;
+    const MAX_PAIR_TEXT_CHARS: usize = 12_000;
+    let invalid = || AppError::Other("READING_ASSIST_CONTEXT_INVALID".to_string());
+    if replacements.pairs.len() > MAX_PAIRS
+        || replacements.order.len() > MAX_RUNS
+        || replacements.pairs.is_empty() != replacements.order.is_empty()
+        || replacements
+            .order
+            .iter()
+            .any(|[index, count]| *index >= replacements.pairs.len() || *count == 0)
+        // Counts are serialized as integers, never expanded. Bound the runs
+        // and reject arithmetic overflow without limiting the selected text.
+        || replacements
+            .order
+            .iter()
+            .try_fold(replacements.omitted_occurrence_count, |total, [_, count]| {
+                total.checked_add(*count)
+            })
+            .is_none()
+    {
+        return Err(invalid());
+    }
+    let mut pair_chars = 0;
+    for pair in &replacements.pairs {
+        if !matches!(pair.kind.as_str(), "word" | "sentence")
+            || pair.english.trim().is_empty()
+            || pair.original.trim().is_empty()
+        {
+            return Err(invalid());
+        }
+        pair_chars += pair.english.chars().count()
+            + pair.original.chars().count()
+            + pair
+                .selected
+                .as_ref()
+                .map_or(0, |text| text.chars().count());
+        if pair_chars > MAX_PAIR_TEXT_CHARS {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn append_reading_assist_rule<'a>(
+    system_prompt: &mut String,
+    replacements: Option<&'a ReadingAssistReplacements>,
+) -> Option<&'a ReadingAssistReplacements> {
+    let data = replacements.filter(|data| {
+        (!data.order.is_empty() && !data.pairs.is_empty()) || data.omitted_occurrence_count > 0
+    })?;
+    system_prompt.push_str("\n\n");
+    system_prompt.push_str(READING_ASSIST_SOURCE_RULE);
+    system_prompt.push_str(READING_ASSIST_FORMAT);
+    Some(data)
+}
+
+impl ReadingAssistReplacements {
+    pub(crate) fn append_reference(&self, user_content: &mut String) {
+        // Only strings and integer indices are serialized here.
+        let json = serde_json::to_string(self).expect("reading-assist data is JSON-safe");
+        user_content.push_str("\n\n[Reading-assist replacements]\n");
+        user_content.push_str(&json);
+        user_content.push_str("\n[/Reading-assist replacements]");
+    }
+}
+
+/// Said only when the passage has the selection more than once.
+const OCCURRENCE_RULE: &str = "The selected text stands in the passage around it more than once. `selectedOccurrence` quotes the place the reader selected, with the selection between ⟦ and ⟧: explain that one, as its own sentence uses it, and describe no other place as if it were the selected one. Never print these marks.";
+
 pub(super) struct LearningCardInput<'a> {
     pub text: &'a str,
     pub context: Option<&'a str>,
+    pub occurrence: Option<&'a str>,
     pub kind: &'a str,
     pub book_title: Option<&'a str>,
     pub book_author: Option<&'a str>,
     pub chapter: Option<&'a str>,
     pub card_config: &'a str,
+    pub weave_replacements: Option<&'a ReadingAssistReplacements>,
 }
 
 /// The messages `ai_learning_card` sends, and the module shape its answer is
@@ -1063,10 +1257,32 @@ pub(super) fn assemble_learning_card(
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&memory);
     }
-    let user_payload = serde_json::json!({
+    let mut user_payload = serde_json::json!({
         "selectedText": input.text,
         "surroundingContext": input.context,
     });
+    if let Some(occurrence) = input.occurrence.filter(|value| !value.trim().is_empty()) {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(OCCURRENCE_RULE);
+        user_payload["selectedOccurrence"] = occurrence.into();
+    }
+    if let Some(replacements) =
+        append_reading_assist_rule(&mut system_prompt, input.weave_replacements)
+    {
+        user_payload["readingAssistReplacements"] = serde_json::to_value(replacements)
+            .map_err(|error| AppError::Other(error.to_string()))?;
+    }
+    // Last, after everything else in the system prompt.
+    let modules = &request.modules;
+    let translates = modules.iter().any(|m| m.id == "target_translation");
+    if let Some(reminder) = card_language_reminder(
+        &learner.explanation_mode,
+        &learner.cefr,
+        translates.then_some(learner.translation_language.as_str()),
+        modules.iter().any(|m| m.instructions.is_some()),
+    ) {
+        system_prompt.push_str(&reminder);
+    }
     let messages = vec![
         ChatMessage {
             role: "system".to_string(),
@@ -1086,11 +1302,14 @@ pub(super) fn assemble_learning_card(
 pub async fn ai_learning_card(
     text: String,
     context: Option<String>,
+    // Which of several places in the context the reader selected.
+    occurrence: Option<String>,
     kind: String,
     book_title: Option<String>,
     book_author: Option<String>,
     chapter: Option<String>,
     card_config: String,
+    weave_replacements: Option<ReadingAssistReplacements>,
     request_id: String,
     // The card's own retry button, not an automatic one. A hand-pressed retry
     // is the user saying "try anyway" — cooldowns become ordering hints for
@@ -1100,10 +1319,16 @@ pub async fn ai_learning_card(
     // The card's "look up again with <model>" button: this one request goes to
     // that model alone, wherever the lookup route would have sent it.
     profile_id: Option<String>,
+    // This request asks for only some of the card's modules: the card has more
+    // than one answer holds well, or only the lost ones are asked for again.
+    part_of_card: Option<bool>,
     app: AppHandle,
     db: State<'_, Db>,
     secrets: State<'_, Secrets>,
 ) -> AppResult<LearningCardResponse> {
+    if let Some(replacements) = weave_replacements.as_ref() {
+        validate_reading_assist_replacements(replacements)?;
+    }
     checked_learning_text(
         &text,
         LEARNING_CARD_MAX_SOURCE_CHARS,
@@ -1118,22 +1343,32 @@ pub async fn ai_learning_card(
             )?;
         }
     }
+    if let Some(value) = occurrence.as_deref().filter(|value| !value.is_empty()) {
+        checked_learning_text(
+            value,
+            LEARNING_CARD_MAX_CONTEXT_CHARS,
+            "LEARNING_CARD_CONTEXT_INVALID",
+        )?;
+    }
     if request_id.len() > 128 || request_id.trim().is_empty() {
         return Err(AppError::Other("AI_REQUEST_ID_INVALID".to_string()));
     }
-    let (messages, request) = assemble_learning_card(
+    let (messages, mut request) = assemble_learning_card(
         &db,
         &LearningCardInput {
             text: &text,
             context: context.as_deref(),
+            occurrence: occurrence.as_deref(),
             kind: &kind,
             book_title: book_title.as_deref(),
             book_author: book_author.as_deref(),
             chapter: chapter.as_deref(),
             card_config: &card_config,
+            weave_replacements: weave_replacements.as_ref(),
         },
         crate::time::now_ms(),
     )?;
+    request.part_of_card = part_of_card.unwrap_or(false);
     let max_tokens = learning_card_max_tokens(&request);
     ensure_stream_credentials_ready(&db, &secrets)?;
     let stream_event_name = format!("ai-learning-card-chunk-{request_id}");
@@ -1502,6 +1737,122 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_card_names_only_the_modules_it_lost() {
+        let request = default_learning_request("passage").unwrap();
+        let missing = |raw: &str| {
+            let card = parse_learning_card_response(raw, "passage", "x", &request).unwrap();
+            assert_eq!(card.complete, card.missing.is_empty(), "{raw}");
+            card.missing
+        };
+        // `key_terms`, `idioms` and `references` were left out on purpose.
+        assert_eq!(
+            missing(
+                r#"{"modules":{"context_meaning":{"summary":"a"},"grammar_analysis":{"summary":b},"target_translation":{"summary":"d"}}}"#
+            ),
+            ["grammar_analysis"]
+        );
+        assert_eq!(
+            missing(r#"{"modules":{"context_meaning":{"summary":"a","idioms":{"summary":"b"}}}}"#),
+            ["idioms"]
+        );
+        // Cut off: nothing says what the rest would have been.
+        assert_eq!(
+            missing(r#"{"modules":{"context_meaning":{"summary":"a"},"target_translation":{"summ"#),
+            [
+                "target_translation",
+                "grammar_analysis",
+                "key_terms",
+                "idioms",
+                "references"
+            ]
+        );
+        // Cut off after a module left empty on purpose.
+        assert_eq!(
+            missing(
+                r#"{"modules":{"context_meaning":{"summary":"a"},"idioms":{},"target_translation":{"summ"#
+            ),
+            [
+                "target_translation",
+                "grammar_analysis",
+                "key_terms",
+                "references"
+            ]
+        );
+        // Everything was written; only the closing braces are missing.
+        assert!(missing(
+            r#"{"modules":{"context_meaning":{"summary":"a"},"target_translation":{},"grammar_analysis":{},"key_terms":{},"idioms":{},"references":{}"#
+        )
+        .is_empty());
+        // A list closed too soon leaves its later rows outside every module.
+        assert!(!missing(
+            r#"{"modules":{"context_meaning":{"summary":"a"},"target_translation":{},"grammar_analysis":{},"key_terms":{},"references":{},"idioms":{"items":[{"title":"a"}]},{"title":"b"}]}}}"#
+        )
+        .is_empty());
+        // Two missing braces nest two modules.
+        assert_eq!(
+            missing(
+                r#"{"modules":{"context_meaning":{"summary":"a","grammar_analysis":{"summary":"b","idioms":{"summary":"c"}}}}}"#
+            ),
+            ["grammar_analysis", "idioms"]
+        );
+        // A field of a row that is named like a module is not that module, and
+        // a module that is there in its own place is not lost.
+        let mut word = default_learning_request("word").unwrap();
+        for (module, id) in word
+            .modules
+            .iter_mut()
+            .zip(["context_meaning", "synonyms", "usage"])
+        {
+            module.id = id.to_string();
+        }
+        word.modules.truncate(3);
+        for raw in [
+            r#"{"modules":{"context_meaning":{"summary":"a"},"synonyms":{"items":[{"title":"glad","usage":"formal"}]},"usage":{"summary":"c"}}}"#,
+            r#"{"modules":{"context_meaning":{"summary":"a"},"synonyms":{"items":[{"title":"glad","usage":"formal"}]}}}"#,
+            r#"{"modules":{"context_meaning":{"summary":"a"},"synonyms":{"summary":"b","usage":"formal"},"usage":{"summary":"c"}}}"#,
+        ] {
+            let card = parse_learning_card_response(raw, "word", "x", &word).unwrap();
+            assert!(card.complete && card.missing.is_empty(), "{raw}");
+        }
+        // A stray quote in one module swallows the next.
+        assert_eq!(
+            missing(
+                r#"{"modules":{"context_meaning":{"summary":"ok"},"grammar_analysis":{"summary":"x"y"},"target_translation":{"summary":"z"w"}}}"#
+            ),
+            ["target_translation", "grammar_analysis"]
+        );
+        assert!(missing(r#"{"modules":{"context_meaning":{"summary":"a"}}}"#).is_empty());
+    }
+
+    #[test]
+    fn part_of_a_card_may_have_nothing_to_say() {
+        let mut request = default_learning_request("passage").unwrap();
+        let empty = r#"{"modules":{"idioms":{}}}"#;
+        assert!(parse_learning_card_response(empty, "passage", "x", &request).is_err());
+        request.part_of_card = true;
+        let card = parse_learning_card_response(empty, "passage", "x", &request).unwrap();
+        assert!(card.complete && card.modules.is_empty());
+        // Silence, an answer cut off and one written wrong are still failures.
+        // So is one whose content is outside `modules`.
+        for raw in [
+            "",
+            r#"{"modules":{"#,
+            r#"{"modules":{}"#,
+            r#"{"modules":{"idioms":7}}"#,
+            r#"{"modules":{},"idioms":{"summary":"a"}}"#,
+            r#"{"modules":{},"modules":{"idioms":{"summary":"a"}}}"#,
+            r#"{"modules":{},"summary":"a"}"#,
+            r#"{"modules":{},"card":{"idioms":{"summary":"a"}}}"#,
+            r#"{"modules":{}} {"modules":{"idioms":{"summary":"a"}}}"#,
+        ] {
+            assert!(
+                parse_learning_card_response(raw, "passage", "x", &request).is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn learning_protocol_allows_an_intentionally_empty_or_omitted_module() {
         let request = default_learning_request("passage").unwrap();
         for raw in [
@@ -1582,6 +1933,7 @@ mod tests {
             example_count: 1,
             key_term_count: 3,
             default_density: "standard".to_string(),
+            part_of_card: false,
         };
         for case in fixture["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
@@ -1847,6 +2199,185 @@ mod tests {
     }
 
     #[test]
+    fn the_language_of_a_card_is_the_last_thing_said() {
+        let replacements = ReadingAssistReplacements {
+            pairs: vec![LearningCardReplacement {
+                english: "notice".to_string(),
+                original: "注意到".to_string(),
+                kind: "word".to_string(),
+                selected: None,
+            }],
+            order: vec![[0, 1]],
+            omitted_occurrence_count: 0,
+        };
+        let ending = |settings: &[(&str, &str)]| {
+            let (_dir, db) = library_with_settings(settings);
+            let input = LearningCardInput {
+                text: "notice",
+                context: Some("notice"),
+                occurrence: Some("⟦notice⟧ this notice"),
+                kind: "word",
+                book_title: Some("A Plain Day"),
+                book_author: Some("Lantern"),
+                chapter: Some("Chapter 1"),
+                card_config: "",
+                weave_replacements: Some(&replacements),
+            };
+            let (messages, request) = assemble_learning_card(&db, &input, 0).unwrap();
+            let own = request.modules.iter().any(|m| m.id == "target_translation");
+            let system = messages[0].content.clone();
+            (system.rsplit("\n\n").next().unwrap().to_string(), own)
+        };
+        for settings in [
+            [
+                ("explanation_mode", "adaptive_bilingual"),
+                ("cefr_level", "B1"),
+            ],
+            [("explanation_mode", "chinese"), ("cefr_level", "B1")],
+        ] {
+            let (last, own) = ending(&settings);
+            let (mode, level) = (settings[0].1, settings[1].1);
+            let wanted = card_language_reminder(mode, level, own.then_some("zh"), false).unwrap();
+            assert_eq!(last, wanted.trim_start(), "{mode}");
+        }
+        let (last, _) = ending(&[("explanation_mode", "english_by_level")]);
+        assert!(!last.contains("settle the language"));
+    }
+
+    #[test]
+    fn learning_card_messages_include_reading_assist_source_only_for_replacements() {
+        let (_dir, db) = library_with_settings(&[]);
+        let replacements = ReadingAssistReplacements {
+            pairs: vec![LearningCardReplacement {
+                english: "notice".to_string(),
+                original: "注意到".to_string(),
+                kind: "word".to_string(),
+                selected: None,
+            }],
+            order: vec![[0, 1]],
+            omitted_occurrence_count: 0,
+        };
+        let (with_swap, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "notice",
+                context: Some("notice"),
+                occurrence: None,
+                kind: "word",
+                book_title: None,
+                book_author: None,
+                chapter: None,
+                card_config: "",
+                weave_replacements: Some(&replacements),
+            },
+            0,
+        )
+        .unwrap();
+        assert!(with_swap[0].content.contains(READING_ASSIST_SOURCE_RULE));
+        assert!(!with_swap[1].content.contains(READING_ASSIST_SOURCE_RULE));
+        assert!(with_swap[1].content.contains("readingAssistReplacements"));
+        assert!(with_swap[1].content.contains("注意到"));
+
+        let (without_swap, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "notice",
+                context: Some("notice"),
+                occurrence: None,
+                kind: "word",
+                book_title: None,
+                book_author: None,
+                chapter: None,
+                card_config: "",
+                weave_replacements: None,
+            },
+            0,
+        )
+        .unwrap();
+        assert!(!without_swap[0].content.contains(READING_ASSIST_SOURCE_RULE));
+        assert!(!without_swap[1]
+            .content
+            .contains("readingAssistReplacements"));
+    }
+
+    #[test]
+    fn compact_selection_mappings_keep_legal_long_sentence_and_repeated_word_requests_valid() {
+        let sentence_pairs = (1..=88)
+            .map(|day| {
+                serde_json::json!({
+                    "kind": "sentence",
+                    "english": format!("On day {day}, they went for another walk together along the bank of the river."),
+                    "original": format!("第{day}天他们又一起去了河边散步。"),
+                })
+            })
+            .collect::<Vec<_>>();
+        let sentence_text = (1..=88)
+            .map(|day| format!("On day {day}, they went for another walk together along the bank of the river."))
+            .collect::<String>();
+        assert_eq!(sentence_text.chars().count(), 6_591);
+        checked_learning_text(
+            &sentence_text,
+            LEARNING_CARD_MAX_SOURCE_CHARS,
+            "CUSTOM_ACTION_SOURCE_INVALID",
+        )
+        .unwrap();
+        checked_learning_text(
+            &"天".repeat(800),
+            LEARNING_CARD_MAX_CONTEXT_CHARS,
+            "CUSTOM_ACTION_CONTEXT_INVALID",
+        )
+        .unwrap();
+        let sentence_mapping: ReadingAssistReplacements =
+            serde_json::from_value(serde_json::json!({
+                "pairs": sentence_pairs,
+                "order": (0..88).map(|index| vec![index, 1]).collect::<Vec<_>>(),
+                "omittedOccurrenceCount": 0,
+            }))
+            .unwrap();
+        validate_reading_assist_replacements(&sentence_mapping).unwrap();
+        assert!(sentence_mapping
+            .pairs
+            .iter()
+            .all(|pair| pair.selected.is_none()));
+
+        let repeated_text = "go".repeat(2_001);
+        assert_eq!(repeated_text.chars().count(), 4_002);
+        checked_learning_text(
+            &repeated_text,
+            LEARNING_CARD_MAX_SOURCE_CHARS,
+            "CUSTOM_ACTION_SOURCE_INVALID",
+        )
+        .unwrap();
+        checked_learning_text(
+            &"天".repeat(800),
+            LEARNING_CARD_MAX_CONTEXT_CHARS,
+            "CUSTOM_ACTION_CONTEXT_INVALID",
+        )
+        .unwrap();
+        let repeated_mapping: ReadingAssistReplacements =
+            serde_json::from_value(serde_json::json!({
+                "pairs": [{ "kind": "word", "english": "go", "original": "出去。" }],
+                "order": [[0, 2_001]],
+                "omittedOccurrenceCount": 0,
+            }))
+            .unwrap();
+        validate_reading_assist_replacements(&repeated_mapping).unwrap();
+
+        let summary_only = ReadingAssistReplacements {
+            pairs: Vec::new(),
+            order: Vec::new(),
+            omitted_occurrence_count: 17,
+        };
+        validate_reading_assist_replacements(&summary_only).unwrap();
+        let mut system = String::from("stable prefix");
+        assert!(append_reading_assist_rule(&mut system, Some(&summary_only)).is_some());
+        assert!(system.contains(READING_ASSIST_SOURCE_RULE));
+        let mut reference = String::new();
+        summary_only.append_reference(&mut reference);
+        assert!(reference.contains("omittedOccurrenceCount") && reference.contains("17"));
+    }
+
+    #[test]
     fn learning_card_injects_reader_profile_in_stable_prefix_ahead_of_book_and_memory() {
         let (_dir, db) = library_with_settings(&[
             ("language", "zh-CN"),
@@ -1888,11 +2419,13 @@ mod tests {
             &LearningCardInput {
                 text: "insufferable",
                 context: Some("A sense of insufferable gloom pervaded my spirit."),
+                occurrence: None,
                 kind: "word",
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1922,11 +2455,13 @@ mod tests {
             &LearningCardInput {
                 text: "melancholy",
                 context: Some("Within view of the melancholy House of Usher."),
+                occurrence: None,
                 kind: "word",
                 book_title: Some("Another Novel"),
                 book_author: Some("Another Author"),
                 chapter: Some("Chapter 9"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1941,11 +2476,13 @@ mod tests {
             &LearningCardInput {
                 text: "gloom",
                 context: Some("A sense of insufferable gloom pervaded my spirit."),
+                occurrence: None,
                 kind: "word",
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1955,11 +2492,13 @@ mod tests {
             &LearningCardInput {
                 text: "pervaded",
                 context: Some("A sense of insufferable gloom pervaded my spirit."),
+                occurrence: None,
                 kind: "word",
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1976,11 +2515,13 @@ mod tests {
                 &LearningCardInput {
                     text: "insufferable gloom",
                     context: Some("A sense of insufferable gloom pervaded my spirit."),
+                    occurrence: None,
                     kind,
                     book_title: Some("The House of Usher"),
                     book_author: Some("Edgar Allan Poe"),
                     chapter: Some("Chapter 1"),
                     card_config: "",
+                    weave_replacements: None,
                 },
                 NOW_MS,
             )
@@ -2006,11 +2547,13 @@ mod tests {
         let input = LearningCardInput {
             text: "wry",
             context: Some("The woman at the counter gave him a wry smile."),
+            occurrence: None,
             kind: "word",
             book_title: Some("A Plain Day"),
             book_author: Some("Lantern"),
             chapter: Some("Chapter 1"),
             card_config: "",
+            weave_replacements: None,
         };
 
         let (empty_msgs, _) = assemble_learning_card(&db_empty, &input, 0).unwrap();
@@ -2021,6 +2564,37 @@ mod tests {
         assert_eq!(empty_msgs[0].content, off_msgs[0].content);
         assert!(!empty_msgs[0].content.contains("[Reader profile]"));
         assert!(!empty_msgs[0].content.contains("Prefer etymology"));
+    }
+
+    #[test]
+    fn the_selected_place_is_named_only_when_the_passage_repeats_the_word() {
+        let (_dir, db) = library_with_settings(&[]);
+        let ask = |occurrence| {
+            let input = LearningCardInput {
+                text: "bank",
+                context: Some("The bank stood on the river bank."),
+                occurrence,
+                kind: "word",
+                book_title: None,
+                book_author: None,
+                chapter: None,
+                card_config: "",
+                weave_replacements: None,
+            };
+            assemble_learning_card(&db, &input, 0).unwrap().0
+        };
+        let repeated = ask(Some("The bank stood on the river ⟦bank⟧."));
+        assert!(repeated[0].content.contains(OCCURRENCE_RULE));
+        let sent: serde_json::Value = serde_json::from_str(&repeated[1].content).unwrap();
+        assert_eq!(
+            sent["selectedOccurrence"],
+            "The bank stood on the river ⟦bank⟧."
+        );
+        for once in [None, Some("")] {
+            let messages = ask(once);
+            assert!(!messages[0].content.contains("selectedOccurrence"));
+            assert!(!messages[1].content.contains("selectedOccurrence"));
+        }
     }
 
     #[test]
@@ -2050,11 +2624,13 @@ mod tests {
             &LearningCardInput {
                 text: "dreary",
                 context: Some("Through a singularly dreary tract of country."),
+                occurrence: None,
                 kind: "word",
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             0,
         )
@@ -2067,6 +2643,7 @@ mod tests {
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
+                weave_replacements: None,
             },
         );
 

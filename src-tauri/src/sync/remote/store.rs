@@ -99,10 +99,14 @@ pub enum RemoteError {
     /// Any other 5xx after retries.
     #[error("server error {0}")]
     Server(u16),
-    /// 401 or 403: the user name or password (app password on 坚果云) is wrong
-    /// or no longer valid.
+    /// 401: the user name or password (app password on 坚果云) is wrong or no
+    /// longer valid.
     #[error("sign-in rejected")]
     Auth,
+    /// 403: the account may not do this here. Some drives also answer a wrong
+    /// password this way, so sync treats it as [`RemoteError::Auth`].
+    #[error("not allowed")]
+    Forbidden,
     #[error("not found")]
     NotFound,
     /// The file is not what the caller expected ([`Expect`]). For this
@@ -155,6 +159,7 @@ impl RemoteError {
             RemoteError::Offline(_)
                 | RemoteError::Throttled { .. }
                 | RemoteError::Auth
+                | RemoteError::Forbidden
                 | RemoteError::Full
         )
     }
@@ -178,7 +183,7 @@ impl RemoteError {
             RemoteError::Offline(_) => "offline",
             RemoteError::Throttled { .. } => "throttled",
             RemoteError::Server(_) => "server_error",
-            RemoteError::Auth => "auth",
+            RemoteError::Auth | RemoteError::Forbidden => "auth",
             RemoteError::NotFound => "not_found",
             RemoteError::Precondition(_) => "precondition",
             RemoteError::TooLarge { .. } => "too_large",

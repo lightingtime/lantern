@@ -81,7 +81,12 @@ function mergeAbbreviationBreaks(spans: SentenceSpan[], text: string): SentenceS
  * chosen on the user's behalf must not be one that spends their money. Picking
  * it explicitly still works, and always has.
  */
-export function planSources(kind: SpeechKind, settings: SpeechSettings): SpeechRoute[] {
+export function planSources(kind: SpeechKind, settings: SpeechSettings, language = "en"): SpeechRoute[] {
+  if (settings.source === "custom" && settings.protocol) {
+    return settings.protocol === "mimo" && settings.mimo?.consent && (language === "zh" || language === "en")
+      ? ["custom", "system"] : ["system"];
+  }
+  if (language !== "en") return ["system"];
   switch (settings.source) {
     case "auto":
       // A short selection asks the dictionary first because its recordings are

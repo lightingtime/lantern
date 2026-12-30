@@ -10,10 +10,15 @@ import { Presence, presencePortal } from "./presence";
 import { openSettings } from "./settings-open";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import {
-  formatShelfAutoRunningLine,
+  formatShelfAutoDoneLine,
+  formatShelfCardProgress,
+  skippedPartsOf,
+  type ShelfAutoActions,
   type ShelfAutoItem,
   type ShelfAutoView,
 } from "../hooks/useShelfAutoStatus";
+import { chapterUnit } from "../utils/shelfChapters";
+import ShelfChapterDetails, { ReadyRing, type OnPrepare } from "./ShelfChapterDetails";
 import { aiFailureOf, aiFailureSentence } from "../utils/aiFailure";
 
 /** The wait mark: the progress ring's track, dashed. Same 12px slot as the small spinner. */
@@ -27,7 +32,7 @@ function WaitRing() {
 
 /**
  * The line under a book's title while background work gets it ready: 整理中
- * 3/5 · 等待整理 · 整理好了 · 整理停下了 · 查看. A button of its own (the
+ * 3/5 · 等待整理 · 稍后接着整理 · 已暂停 · 整理好了 · 整理停下了 · 查看. A button of its own (the
  * cover still opens the book) that opens the per-job list.
  *
  * `compact` is the phone's three-across shelf, where 「整理中 3/5」 becomes
@@ -37,41 +42,65 @@ export default function ShelfAutoStatusLine({
   view,
   title,
   compact = false,
-  onRetry,
+  actions,
+  onPrepare,
   className = "",
 }: {
   view: ShelfAutoView;
   title: string;
   compact?: boolean;
-  onRetry: () => void;
+  actions: ShelfAutoActions;
+  onPrepare: OnPrepare;
   className?: string;
 }) {
   const { t, i18n } = useTranslation();
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const { chapters } = view;
+  // How far the chosen chapters are; of a book at rest or ready, in grey.
+  const chaptersLine = chapters && chapters.count > 0 && !(compact && view.paused) && (view.paused || view.state === "running" || view.state === "done")
+    ? t(`shelfAuto.range.line.${compact ? "short" : view.paused ? "paused" : view.state}`, {
+      done: view.state === "done" ? chapters.ready : chapters.done,
+      total: view.state === "done" ? chapters.count : chapters.total,
+      unit: chapterUnit(chapters, t),
+    })
+    : null;
+  const runningLine = chaptersLine ?? (view.paused ? t("shelfAuto.paused") : null) ?? (view.state === "running" ? formatShelfCardProgress(view, t, i18n.language, compact) : null);
+  const spokenLine = runningLine ?? (view.state === "done" ? formatShelfAutoDoneLine(view, t) : t(`shelfAuto.state.${view.state}`));
 
   let content: React.ReactNode;
-  if (view.state === "running") {
+  if (view.paused || (chapters && view.state === "done")) {
+    content = (
+      <>
+        {chapters && chapters.count > 0
+          ? view.state === "done"
+            ? <ReadyRing done={chapters.ready} total={chapters.count} />
+            : <ReadyRing done={chapters.done} total={chapters.total} />
+          : <WaitRing />}
+        <span className="truncate tabular-nums">{runningLine}</span>
+      </>
+    );
+  } else if (view.state === "running") {
     content = (
       <>
         <Spinner size="sm" className="text-accent-text" fallback={<WaitRing />} />
         <span className="truncate tabular-nums">
-          {formatShelfAutoRunningLine(view, t, i18n.language, compact)}
+          {runningLine}
         </span>
       </>
     );
-  } else if (view.state === "queued") {
+  } else if (view.state === "queued" || view.state === "retrying") {
     content = (
       <>
         <WaitRing />
-        <span className="truncate">{compact ? t("shelfAuto.queuedShort") : t("shelfAuto.queued")}</span>
+        <span className="truncate">{t(`shelfAuto.${view.state}${compact ? "Short" : ""}`)}</span>
       </>
     );
   } else if (view.state === "done") {
     content = (
       <span className="flex min-w-0 items-center gap-1 text-success-text">
         <Check size={12} className="shrink-0" />
-        <span className="truncate">{t("shelfAuto.done")}</span>
+        <span className="truncate tabular-nums">{formatShelfAutoDoneLine(view, t, compact)}</span>
       </span>
     );
   } else {
@@ -95,7 +124,7 @@ export default function ShelfAutoStatusLine({
         type="button"
         data-shelf-auto={view.state}
         aria-haspopup="dialog"
-        aria-label={`${t("shelfAuto.heading")}: ${t(`shelfAuto.state.${view.state}`)}`}
+        aria-label={`${t("shelfAuto.heading")}: ${spokenLine}`}
         onClick={(event) => {
           event.stopPropagation();
           setAnchor(event.currentTarget.getBoundingClientRect());
@@ -114,10 +143,8 @@ export default function ShelfAutoStatusLine({
             setAnchor(null);
             buttonRef.current?.focus();
           }}
-          onRetry={() => {
-            setAnchor(null);
-            onRetry();
-          }}
+          actions={actions}
+          onPrepare={onPrepare}
         />
       )}</Presence>
     </>
@@ -127,6 +154,10 @@ export default function ShelfAutoStatusLine({
 function itemValue(item: ShelfAutoItem, t: (key: string, values?: Record<string, unknown>) => string) {
   if (item.state === "done") return <span className="text-success-text">{t("shelfAuto.item.done")}</span>;
   if (item.state === "failed") return <span className="text-danger-text">{t("shelfAuto.item.stopped")}</span>;
+  if (item.state === "retrying") return <span>{t("shelfAuto.item.retrying")}</span>;
+  if (item.state === "skipped") {
+    return <span className="tabular-nums">{skippedPartsOf(item, t) ?? t("shelfAuto.item.skipped")}</span>;
+  }
   if (item.total) {
     const key = item.job === "grounding_context" ? "shelfAuto.item.passages" : "shelfAuto.item.chapters";
     return <span className="tabular-nums">{t(key, { done: item.done ?? 0, total: item.total })}</span>;
@@ -147,25 +178,47 @@ function ShelfAutoDetails({
   title,
   anchor,
   onClose,
-  onRetry,
+  actions: given,
+  onPrepare,
 }: {
   view: ShelfAutoView;
   title: string;
   anchor: DOMRect;
   onClose: () => void;
-  onRetry: () => void;
+  actions: ShelfAutoActions;
+  onPrepare: OnPrepare;
 }) {
   const { t } = useTranslation();
   const coarse = useCoarsePointer();
   const total = view.items.length;
-  const stoppedOn = view.items.find((item) => item.state === "failed" && item.error);
+  const { chapters } = view;
+  // Each button is an answer: the panel goes, and the line says what came of it.
+  const actions = {
+    retry: (id: string) => { onClose(); given.retry(id); },
+    pause: (id: string) => { onClose(); given.pause(id); },
+    goOn: (id: string) => { onClose(); given.goOn(id); },
+  };
+  const stoppedOn = view.items.find((item) => item.state === view.state && item.error);
+  const skipped = view.items.some((item) => item.state === "skipped");
+  const error = stoppedOn?.error ?? chapters?.error;
+  // Not the model's doing: the file gave no text (`chapters::cannot_be_read`).
+  const unreadable = error === "AI_INDEX_NOT_READY";
   const reason = view.hold
     ? aiFailureSentence({ kind: view.hold.kind as never, code: null, services: [view.hold] }, t)
-    : stoppedOn
-      ? aiFailureSentence(aiFailureOf(stoppedOn.error), t)
-      : null;
+    : unreadable
+      ? t("shelfAuto.unreadable")
+      : error
+        ? aiFailureSentence(aiFailureOf(error), t)
+        : null;
+  const toSettings = () => {
+    onClose();
+    openSettings(view.hold ? { section: "services", view: "models" } : "autoAnalysis");
+  };
 
-  const body = (
+  const body = chapters ? (
+    <ShelfChapterDetails view={view} chapters={chapters} reason={reason} actions={actions}
+      onPrepare={(run) => { onClose(); onPrepare(run); }} onSettings={unreadable && !view.hold ? undefined : toSettings} />
+  ) : (
     <div className="flex flex-col">
       <p className="text-caption text-text-secondary">
         {t("shelfAuto.summary", { done: view.finished, total })}
@@ -178,21 +231,50 @@ function ShelfAutoDetails({
           </li>
         ))}
       </ul>
-      {view.state === "failed" && (
+      {view.paused && <p className="mt-2 text-caption text-text-secondary">{t("shelfAuto.pausedNote")}</p>}
+      {(view.paused || view.state === "running" || view.state === "queued") && (
+        <div className="mt-3 flex justify-end">
+          <Button variant="secondary" size="sm" onClick={() => (view.paused ? actions.goOn : actions.pause)(view.bookId)}>
+            {t(view.paused ? "shelfAuto.goOn" : "shelfAuto.pause")}
+          </Button>
+        </div>
+      )}
+      {view.state === "retrying" && !view.paused && (
+        <>
+          {reason && <p className="mt-2 text-caption text-text-secondary">{reason}</p>}
+          <p className="mt-1 text-caption text-text-secondary">{t("shelfAuto.retryingNote")}</p>
+          <div className="mt-3 flex justify-end gap-2">
+            <Button variant="ghost" size="sm" onClick={() => actions.retry(view.bookId)}>
+              {t("shelfAuto.retryNow")}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => actions.pause(view.bookId)}>
+              {t("shelfAuto.pause")}
+            </Button>
+          </div>
+        </>
+      )}
+      {view.state === "done" && skipped && (
+        <>
+          <p className="mt-2 text-caption text-text-secondary">{t("shelfAuto.skippedNote")}</p>
+          <div className="mt-3 flex justify-end">
+            <Button variant="secondary" size="sm" onClick={() => actions.retry(view.bookId)}>
+              {t("common.retry")}
+            </Button>
+          </div>
+        </>
+      )}
+      {view.state === "failed" && !view.paused && (
         <>
           {reason && <p className="mt-2 text-caption text-danger-text">{reason}</p>}
           <div className="mt-3 flex justify-end gap-2">
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => {
-                onClose();
-                openSettings(view.hold ? { section: "services", view: "models" } : "autoAnalysis");
-              }}
+              onClick={toSettings}
             >
               {t("ai.failure.action.settings")}
             </Button>
-            <Button variant="secondary" size="sm" onClick={onRetry}>
+            <Button variant="secondary" size="sm" onClick={() => actions.retry(view.bookId)}>
               {t("common.retry")}
             </Button>
           </div>

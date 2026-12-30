@@ -25,6 +25,9 @@ import { CELLULAR_CONSENT_SETTING_KEY, type CellularDownloadConsent } from "./us
  * on a deny. `useBookAvailability.ts` is the other caller: its poll on an
  * ordinary open nudges iCloud too, so it goes through the same gate and the
  * same dialog.
+ *
+ * `LibraryDriveBrowser.tsx` asks it too: a book taken from the reader's own
+ * drive uses mobile data just the same, so it shares the gate and the answer.
  */
 export function useCellularDownloadConsent() {
   const { t } = useTranslation();

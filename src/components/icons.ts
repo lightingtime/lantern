@@ -102,6 +102,7 @@ import {
   LockKeyIcon,
   MagnifyingGlassIcon,
   MagnifyingGlassMinusIcon,
+  MegaphoneSimpleIcon,
   MinusIcon,
   MonitorIcon,
   MoonIcon,
@@ -310,6 +311,7 @@ export const Loader2 = ink(CircleNotchIcon);
 export const LockKeyhole = ink(LockKeyIcon);
 export const LogIn = ink(SignInIcon);
 export const LogOut = ink(SignOutIcon);
+export const Megaphone = ink(MegaphoneSimpleIcon);
 export const MessageCircleQuestion = ink(ChatCircleDotsIcon);
 export const MessageSquare = ink(ChatIcon);
 export const MessageSquareMore = ink(ChatCircleDotsIcon);

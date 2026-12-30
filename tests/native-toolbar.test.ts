@@ -73,16 +73,16 @@ describe("native-toolbar BookDetails CTA copy across all 3 book states", () => {
 describe("native-toolbar BookDetails top-bar UIMenu & action dispatch", () => {
   it("builds inline action and destructive delete groups and dispatches all actions", () => {
     const menu = buildBookDetailsMoreMenu({
-      prepareWholeBook: "整理整本书",
+      prepareBook: "整理这本书",
       editInfo: "编辑信息",
       deleteBook: "删除这本书",
-    });
+    }, [[{ id: "prepare:all", label: "整理整本书", hint: "第 1–364 章" }]]);
 
     assert.equal(menu.length, 2);
     assert.equal(menu[0].inline, true);
     assert.deepEqual(
       menu[0].children?.map((n) => n.id),
-      [BOOK_DETAILS_MENU_ACTION.PREPARE_WHOLE_BOOK, BOOK_DETAILS_MENU_ACTION.EDIT_INFO],
+      ["prepare", BOOK_DETAILS_MENU_ACTION.EDIT_INFO],
     );
     assert.equal(menu[1].inline, true);
     assert.equal(menu[1].children?.[0]?.id, BOOK_DETAILS_MENU_ACTION.DELETE);
@@ -91,7 +91,7 @@ describe("native-toolbar BookDetails top-bar UIMenu & action dispatch", () => {
     const log: string[] = [];
     const handlers = {
       onBack: () => log.push("back"),
-      onPrepareWholeBook: () => log.push("prepare"),
+      onPrepareRow: (id: string) => log.push(id),
       onEditInfo: () => log.push("edit"),
       onDelete: () => log.push("delete"),
     };
@@ -99,7 +99,7 @@ describe("native-toolbar BookDetails top-bar UIMenu & action dispatch", () => {
     assert.equal(dispatchBookDetailsNavAction({ actionId: BOOK_DETAILS_NAV_ACTION.BACK }, handlers), true);
     assert.equal(
       dispatchBookDetailsNavAction(
-        { actionId: BOOK_DETAILS_NAV_ACTION.MORE, menuItemId: BOOK_DETAILS_MENU_ACTION.PREPARE_WHOLE_BOOK },
+        { actionId: BOOK_DETAILS_NAV_ACTION.MORE, menuItemId: "prepare:all" },
         handlers,
       ),
       true,
@@ -119,7 +119,7 @@ describe("native-toolbar BookDetails top-bar UIMenu & action dispatch", () => {
       true,
     );
     assert.equal(dispatchBookDetailsNavAction({ actionId: "sync" }, handlers), false);
-    assert.deepEqual(log, ["back", "prepare", "edit", "delete"]);
+    assert.deepEqual(log, ["back", "prepare:all", "edit", "delete"]);
   });
 });
 
@@ -133,7 +133,7 @@ describe("native-toolbar Home P2-1 shelf UIMenu & persistence callbacks", () => 
     columnsThree: "3 列",
     columnsTwo: "2 列",
     columnsList: "列表",
-    arrange: "整理顺序",
+    arrange: "调整顺序",
     arrangeDone: "完成",
   };
 

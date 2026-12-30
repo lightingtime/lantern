@@ -29,6 +29,8 @@ export interface SheetReleaseInput {
   velocity: number;
   /** Height of the box the sheet rises into (the viewport above the keyboard). */
   containerHeight: number;
+  /** The half stop's height, px, when a keyboard raises it (`halfStopHeight`). */
+  half?: number;
   /**
    * Whether an upward drag/flick may expand a `half` sheet to `full`.
    * True on the grabber handle; false on content scroll-handoff so canceling a
@@ -43,6 +45,8 @@ export const FLICK_VELOCITY = 0.5;
 export const CLOSE_DISTANCE = 80;
 /** Mirrors the sheet's `h-[55%]`. */
 export const HALF_FRACTION = 0.55;
+/** Mirrors the sheet's `min-h` while one of its text fields has focus. */
+export const TYPING_HALF_FLOOR = 232;
 /** What the tall stop leaves uncovered at the top, on top of the safe area. */
 export const FULL_TOP_GAP = 12;
 /** Critically-damped angular frequency (rad/s) for sheet entrance and detent settles. */
@@ -54,6 +58,16 @@ export const SCROLL_HANDOFF_SLOP = 6;
 /** Tolerance (px) for treating subpixel scrollTop values as scrolled to top. */
 export const SCROLL_TOP_EPSILON = 0.5;
 
+/**
+ * The half stop's height. With a keyboard up on a small phone 55% of what is
+ * left is shorter than the header, a quote and the message box, so a sheet
+ * being typed in has a floor.
+ */
+export function halfStopHeight(container: number, typing: boolean): number {
+  const half = container * HALF_FRACTION;
+  return typing ? Math.max(half, Math.min(TYPING_HALF_FLOOR, container - FULL_TOP_GAP)) : half;
+}
+
 export function resolveSheetRelease(input: SheetReleaseInput): SheetDetent | "close" {
   const { detents, detent, startHeight, velocity, containerHeight, allowExpand = true } = input;
   const dy = allowExpand ? input.dy : Math.max(0, input.dy);
@@ -64,7 +78,7 @@ export function resolveSheetRelease(input: SheetReleaseInput): SheetDetent | "cl
     return flickDown || dy > CLOSE_DISTANCE ? "close" : detent;
   }
 
-  const half = containerHeight * HALF_FRACTION;
+  const half = input.half ?? halfStopHeight(containerHeight, false);
   const end = startHeight - dy;
 
   if (flickUp) return allowExpand ? "full" : detent;
@@ -85,12 +99,12 @@ export function resolveSheetRelease(input: SheetReleaseInput): SheetDetent | "cl
  * started. Content-handoff drags clamp upward travel at `dy = 0`.
  */
 export function sheetDragGeometry(
-  drag: { startHeight: number; container: number; dy: number; source?: SheetDragSource },
+  drag: { startHeight: number; container: number; dy: number; source?: SheetDragSource; half?: number },
   detents: boolean,
 ): { height: number; shift: number } {
   const effectiveDy = drag.source === "content" ? Math.max(0, drag.dy) : drag.dy;
   if (!detents) return { height: drag.startHeight, shift: Math.max(0, effectiveDy) };
-  const half = drag.container * HALF_FRACTION;
+  const half = drag.half ?? halfStopHeight(drag.container, false);
   const target = Math.min(drag.container - FULL_TOP_GAP, drag.startHeight - effectiveDy);
   const height = Math.max(Math.min(half, drag.startHeight), target);
   return { height, shift: Math.max(0, height - target) };
@@ -252,8 +266,11 @@ export function sheetRecedeProgress(
 }
 
 /** Which detent stop a live drag height currently sits in (half vs full), for越档 haptic tick. */
-export function sheetDetentZone(visibleHeight: number, containerHeight: number): SheetDetent {
-  const half = containerHeight * HALF_FRACTION;
+export function sheetDetentZone(
+  visibleHeight: number,
+  containerHeight: number,
+  half = halfStopHeight(containerHeight, false),
+): SheetDetent {
   return visibleHeight > (half + containerHeight) / 2 ? "full" : "half";
 }
 

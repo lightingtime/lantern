@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
 import Dialog from "../ui/Dialog";
-import { isResetConfirmed, type ResetDataSummary, type ResetStep } from "./reset-data";
+import { isResetConfirmed, resetSyncNote, type ResetDataSummary, type ResetStep } from "./reset-data";
 
 interface ResetDataDialogProps {
   step: Exclude<ResetStep, "closed">;
@@ -42,6 +42,7 @@ export default function ResetDataDialog({
   }, [step]);
 
   const confirmed = isResetConfirmed(typed);
+  const syncNote = resetSyncNote(summary);
 
   const title = step === "explain"
     ? t("settings.reset.step1Title")
@@ -84,9 +85,9 @@ export default function ResetDataDialog({
               <li>{t("settings.reset.itemAi")}</li>
               <li>{t("settings.reset.itemSettings")}</li>
             </ul>
-            {summary.syncEnabled && (
+            {syncNote && (
               <p className="mt-3 rounded-md border border-border bg-bg-input px-3 py-2 text-caption leading-5 text-text-secondary">
-                {t("settings.reset.syncNote")}
+                {t(syncNote.key, { count: syncNote.count })}
               </p>
             )}
             {onOpenBackup && (

@@ -12,7 +12,7 @@
 
 ## 0. 2026-12-05 核对结果
 
-Linux 上跑的是真应用：`main` 的 `a6e1afb5` 加上同一天的 CSP 改动，打成调试正式包（`npx tauri build --debug --no-bundle`，用正式 CSP），Xvfb + tauri-driver 操作，Calibre 是 Ubuntu 源里的 7.6。书按第 2 节从公开的 `pride.epub` 现转，用 MCP 的 `import_books` 导入（文件对话框和拖放没法自动化），数据目录是一次性的临时目录。截图在项目文件 `audit-2026-12-05/impl-D/17-linux-acceptance/`。
+Linux 上跑的是真应用：`main` 的 `a6e1afb5` 加上同一天的 CSP 改动，打成调试正式包（`npm run tauri build -- --debug --no-bundle`，用正式 CSP），Xvfb + tauri-driver 操作，Calibre 是 Ubuntu 源里的 7.6。书按第 2 节从公开的 `pride.epub` 现转，用 MCP 的 `import_books` 导入（文件对话框和拖放没法自动化），数据目录是一次性的临时目录。截图在项目文件 `audit-2026-12-05/impl-D/17-linux-acceptance/`。
 
 | 用例 | 自动测试 | Linux 真应用（12-05） | Mac |
 |---|---|---|---|
@@ -41,7 +41,7 @@ Linux 上跑的是真应用：`main` 的 `a6e1afb5` 加上同一天的 CSP 改�
 
 ## 2. 前置条件
 
-- macOS 真机，用打包产物：正式包，或 `npx tauri build --debug --no-bundle` 打的调试包（`src-tauri/target/debug/lantern`）。**不要用 `npm run tauri dev`**：开发模式下页面不带 CSP，7 月那次所有 foliate 格式都打不开的问题在开发模式下看不到。
+- macOS 真机，用打包产物：正式包，或 `npm run tauri build -- --debug --no-bundle` 打的调试包（`src-tauri/target/debug/lantern`）。**不要用 `npm run tauri dev`**：开发模式下页面不带 CSP，7 月那次所有 foliate 格式都打不开的问题在开发模式下看不到。
 - **Calibre**（含命令行工具 `ebook-convert`）。标准安装到 `/Applications/calibre.app` 即可，探测顺序：`PATH` → `/opt/homebrew/bin` → `/usr/local/bin` → `/Applications/calibre.app/Contents/MacOS` → `~/Applications/calibre.app/Contents/MacOS`。Windows 上找 `ebook-convert.exe`：`PATH` → `%ProgramFiles%\Calibre2` → `%ProgramW6432%\Calibre2` → `%ProgramFiles(x86)%\Calibre2`（2026-12-06 起；之前 Windows 上探测不到，MOBI 一律走原生只读）。位置列表在 `src-tauri/src/platform/calibre.rs`，Windows 上的真 Calibre 检查是 `calibre-windows.yml`。
 - 测试文件只用公开书：Release `test-assets-v1` 里的 `jane-austen_pride-and-prejudice.epub`（下文叫 `pride.epub`），用 Calibre 现转：
 

@@ -291,6 +291,7 @@ export interface SyncReaderTocSheetPayload {
 export interface ReaderSelectOptionPayload {
   value: string;
   label: string;
+  group?: string;
   disabled?: boolean;
 }
 

@@ -28,6 +28,8 @@ const WORD_FREQUENCY_SOURCE_URL = "https://github.com/orgtre/google-books-ngram-
 
 interface BuildInfo {
   version: string;
+  /** Set in a test build only: its name, as the Dock and Finder show it. */
+  test_build?: string | null;
   repository: string;
 }
 
@@ -90,7 +92,7 @@ export default function AboutSettings() {
         {/* design-exempt: the app's logo, not an icon */}
         <LanternLogo size={56} className="rounded-2xl" />
         <span className="text-headline font-semibold text-text-primary tracking-[0.5px]">
-          Lantern
+          Lantern{buildInfo?.test_build ? ` ${buildInfo.test_build}` : ""}
         </span>
         <div className="flex items-center gap-2">
           <span className="bg-bg-page dark:bg-bg-input text-text-secondary text-caption font-mono px-2 py-0.5 rounded-lg">

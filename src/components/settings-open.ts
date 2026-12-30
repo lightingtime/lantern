@@ -1,6 +1,7 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import { normalizeSettingsDestination, type SettingsDestination } from "./settings-destination";
+import type { NewServiceKind } from "./settings/ai-add-target";
 import type { SettingsHomeId } from "./settings/settings-sections";
 import type { SpringTrack } from "./compositor-spring";
 
@@ -109,6 +110,63 @@ export function openSettings(destination: SettingsDestination = "root") {
     return;
   }
   window.dispatchEvent(new CustomEvent(OPEN_SETTINGS_EVENT, { detail: destination }));
+}
+
+/**
+ * The service a surface outside Settings asked to connect, until 模型 opens on
+ * it. Any other way in, and closing, drops it (`noteSettingsOpen`).
+ */
+let connectRequest: NewServiceKind | null = null;
+let connectRequests = 0;
+
+/** Open 模型 with 接入服务 already on `kind`, so the reader does not pick it twice. */
+export function openSettingsToConnect(kind: NewServiceKind) {
+  connectRequests += 1;
+  openSettings({ section: "services", view: "models" });
+  connectRequest = kind;
+}
+
+/**
+ * Goes up with each connect request, so Settings goes to 模型 for it even when
+ * that is where it was first opened. Other ways in leave it alone: asking for
+ * the same page again must not sweep away a half-filled form.
+ */
+export function connectRequestCount(): number {
+  return connectRequests;
+}
+
+/** Hands the asked-for service over once. */
+export function takeConnectRequest(): NewServiceKind | null {
+  const kind = connectRequest;
+  connectRequest = null;
+  return kind;
+}
+
+export interface SettingsPresence {
+  readonly open: boolean;
+  /** How many times settings has been asked for, also while already open. */
+  readonly openings: number;
+}
+
+let settingsPresence: SettingsPresence = { open: false, openings: 0 };
+const presenceListeners = new Set<() => void>();
+
+/** `SettingsHost` says when the modal comes up and goes away. */
+export function noteSettingsOpen(open: boolean): void {
+  connectRequest = null;
+  settingsPresence = { open, openings: settingsPresence.openings + (open ? 1 : 0) };
+  for (const listener of presenceListeners) listener();
+}
+
+export function subscribeSettingsPresence(listener: () => void): () => void {
+  presenceListeners.add(listener);
+  return () => {
+    presenceListeners.delete(listener);
+  };
+}
+
+export function getSettingsPresence(): SettingsPresence {
+  return settingsPresence;
 }
 
 /** Open a settings sub-page (or home list) handed off from the phone settings drawer. */

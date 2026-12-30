@@ -208,21 +208,20 @@ export default function CloudDriveSyncSettings({ switchRow = false }: Props) {
       setError(null);
     }
   };
+  // No group around it: the row under this section joins it into one block.
   const switchBlock = switchRow && (
-    <SettingsGroup>
-      <SettingsRow
-        title={t("settings.cloudSync.switchTitle")}
-        hint={t("settings.cloudSync.switchHint")}
-        control={
-          <Toggle
-            label={t("settings.cloudSync.switchTitle")}
-            checked={switchOn}
-            onChange={onSwitch}
-            disabled={busy || !view}
-          />
-        }
-      />
-    </SettingsGroup>
+    <SettingsRow
+      title={t("settings.cloudSync.switchTitle")}
+      hint={t("settings.cloudSync.switchHint")}
+      control={
+        <Toggle
+          label={t("settings.cloudSync.switchTitle")}
+          checked={switchOn}
+          onChange={onSwitch}
+          disabled={busy || !view}
+        />
+      }
+    />
   );
 
   // Address, account and password only count together, so the form keeps

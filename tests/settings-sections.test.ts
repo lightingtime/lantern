@@ -30,12 +30,12 @@ const paneKey = (pane: SettingsPane) => (pane.view ? `${pane.section}/${pane.vie
 const availableOnPhone = (pane: SettingsPane) =>
   pane.section !== "mcp" && pane.view !== "ocr" && pane.view !== "embedding";
 
-test("seven entries, in three blocks on a phone (N1, 12-07)", () => {
-  assert.deepEqual(ids(SETTINGS_HOMES), ["general", "reading", "learning", "ai", "library", "advanced", "about"]);
+test("eight entries, in three blocks on a phone (N1, 12-07)", () => {
+  assert.deepEqual(ids(SETTINGS_HOMES), ["general", "reading", "learning", "ai", "library", "advanced", "feedback", "about"]);
   assert.deepEqual(SETTINGS_HOME_GROUPS, [
     ["general", "reading", "learning"],
     ["ai", "library"],
-    ["advanced", "about"],
+    ["advanced", "feedback", "about"],
   ]);
   assert.deepEqual(SETTINGS_HOME_GROUPS.flat().sort(), ids(SETTINGS_HOMES).sort());
 });
@@ -59,6 +59,7 @@ test("where every old page went", () => {
       "services/requestCounts",
       "mcp",
     ],
+    feedback: ["feedback"],
     about: ["about"],
   });
 });

@@ -19,6 +19,7 @@ else holding the sync folder can read it.
 | What does not sync | OAuth tokens (each refresh rotates them; two devices refreshing would log each other out). Health state (cooldowns, last error, last used). |
 | iCloud Keychain off | A synchronizable item is still stored on the device and uploads once iCloud Keychain is turned on. No separate fallback path. |
 | Build without the entitlement (ad-hoc Mac, dev builds) | The keychain refuses (`errSecMissingEntitlement`); the status says sync is unavailable on this build and everything stays local, as today. |
+| Mac test build with its own identifier (`docs/guide/verification.md` § Test builds) | Credential sync never opens the keychain, so it cannot see or change the released app's items. |
 
 ## Design
 
@@ -32,7 +33,7 @@ Local storage does not change: profiles and credentials stay in `lantern.db`, ke
   A choice travels when it names a profile that travels, or when it is empty (list order; follow
   the discussion model; no background work). A record without one of the keys (an older build)
   leaves this device's choice as it is
-- `tts.custom` — custom read-aloud endpoint, model, voices, speed and key
+- `tts.custom` — OpenAI-compatible read-aloud endpoint, model, voices, speed and key. Xiaomi MiMo uses a separate local key in `secrets.db` (`tts_mimo_api_key`). Consent lives alongside the key in `secrets.db` and is removed in the same transaction when the key is cleared. Neither enters credential sync or library backups. The protocol, voice and style are ordinary preferences included in library backups, outside this sync record.
 
 Each record in a store is wrapped as `{"v":1,"changed_at":<ms>,"device":<id>,"data":{…}}`; the
 digest (SHA-256 of the canonical `data`) is what is compared. Each device keeps, in `secrets.db`:
@@ -154,7 +155,7 @@ Crypto comes from `aws-lc-rs`, already linked through rustls.
 
 ## Figma prompt
 
-AI settings, "Sync between devices" block: one row "Sync AI services across my devices" with a
+Settings › Library & Sync, in the sync block: one row "Sync AI services too" with a
 switch, and a one-line hint that says where it syncs (iCloud Keychain, the drive, or both; or why it
 is not available). When the drive is on and this device is paired, a "Pairing code" row with a
 "Show" button; shown, the grouped code in monospace with Copy and Hide, and a hint that it unlocks

@@ -19,6 +19,20 @@ fn is_supported_snapshot_schema_version(version: u32) -> bool {
 }
 
 impl Snapshot {
+    #[cfg(test)]
+    pub(in crate::sync) fn legacy_state(conn: &Connection) -> SnapshotState {
+        dump_state_mode(conn, false).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(in crate::sync) fn repair_dump(conn: &Connection, device: &str) -> Self {
+        Self {
+            v: 15,
+            state: dump_state_mode(conn, true).unwrap(),
+            ..Self::from_legacy_db(conn, device).unwrap()
+        }
+    }
+
     /// Build a snapshot from an event sequence. Used by compaction (own log
     /// → own snapshot) and by tests. Folds events into an in-memory DB via
     /// `merge::apply_event`, then dumps the materialized rows back out as
@@ -657,14 +671,17 @@ impl<'a> SnapshotApply<'a> {
                 // tombstone is filed under `note` — see `merge::insert_tombstone`.
                 4 => run_section(s.bookmarks.iter(), start, budget, |(id, row)| {
                     if self.repair {
-                        return merge::legacy_position(
+                        return merge_or_park(
                             tx,
-                            id,
-                            &row.book_id,
-                            &row.cfi,
-                            row.label.as_deref(),
-                            row.created_at,
-                            row.updated_at,
+                            &self.peer,
+                            merge::legacy_position_edit(
+                                id,
+                                &row.book_id,
+                                &row.cfi,
+                                row.label.as_deref(),
+                                row.created_at,
+                                row.updated_at,
+                            ),
                         );
                     }
                     if merge::is_tombstoned(tx, merge::entity::NOTE, id)?
@@ -709,8 +726,9 @@ impl<'a> SnapshotApply<'a> {
                 })?,
                 7 => run_section(s.notes.iter(), start, budget, |(id, row)| {
                     if self.repair {
-                        return merge::merge_edit(
+                        return merge_or_park(
                             tx,
+                            &self.peer,
                             Edit {
                                 value: Value::Note(NotePayload {
                                     id: id.clone(),
@@ -894,16 +912,17 @@ impl<'a> SnapshotApply<'a> {
                     upsert_setting(tx, Some(book_id), row)
                 })?,
                 21 => run_section(s.blank_positions.iter(), start, budget, |(id, row)| {
-                    merge::merge_edit(
-                        tx,
-                        Edit {
-                            value: Value::Blank(id.clone()),
-                            retained_from: Some(row.retained_from.clone()),
-                            legacy_proof: row.legacy_proof,
-                            updated_at: row.updated_at,
-                            updated_by_device: row.updated_by_device.clone(),
-                        },
-                    )
+                    let edit = Edit {
+                        value: Value::Blank(id.clone()),
+                        retained_from: Some(row.retained_from.clone()),
+                        legacy_proof: row.legacy_proof,
+                        updated_at: row.updated_at,
+                        updated_by_device: row.updated_by_device.clone(),
+                    };
+                    match self.repair {
+                        true => merge_or_park(tx, &self.peer, edit),
+                        false => merge::merge_edit(tx, edit),
+                    }
                 })?,
                 _ => unreachable!("SECTIONS counts the arms above"),
             };
@@ -939,6 +958,59 @@ impl<'a> SnapshotApply<'a> {
         upsert_replay_state(tx, &self.peer, Some(&snapshot.id), new_event_id.as_deref())?;
         Ok(ApplyOutcome::Applied)
     }
+}
+
+/// Merge one kept-note row of a snapshot. When its origin book has no known
+/// note policy yet, the row waits in `_parked_notes` instead of failing the
+/// whole snapshot, which would otherwise retry in full on every tick and
+/// never land while the policy is missing. Replay wakes and retries it like
+/// a parked event.
+///
+/// The row parks as its `Edit` (`ParkedSnapshotEdit`), not as an event: its
+/// clock device can be `"migration"`, which no event envelope accepts, and
+/// the retry must merge it exactly as this call would have.
+fn merge_or_park(tx: &Transaction, peer: &str, edit: Edit) -> AppResult<()> {
+    tx.execute_batch("SAVEPOINT snapshot_note")?;
+    let err = match merge::merge_edit(tx, edit.clone()) {
+        Ok(()) => return Ok(tx.execute_batch("RELEASE snapshot_note")?),
+        Err(e) if tx.is_autocommit() => return Err(e),
+        Err(e) => e,
+    };
+    tx.execute_batch("ROLLBACK TO snapshot_note; RELEASE snapshot_note")?;
+    let Some((book, note)) = merge::pending_edit_origin(tx, &edit, &err)? else {
+        return Err(err);
+    };
+    // Fixed per (note, clock), so a re-read of the snapshot, or the same row
+    // in a later snapshot of the peer, does not park twice. A ULID like event
+    // IDs: time part the edit's clock, random part a hash of the note ID and
+    // the clock's device, so two devices' edits in one millisecond both park.
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(note.as_bytes());
+    hasher.update([0]);
+    hasher.update(edit.updated_by_device.as_bytes());
+    let hash = hasher.finalize();
+    let random = u128::from_be_bytes(hash[..16].try_into().expect("32-byte digest"));
+    let id = Ulid::from_parts(u64::try_from(edit.updated_at).unwrap_or(0), random).to_string();
+    let ts = edit.updated_at;
+    let json = serde_json::to_string(&ParkedSnapshotEdit {
+        snapshot_edit: edit,
+    })
+    .map_err(|e| AppError::Other(format!("serialize parked note: {e}")))?;
+    tx.execute_cached(
+        "INSERT INTO _parked_notes (device, event_id, ts, book, note, event_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(device, event_id) DO NOTHING",
+        params![peer, id, ts, book, note, json],
+    )?;
+    Ok(())
+}
+
+/// A snapshot row in `_parked_notes.event_json`. The single key keeps it
+/// apart from a parked event, which never has it.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::sync) struct ParkedSnapshotEdit {
+    pub snapshot_edit: Edit,
 }
 
 /// Apply `apply` to the items of one section from index `start` on, until the
@@ -1093,7 +1165,21 @@ pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow, repair: bool)
         return Ok(());
     }
     for (field, clock) in &r.field_clocks {
-        if !book_fields::wins(tx, id, field, clock.updated_at, &clock.updated_by_device)? {
+        let wins = book_fields::wins(tx, id, field, clock.updated_at, &clock.updated_by_device)?;
+        // A source at exactly the current clock (as in
+        // `merge::apply_book_source`) is offered only as complete evidence: it
+        // can finish a provisional row or keep both editions as a recoverable
+        // conflict, but never resolve one. In snapshots this is the usual
+        // case, not only split libraries: every shared book carries the clock
+        // both peers already hold.
+        let seen = match !wins && repair && field == "source" {
+            true => {
+                crate::sync::merge::book_source::load(tx, id)?.filter(|seen| seen.clock == *clock)
+            }
+            false => None,
+        };
+        let equal_source = seen.is_some();
+        if !wins && !equal_source {
             continue;
         }
         if field == "source" {
@@ -1110,12 +1196,37 @@ pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow, repair: bool)
                     render_format: r.render_format.clone().unwrap_or_else(|| r.format.clone()),
                     conversion_version: r.conversion_version,
                 };
-                crate::sync::merge::book_source::apply(
-                    tx,
-                    id,
-                    clock,
-                    crate::sync::merge::book_source::Evidence::Authoritative(source),
-                )?;
+                use crate::sync::merge::book_source::{apply, Evidence};
+                if let Some(seen) = &seen {
+                    // A copy without a hash (a peer that has not hashed an old
+                    // book yet) carries nothing to complete or compare: skip
+                    // it quietly. Another format can never replace this one.
+                    if source.source_sha256.is_none() {
+                        continue;
+                    }
+                    if source.source_format != seen.source.source_format {
+                        ::log::warn!("sync: ignoring an incompatible same-clock source for {id}");
+                        continue;
+                    }
+                    // Anything else the source rules refuse is left out on
+                    // its own: refused, the whole snapshot would retry on
+                    // every tick, and it could never win this clock anyway.
+                    tx.execute_batch("SAVEPOINT equal_source")?;
+                    match apply(tx, id, clock, Evidence::Complete(source)) {
+                        Ok(_) => tx.execute_batch("RELEASE equal_source")?,
+                        Err(e) if tx.is_autocommit() => return Err(e),
+                        Err(e) => {
+                            tx.execute_batch("ROLLBACK TO equal_source; RELEASE equal_source")?;
+                            if !matches!(&e, AppError::Other(code) if code == "SYNC_BOOK_SOURCE_INVALID")
+                            {
+                                return Err(e);
+                            }
+                            ::log::warn!("sync: leaving out a same-clock book source: {e}");
+                        }
+                    }
+                    continue;
+                }
+                apply(tx, id, clock, Evidence::Authoritative(source))?;
             } else {
                 upsert_book_source(tx, id, r)?;
             }
@@ -2071,7 +2182,13 @@ pub(super) fn dump_state_mode(conn: &Connection, repair: bool) -> AppResult<Snap
     for row in rows {
         let (id, mut v) = row?;
         if repair {
-            v.field_clocks = Some(crate::sync::merge::vocab_fields::dump_clocks(conn, &id)?);
+            v.field_clocks = Some(merge::vocab_fields::dump_clocks(conn, &id)?);
+            // A local profile clear changes only these three columns.
+            if let Some(review) = merge::vocab_fields::shadow(conn, &id)? {
+                v.mastery = review.mastery;
+                v.mastery_source = review.mastery_source;
+                v.mastery_reason = review.mastery_reason;
+            }
         }
         state.vocab_words.insert(id, v);
     }

@@ -25,7 +25,8 @@ use crate::ai::grounding::source::{extract_source_text, resolve_readable_source,
 use crate::commands::ai::learner::LearnerSettings;
 use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss::{
-    chunk_section, chunks_in_window, clean, parse_level, strip_code_fence, PreglossChunk,
+    chunk_section, chunks_in_window, clean, parse_level, strip_code_fence, CallFailures, Filled,
+    PreglossChunk,
 };
 use crate::commands::weave_select::{visible_for, VisibleWeave};
 use crate::db::Db;
@@ -674,7 +675,18 @@ pub async fn weave_section<R: Runtime>(
         from_char,
         to_char,
     );
-    fill_chunks(&app, &db, &secrets, &book_id, section_index, &chunks, &hint).await?;
+    let calls = CallFailures::default();
+    fill_chunks(
+        &app,
+        &db,
+        &secrets,
+        &calls,
+        &book_id,
+        section_index,
+        &chunks,
+        &hint,
+    )
+    .await?;
     if crate::commands::weave_select::has_outdated_rows(&db.reader(), &book_id)? {
         crate::commands::shelf_auto_status::queue_weave_upgrade(&app, &book_id);
     }
@@ -682,20 +694,22 @@ pub async fn weave_section<R: Runtime>(
 }
 
 /// Generates and caches whatever these chunks of one section are missing.
-/// `false` when the section is not in this job's language and nothing was
+/// `fits` is false when the section is not in this job's language and nothing was
 /// asked. Shared by the command and the whole-book run
 /// (`commands::shelf_auto_status`); the caller checks the switch.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fill_chunks<R: Runtime>(
     app: &AppHandle<R>,
     db: &Db,
     secrets: &Secrets,
+    calls: &CallFailures,
     book_id: &str,
     section_index: i64,
     chunks: &[PreglossChunk],
     hint: &[String],
-) -> AppResult<bool> {
+) -> AppResult<Filled> {
     if !mostly_han(chunks) {
-        return Ok(false);
+        return Ok(Filled::default());
     }
     let level = reader_level(db);
     let (db_ref, secrets_ref) = (db, secrets);
@@ -709,7 +723,8 @@ pub(crate) async fn fill_chunks<R: Runtime>(
         |messages| {
             let app = app.clone();
             async move {
-                crate::ai::router::complete_with_failover_cached(
+                calls.check()?;
+                let answer = crate::ai::router::complete_with_failover_cached(
                     &app,
                     db_ref,
                     secrets_ref,
@@ -729,12 +744,36 @@ pub(crate) async fn fill_chunks<R: Runtime>(
                     None,
                 )
                 .await
-                .map(|completion| completion.text)
+                .map(|completion| completion.text);
+                calls.keep(answer)
             }
         },
     )
     .await?;
-    Ok(true)
+    Ok(calls.section_done())
+}
+
+/// How many of these chunks have no answer yet, and how many have one, as the
+/// reader's settings stand now. `(0, 0)` for a section `fill_chunks` skips.
+pub(crate) fn count_answers(
+    db: &Db,
+    book_id: &str,
+    section_index: i64,
+    chunks: &[PreglossChunk],
+) -> AppResult<(i64, i64)> {
+    if !mostly_han(chunks) {
+        return Ok((0, 0));
+    }
+    let conn = db.reader();
+    let (mut missing, mut answered) = (0, 0);
+    for chunk in chunks {
+        if cached(&conn, book_id, section_index, &chunk.hash)?.is_some() {
+            answered += 1;
+        } else {
+            missing += 1;
+        }
+    }
+    Ok((missing, answered))
 }
 
 #[cfg(test)]

@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getAllSettings } from "../../hooks/useSettings";
 import { AlertCircle } from "../icons.ts";
+import { listenForSettingsChanged } from "../settings-events";
 import { openSettings } from "../settings-open";
 import { isCefrLevelUnset } from "./onboarding-state";
-import { fetchAiConfigured } from "./ai-configured";
+import { AI_CONFIG_CHANGED_EVENT, fetchAiConfigured } from "./ai-configured";
 
 type Reason = "aiNotConfigured" | "levelNotSet" | null;
 
@@ -14,6 +15,9 @@ type Reason = "aiNotConfigured" | "levelNotSet" | null;
 // until the first check completes, avoiding false warnings on first paint.
 let cachedHintChecked = false;
 let cachedHintReason: Reason = null;
+// Across mounts too: only the newest check may answer, or an older one that
+// finishes last would bring back what was true before a change.
+let latestCheck = 0;
 
 /**
  * A quiet reminder atop the library for whichever setup step onboarding was
@@ -32,37 +36,33 @@ export default function LibraryHintBanner() {
   const [checked, setChecked] = useState(() => cachedHintChecked);
 
   const check = useCallback(async () => {
+    const run = ++latestCheck;
+    // Unable to check — say nothing rather than nag on a guess.
+    let next: Reason = null;
     try {
       const [settings, aiConfigured] = await Promise.all([getAllSettings(), fetchAiConfigured()]);
-      let next: Reason = null;
-      if (aiConfigured === null) {
-        // Unable to check — say nothing rather than nag on a guess.
-        next = null;
-      } else if (!aiConfigured) {
-        next = "aiNotConfigured";
-      } else if (isCefrLevelUnset(settings)) {
-        next = "levelNotSet";
-      }
-      cachedHintReason = next;
-      setReason(next);
+      if (aiConfigured === false) next = "aiNotConfigured";
+      else if (aiConfigured && isCefrLevelUnset(settings)) next = "levelNotSet";
     } catch {
-      // Unable to check — say nothing rather than nag on a guess.
-      cachedHintReason = null;
-      setReason(null);
-    } finally {
-      cachedHintChecked = true;
-      setChecked(true);
+      next = null;
     }
+    if (run !== latestCheck) return;
+    cachedHintReason = next;
+    cachedHintChecked = true;
+    setReason(next);
+    setChecked(true);
   }, []);
 
   useEffect(() => {
     void check();
     const onFocus = () => void check();
     window.addEventListener("focus", onFocus);
-    window.addEventListener("lantern:ai-config-changed", onFocus);
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, onFocus);
+    const unlisten = listenForSettingsChanged(onFocus);
     return () => {
+      void unlisten.then((stop) => stop()).catch(() => {});
       window.removeEventListener("focus", onFocus);
-      window.removeEventListener("lantern:ai-config-changed", onFocus);
+      window.removeEventListener(AI_CONFIG_CHANGED_EVENT, onFocus);
     };
   }, [check]);
 

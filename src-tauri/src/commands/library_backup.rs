@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,6 +65,7 @@ const NOT_CONFIGURED: &str = "LIBRARY_BACKUP_NOT_CONFIGURED";
 const FOLDER_OFFLINE: &str = "LIBRARY_BACKUP_FOLDER_OFFLINE";
 const INSIDE_LIBRARY: &str = "LIBRARY_BACKUP_INSIDE_LIBRARY";
 const WRITE_FAILED: &str = "LIBRARY_BACKUP_WRITE_FAILED";
+const RECOVERY_POINT_KEPT: &str = "LIBRARY_BACKUP_RECOVERY_POINT_KEPT";
 const RESTORE_SYNC_ON: &str = "LIBRARY_RESTORE_SYNC_ON";
 const RESTORE_NO_DATA: &str = "LIBRARY_RESTORE_NO_DATA";
 const RESTORE_TOO_NEW: &str = "LIBRARY_RESTORE_TOO_NEW";
@@ -127,6 +128,8 @@ struct Inner {
     /// When the daily automatic backup last tried, so a failing folder is
     /// retried hourly rather than every minute.
     last_daily_attempt: Mutex<Option<std::time::Instant>>,
+    /// Numbers the status snapshots in the order they were begun.
+    revision: AtomicU64,
 }
 
 #[derive(Clone, Default)]
@@ -134,6 +137,9 @@ pub struct LibraryBackup(Arc<Inner>);
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct LibraryBackupStatus {
+    /// Rises with every snapshot. Command replies and events reach the page
+    /// over separate paths, so the page keeps the highest one it has seen.
+    pub revision: u64,
     pub dir: Option<String>,
     pub online: bool,
     pub auto: bool,
@@ -699,13 +705,13 @@ impl PendingSnapshot {
         drop(conn);
         sync_file(&temporary).map_err(write_failed)?;
         // Only refresh snapshots from this restore. Otherwise keep the
-        // recovery point and report a failed write instead of recording success.
+        // recovery point and say so instead of recording success.
         match restored {
             Some(_) if !target.try_exists().map_err(write_failed)? => {
                 temporary.persist_noclobber(&target)
             }
             Some(id) if restore_id(&open_snapshot(&target)?)?.as_ref() != Some(&id) => {
-                return Err(write_failed(io::ErrorKind::AlreadyExists.into()));
+                return Err(AppError::Other(RECOVERY_POINT_KEPT.to_string()));
             }
             _ => temporary.persist(&target),
         }
@@ -1046,9 +1052,14 @@ fn now_ms() -> i64 {
 }
 
 fn status_of(db: &Db, state: &LibraryBackup) -> LibraryBackupStatus {
+    // Taken before anything is read, so a snapshot begun after a change always
+    // outranks those begun before it. The last event of a run is begun after
+    // the run has ended and therefore wins over every status of that run.
+    let revision = state.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
     let dir = configured_dir(db);
     let (copied, total) = *state.0.progress.lock().expect("progress mutex");
     LibraryBackupStatus {
+        revision,
         online: dir.as_deref().is_some_and(Path::is_dir),
         dir: dir.map(|path| path.to_string_lossy().into_owned()),
         auto: auto_enabled(db),
@@ -1689,7 +1700,12 @@ mod tests {
         wait_for_backup(&state);
         assert!(state.0.last_daily_attempt.lock().unwrap().is_some());
         assert_eq!(fs::read(&original).unwrap(), bytes);
-        assert!(write_data_snapshot_for(&restored, destination.path(), day).is_err());
+        assert_eq!(
+            write_data_snapshot_for(&restored, destination.path(), day)
+                .unwrap_err()
+                .to_string(),
+            RECOVERY_POINT_KEPT
+        );
         assert_eq!(fs::read(&original).unwrap(), bytes);
 
         let tomorrow = day.tomorrow().unwrap();
@@ -1994,6 +2010,16 @@ mod tests {
         let (fresh, restored) = restore_fresh(backup.path(), &snapshots_in(backup.path())[0]);
         assert_eq!(count(&restored.reader(), "books"), 2);
         assert!(fresh.path().join("books/b.epub").is_file());
+    }
+
+    #[test]
+    fn a_later_status_always_has_a_higher_revision() {
+        let (_library, _backup, db) = setup();
+        let state = LibraryBackup::default();
+        let first = status_of(&db, &state);
+        let second = status_of(&db, &state.clone());
+        assert!(first.revision > 0);
+        assert!(second.revision > first.revision);
     }
 
     #[test]

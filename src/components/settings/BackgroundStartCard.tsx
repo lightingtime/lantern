@@ -31,7 +31,7 @@ const ALL_JOBS = Object.keys(BOOK_JOB_USE);
  */
 export default function BackgroundStartCard({ onStarted }: { onStarted?: () => void }) {
   const { t } = useTranslation();
-  const { settings, save } = useSettings();
+  const { settings, loaded, save } = useSettings();
   const [profiles, setProfiles] = useState<ProfileLike[] | null>(null);
   const [choice, setChoice] = useState<string | null>(null);
   useEffect(() => {
@@ -45,6 +45,7 @@ export default function BackgroundStartCard({ onStarted }: { onStarted?: () => v
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  if (!loaded) return null;
   if (settings.ai_background_profile_id || settings.ai_background_card_dismissed === "true") return null;
   if (!profiles || profiles.filter((profile) => profile.enabled).length === 0) return null;
   const chosen = profiles.find((profile) => profile.id === choice);

@@ -114,6 +114,8 @@ const OLD: ReaderVersions = ReaderVersions {
     snapshot: crate::sync::compat::READER_SNAPSHOT_VERSION - 1,
 };
 const NOW: ReaderVersions = ReaderVersions::CURRENT;
+/// The pair shipped builds use, also in a test build with the switch on.
+const SHIPPED: ReaderVersions = ReaderVersions::for_sync_repair(false);
 
 fn setup() -> (TempDir, std::path::PathBuf) {
     let dir = TempDir::new().unwrap();
@@ -442,6 +444,13 @@ fn a_shared_clock_update_declared_skippable_would_diverge() {
     let old = Device::new(&shared, &dir.path().join("old"), "dev-O");
     old.tick(OLD);
     old.tick(NOW);
+    if crate::sync::SYNC_REPAIR_ENABLED {
+        // Repair gives each field group its own clock, so the review no
+        // longer outranks the definition.
+        assert_eq!(old.definition("v1").as_deref(), Some("new gloss"));
+        assert_eq!(old.state(), in_order(&shared, dir.path()));
+        return;
+    }
     assert_eq!(old.definition("v1").as_deref(), Some("old gloss"));
     assert_ne!(old.state(), in_order(&shared, dir.path()));
 }
@@ -525,6 +534,13 @@ fn a_field_added_to_an_existing_section_declared_skippable_would_diverge() {
     );
     old.tick(OLD);
     old.tick(NOW);
+    if crate::sync::SYNC_REPAIR_ENABLED {
+        // Repair gives each field group its own clock, so the review no
+        // longer outranks the definition.
+        assert_eq!(old.definition("v1").as_deref(), Some("new gloss"));
+        assert_eq!(old.state(), in_order(&shared, dir.path()));
+        return;
+    }
     assert_eq!(old.definition("v1").as_deref(), Some("old gloss"));
     assert_ne!(old.state(), in_order(&shared, dir.path()));
 }
@@ -665,13 +681,12 @@ fn weave_style_keys_in_a_snapshot_are_skipped_by_a_12_reader_and_arrive_after_up
     };
     let (dir, shared) = setup();
     let events = [
-        ev(1_000, import("b1")),
         ev(1_050, setting("font_family", "Literata")),
         ev(1_060, clear_setting("font_family")),
         ev(1_100, setting("weave_mode", "stretch")),
         ev(1_150, setting("weave_hint", "first")),
         ev(1_160, clear_setting("weave_hint")),
-        ev(1_200, highlight("h1")),
+        ev(1_200, pregloss("thither")),
     ];
     let path = shared.join("logs").join(format!("{PEER}.snapshot.json"));
     Snapshot::from_events(PEER, &events)
@@ -694,7 +709,7 @@ fn weave_style_keys_in_a_snapshot_are_skipped_by_a_12_reader_and_arrive_after_up
     old.tick(reader_16_12);
     assert_eq!(setting_value(&old, "weave_mode"), None);
     assert_eq!(
-        old.count("highlights"),
+        old.count("pregloss_feedback"),
         1,
         "the rest of the snapshot applies"
     );
@@ -781,11 +796,10 @@ fn ai_spoiler_guard_in_a_snapshot_is_skipped_by_v4_1_7_reader_and_arrives_after_
     };
     let (dir, shared) = setup();
     let events = [
-        ev(1_000, import("b1")),
         ev(1_050, setting("font_family", "Literata")),
         ev(1_080, setting("weave_mode", "stretch")),
         ev(1_100, setting("ai_spoiler_guard", "false")),
-        ev(1_200, highlight("h1")),
+        ev(1_200, pregloss("thither")),
     ];
     let path = shared.join("logs").join(format!("{PEER}.snapshot.json"));
     Snapshot::from_events(PEER, &events)
@@ -812,7 +826,7 @@ fn ai_spoiler_guard_in_a_snapshot_is_skipped_by_v4_1_7_reader_and_arrives_after_
         setting_value(&old, "weave_mode").as_deref(),
         Some("stretch")
     );
-    assert_eq!(old.count("highlights"), 1);
+    assert_eq!(old.count("pregloss_feedback"), 1);
     assert_eq!(old.replay_state(PEER).2, Some(13));
 
     // After upgrading to 4.2.0 (18/14), ai_spoiler_guard lands and state converges.
@@ -828,11 +842,10 @@ fn ai_spoiler_guard_in_a_snapshot_is_skipped_by_v4_1_7_reader_and_arrives_after_
     // so v4.1.7 skips it instead of rejecting an unwhitelisted tombstone id.
     let (dir2, shared2) = setup();
     let tomb_events = [
-        ev(1_000, import("b1")),
         ev(1_050, setting("font_family", "Literata")),
         ev(1_100, setting("ai_spoiler_guard", "false")),
         ev(1_150, clear_setting("ai_spoiler_guard")),
-        ev(1_200, highlight("h1")),
+        ev(1_200, pregloss("thither")),
     ];
     let tomb_path = shared2.join("logs").join(format!("{PEER}.snapshot.json"));
     Snapshot::from_events(PEER, &tomb_events)
@@ -850,7 +863,7 @@ fn ai_spoiler_guard_in_a_snapshot_is_skipped_by_v4_1_7_reader_and_arrives_after_
         setting_value(&old2, "font_family").as_deref(),
         Some("Literata")
     );
-    assert_eq!(old2.count("highlights"), 1);
+    assert_eq!(old2.count("pregloss_feedback"), 1);
     assert_eq!(old2.replay_state(PEER).2, Some(13));
     old2.tick(NOW);
     assert_eq!(setting_value(&old2, "ai_spoiler_guard"), None);
@@ -867,7 +880,6 @@ fn a_snapshot_without_weave_keys_still_asks_for_the_baseline() {
     Snapshot::from_events(
         PEER,
         &[
-            ev(1_000, import("b1")),
             ev(1_050, setting("font_family", "Literata")),
             ev(1_060, clear_setting("book_sources")),
         ],
@@ -958,13 +970,19 @@ fn written_snapshots_carry_the_requirement_and_the_writers_version() {
         .write_atomic(&path)
         .unwrap();
     let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(raw["v"], json!(crate::sync::compat::SNAPSHOT_BASELINE));
+    // A repair build's books ask for a repair reader.
+    let repair = crate::sync::SYNC_REPAIR_ENABLED;
+    let baseline = crate::sync::compat::SNAPSHOT_BASELINE;
+    assert_eq!(raw["v"], json!(if repair { 15 } else { baseline }));
     assert_eq!(
         raw["writer_v"],
         json!(crate::sync::snapshot::SNAPSHOT_SCHEMA_VERSION)
     );
     assert!(raw.get("min_reader").is_none());
-    assert!(raw.get("sections").is_none());
+    assert_eq!(
+        raw.get("sections").cloned(),
+        repair.then(|| json!({"books": {"v": 15}}))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1271,15 +1289,16 @@ fn repair_versions_are_reserved_together_and_stop_current_readers() {
 
     let reserved = ReaderVersions::for_sync_repair(true);
     assert_eq!((reserved.event, reserved.snapshot), (19, 15));
-    assert_eq!(NOW, ReaderVersions::for_sync_repair(false));
-    assert_eq!((NOW.event, NOW.snapshot), (18, 14));
+    let repair = crate::sync::SYNC_REPAIR_ENABLED;
+    assert_eq!(NOW, if repair { reserved } else { SHIPPED });
+    assert_eq!((SHIPPED.event, SHIPPED.snapshot), (18, 14));
 
     // Exercise both compatibility boundaries with existing payloads. No
     // process-wide override can leak the reservation into another test.
     let event = ev(1_000, import("b1"));
     let bytes = serde_json::to_vec(&line(&event, reserved.event, None)).unwrap();
     let read = |reader| parse_peer_log(&bytes, Path::new("peer.jsonl"), None, reader).unwrap();
-    let stopped = read(NOW.event);
+    let stopped = read(SHIPPED.event);
     assert_eq!(stopped.stopped_at, Some(19));
     assert!(stopped.items.is_empty());
     assert!(matches!(
@@ -1290,7 +1309,7 @@ fn repair_versions_are_reserved_together_and_stop_current_readers() {
     let mut snapshot = Snapshot::from_events(PEER, &[event]).unwrap();
     snapshot.v = reserved.snapshot;
     assert!(matches!(
-        snapshot.clone().for_reader(NOW.snapshot),
+        snapshot.clone().for_reader(SHIPPED.snapshot),
         ReaderView::Stop(15)
     ));
     assert!(matches!(
@@ -1310,16 +1329,19 @@ fn repair_off_writes_the_recorded_peer_files() {
     let peer: Value =
         serde_json::from_slice(&fs::read(peers::manifest_path(shared, FIXTURE_DEVICE)).unwrap())
             .unwrap();
-    assert_eq!(peer["max_event_schema"], 18);
-    assert_eq!(peer["max_snapshot_schema"], 14);
+    let repair = crate::sync::SYNC_REPAIR_ENABLED;
+    assert_eq!(peer["max_event_schema"], if repair { 19 } else { 18 });
+    assert_eq!(peer["max_snapshot_schema"], if repair { 15 } else { 14 });
 
     // Reuse the frozen 18/14 release sample, including its per-unit requirements.
     let frozen = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sync-compat/v4.2.0");
     write_fixture("4.2.0", shared).unwrap();
     for suffix in ["jsonl", "snapshot.json"] {
         let file = format!("logs/{FIXTURE_DEVICE}.{suffix}");
-        assert!(
+        // With the switch on the files must not pass for 18/14 ones.
+        assert_eq!(
             fs::read(shared.join(&file)).unwrap() == fs::read(frozen.join(&file)).unwrap(),
+            !repair,
             "{file} changed while sync repair is off"
         );
     }
@@ -1331,7 +1353,7 @@ fn repair_off_queues_and_flushes_legacy_bodies_in_order() {
 
     let (dir, shared) = setup();
     let device = Device::new(&shared, dir.path(), PEER);
-    let writer = SyncWriter::new(PEER.into());
+    let writer = SyncWriter::new(PEER.into()).without_repair();
     writer.set_should_queue(true);
     let bodies = [
         EventBody::NoteUpsert(NotePayload {
@@ -1373,9 +1395,9 @@ fn repair_off_queues_and_flushes_legacy_bodies_in_order() {
     assert_eq!(queued, frozen.lines().collect::<Vec<_>>());
 
     let path = shared.join("logs/dev-A.jsonl");
-    let log = EventLog::open(&path, PEER, false).unwrap();
+    let log = EventLog::open(&path, PEER, false).unwrap().without_repair();
     assert_eq!(
-        super::replay::flush_outbox(&device.db, &log).unwrap(),
+        super::replay::flush_outbox_mode(&device.db, &log, false).unwrap(),
         queued.len()
     );
     let events = super::log::read_log_file(&path).unwrap();
@@ -1471,7 +1493,6 @@ fn p11_reserved_vocab_sample_is_invisible_to_the_current_reader() {
 fn p7_static_requirements_stop_even_with_only_a_legacy_tombstone() {
     use super::compat::{self, Decision, Requirement};
     use super::snapshot::TombstoneRow;
-    assert_eq!((NOW.event, NOW.snapshot), (18, 14));
     for entity in ["book", "note", "bookmark"] {
         let mut state = SnapshotState::default();
         state.tombstones.insert(
@@ -1482,16 +1503,18 @@ fn p7_static_requirements_stop_even_with_only_a_legacy_tombstone() {
                 note_policy: None,
             }],
         );
+        assert!(compat::snapshot_wire_sections_mode(&state, false).is_empty());
+        let version = if crate::sync::SYNC_REPAIR_ENABLED { 15 } else { 12 };
         assert_eq!(
             compat::snapshot_requirement(&state),
-            Requirement::stop_below(12)
+            Requirement::stop_below(version)
         );
         let reqs = compat::snapshot_wire_sections_mode(&state, true);
         assert_eq!(
             reqs,
             vec![(format!("tombstones.{entity}"), Requirement::stop_below(15))]
         );
-        assert_eq!(compat::decide_snapshot(reqs[0].1), Decision::Stop);
+        assert_eq!(compat::decide(reqs[0].1, SHIPPED.snapshot), Decision::Stop);
     }
     for event in super::compat_fixture::fixture_events() {
         if matches!(
@@ -1502,7 +1525,8 @@ fn p7_static_requirements_stop_even_with_only_a_legacy_tombstone() {
                 | EventBody::NoteUpsert(_)
                 | EventBody::NoteDelete { .. }
         ) {
-            assert_eq!(event.v, 16);
+            let repair = crate::sync::SYNC_REPAIR_ENABLED;
+            assert_eq!(event.v, if repair { 19 } else { 16 });
             assert_eq!(
                 compat::event_requirement_mode(&event.body, true),
                 Requirement::stop_below(19)
@@ -1541,11 +1565,14 @@ fn p11_definition_outcomes_require_a_stopping_v19_envelope() {
 
 #[test]
 fn p11_disabled_definition_line_is_byte_identical() {
-    use super::compat::{event_requirement, Requirement};
+    use super::compat::{event_requirement_mode, Requirement};
+    let event_requirement = |body: &EventBody| event_requirement_mode(body, false);
     let body = definition_set("v1", "new");
     assert_eq!(event_requirement(&body), Requirement::stop_below(16));
     let dir = TempDir::new().unwrap();
-    let log = EventLog::open(&dir.path().join("peer.jsonl"), PEER, false).unwrap();
+    let log = EventLog::open(&dir.path().join("peer.jsonl"), PEER, false)
+        .unwrap()
+        .without_repair();
     for event in super::compat_fixture::reserved_definition_events() {
         assert_eq!(event_requirement(&event.body), Requirement::stop_below(19));
         assert!(log.append(event.body, 10).is_err());
@@ -1560,7 +1587,13 @@ fn p11_disabled_definition_line_is_byte_identical() {
         serde_json::to_string(&body).unwrap(),
         r#"{"type":"vocab.definition.set","payload":{"id":"v1","definition":"new"}}"#
     );
-    let event = super::log::stamped_event("01HYZX00000000000000000001".into(), 10, PEER, body);
+    let event = super::log::stamped_event_mode(
+        "01HYZX00000000000000000001".into(),
+        10,
+        PEER,
+        body,
+        false,
+    );
     let mut bytes = Vec::new();
     super::log::encode_event_line(&event, &mut bytes).unwrap();
     let expected = concat!(
@@ -1568,11 +1601,4 @@ fn p11_disabled_definition_line_is_byte_identical() {
         "\n"
     );
     assert_eq!(bytes, expected.as_bytes());
-    assert_eq!(
-        (
-            ReaderVersions::CURRENT.event,
-            ReaderVersions::CURRENT.snapshot
-        ),
-        (18, 14)
-    );
 }

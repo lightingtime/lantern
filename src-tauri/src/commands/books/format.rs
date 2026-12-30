@@ -642,6 +642,62 @@ pub(crate) fn source_sha256(path: &Path) -> AppResult<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// What a file looked like when it was hashed. When all of these still match,
+/// the bytes are assumed unchanged: an in-place rewrite keeping size, mtime
+/// and ctime (and the inode on Unix) is not something any writer here does.
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    extra: Option<(u64, u64, i64, i64)>,
+}
+
+impl FileStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            extra: crate::platform::file_identity::extra_stamp(meta),
+        }
+    }
+}
+
+const HASH_CACHE_LIMIT: usize = 64;
+
+type HashCache = std::collections::HashMap<std::path::PathBuf, (FileStamp, String)>;
+
+fn hash_cache() -> &'static std::sync::Mutex<HashCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// [`source_sha256`], remembered in memory per path while the file's size,
+/// times (and inode on Unix) stay the same. For read paths that hash the same
+/// large file on every book open (OCR text assets, converted EPUBs); writers
+/// that must prove the current bytes keep using [`source_sha256`].
+pub(crate) fn source_sha256_cached(path: &Path) -> AppResult<String> {
+    let before = FileStamp::of(&fs::metadata(path)?);
+    if before.modified.is_none() {
+        return source_sha256(path);
+    }
+    if let Some((stamp, hash)) = hash_cache().lock().ok().and_then(|c| c.get(path).cloned()) {
+        if stamp == before {
+            return Ok(hash);
+        }
+    }
+    let hash = source_sha256(path)?;
+    // Only remember a hash taken while the file held still.
+    if FileStamp::of(&fs::metadata(path)?) == before {
+        if let Ok(mut cache) = hash_cache().lock() {
+            if cache.len() >= HASH_CACHE_LIMIT && !cache.contains_key(path) {
+                cache.clear();
+            }
+            cache.insert(path.to_path_buf(), (before, hash.clone()));
+        }
+    }
+    Ok(hash)
+}
+
 pub(super) fn markdown_to_text(markdown: &str) -> String {
     let options = MarkdownOptions::ENABLE_STRIKETHROUGH
         | MarkdownOptions::ENABLE_TABLES
@@ -1084,5 +1140,49 @@ mod tests {
             ],
         );
         assert_eq!(detect_import_format(&ok_fonts).unwrap(), ImportFormat::Epub);
+    }
+
+    #[test]
+    fn cached_source_hash_follows_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ocr.txt");
+        fs::write(&path, b"first").unwrap();
+        let first = source_sha256_cached(&path).unwrap();
+        assert_eq!(first, source_sha256(&path).unwrap());
+        assert_eq!(source_sha256_cached(&path).unwrap(), first);
+
+        // Same length, new bytes: size alone must not keep the old hash.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, b"secnd").unwrap();
+        assert_eq!(
+            source_sha256_cached(&path).unwrap(),
+            source_sha256(&path).unwrap()
+        );
+        assert_ne!(source_sha256_cached(&path).unwrap(), first);
+
+        fs::remove_file(&path).unwrap();
+        assert!(source_sha256_cached(&path).is_err());
+    }
+
+    /// `cargo test --release -- --ignored --nocapture hash_cache_timing`
+    #[test]
+    #[ignore]
+    fn hash_cache_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.txt");
+        let mb: usize = std::env::var("HASH_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400);
+        fs::write(&path, vec![b'a'; mb << 20]).unwrap();
+        for round in 0..5 {
+            let t = std::time::Instant::now();
+            source_sha256(&path).unwrap();
+            let plain = t.elapsed();
+            let t = std::time::Instant::now();
+            source_sha256_cached(&path).unwrap();
+            let cached = t.elapsed();
+            println!("round {round}: {mb} MB uncached {plain:?}, cached {cached:?}");
+        }
     }
 }

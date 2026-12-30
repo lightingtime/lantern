@@ -84,25 +84,18 @@ export interface LookupLike {
   last_looked_up_at: number;
 }
 
-/**
- * The chapter the reader last looked something up in, and the words from it,
- * most recent first. The library keeps no "current chapter" for a book; the
- * newest lookup's chapter is the closest stored fact (and it is never ahead of
- * the reader — no spoiler can come from it).
- */
-export function latestChapterWords(records: readonly LookupLike[], limit = 4): { chapter: string; words: string[]; total: number } | null {
-  const sorted = [...records].sort((a, b) => b.last_looked_up_at - a.last_looked_up_at);
-  const chapter = sorted.find((record) => record.chapter?.trim())?.chapter?.trim();
-  if (!chapter) return null;
+/** The words looked up in `chapter` (the one the reader is in now), most recent first. */
+export function chapterLookups(records: readonly LookupLike[], chapter: string, limit = 4): string[] {
+  const name = chapter.trim();
   const seen = new Set<string>();
   const words: string[] = [];
-  for (const record of sorted) {
-    if (record.chapter?.trim() !== chapter) continue;
+  for (const record of [...records].sort((a, b) => b.last_looked_up_at - a.last_looked_up_at)) {
+    if (record.chapter?.trim() !== name) continue;
     const word = record.lookup_text.trim();
     const key = word.toLocaleLowerCase();
     if (!word || seen.has(key)) continue;
     seen.add(key);
     words.push(word);
   }
-  return { chapter, words: words.slice(0, limit), total: words.length };
+  return words.slice(0, limit);
 }

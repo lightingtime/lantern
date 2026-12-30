@@ -14,6 +14,10 @@ import {
 
 interface SelectProps {
   label?: string;
+  /** Keep the label for accessibility and native sheets while hiding its inline duplicate. */
+  hideLabel?: boolean;
+  /** Screen-reader prefix for the selected value, independent of the touch sheet title. */
+  triggerLabel?: string;
   value: string;
   onChange: (value: string) => void;
   options: OptionMenuItem[];
@@ -26,9 +30,14 @@ interface SelectProps {
    * one-line description fits; the closed field still shows the label alone.
    */
   menuMinWidth?: number;
+  /** Keeps a long list, e.g. a book's whole cast, from running down the window. */
+  menuMaxHeight?: number;
 }
 
-export default function Select({ label, value, onChange, options, className = "", placeholder = "", variant = "field", menuMinWidth }: SelectProps) {
+export default function Select({
+  label, hideLabel = false, triggerLabel = hideLabel ? label : undefined,
+  value, onChange, options, className = "", placeholder = "", variant = "field", menuMinWidth, menuMaxHeight,
+}: SelectProps) {
   const [open, setOpen] = useState(false);
   const [nativeOpen, setNativeOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -76,7 +85,7 @@ export default function Select({ label, value, onChange, options, className = ""
 
   return (
     <div className={`relative ${className}`}>
-      {label && (
+      {label && !hideLabel && (
         <label className="block text-callout font-semibold text-text-primary mb-1.5">
           {label}
         </label>
@@ -91,7 +100,8 @@ export default function Select({ label, value, onChange, options, className = ""
             : "w-full h-9 bg-bg-input rounded-full px-3.5 text-body font-medium text-text-primary flex items-center justify-between cursor-pointer border border-transparent hover:border-border transition-colors duration-[var(--motion-instant)] motion-reduce:transition-none"
         }
       >
-        <span className="min-w-0 truncate text-left">{selected?.label ?? placeholder}</span>
+        {triggerLabel && <span className="sr-only">{triggerLabel}</span>}
+        <span className="min-w-0 truncate text-left" title={selected?.label}>{selected?.label ?? placeholder}</span>
         <ChevronDown size={16} className={`shrink-0 text-text-muted transition-transform duration-[var(--motion-instant)] motion-reduce:transition-none ${open || nativeOpen ? "rotate-180" : ""}`} />
       </button>
 
@@ -114,7 +124,7 @@ export default function Select({ label, value, onChange, options, className = ""
                 >
                   <Check size={20} className={`shrink-0 ${isActive ? "text-accent-text" : "opacity-0"}`} />
                   <span className="min-w-0 flex-1">
-                    <span className="block">{item.label}</span>
+                    <span className="block wrap-anywhere">{item.label}</span>
                     {item.description && (
                       <span className="mt-0.5 block text-caption font-normal leading-[1.45] text-text-muted">
                         {item.description}
@@ -136,6 +146,7 @@ export default function Select({ label, value, onChange, options, className = ""
               onSelect={onChange}
               onClose={close}
               minWidth={menuMinWidth}
+              maxHeight={menuMaxHeight}
             />
           )}
         </Presence>

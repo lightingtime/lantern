@@ -126,6 +126,13 @@ impl EventLog {
         self
     }
 
+    /// The log shipped builds use, also in a test build with the switch on.
+    #[cfg(test)]
+    pub(super) fn without_repair(mut self) -> Self {
+        self.repair = false;
+        self
+    }
+
     fn stamp(&self, id: String, ts: i64, body: EventBody) -> AppResult<Event> {
         // Never publish a queued repair result under a legacy envelope.
         if !self.repair
@@ -169,16 +176,22 @@ impl EventLog {
     /// Reads with `read_own_log_file`, so a log past the peer caps
     /// (`MAX_LOG_FILE_BYTES` / `MAX_LOG_EVENTS`) can still be folded away.
     /// Compaction is what brings it back under them.
-    pub fn with_locked_log<F, R>(&self, f: F) -> AppResult<R>
+    /// Run `f` with the log locked against appends, on the events it holds.
+    /// `f` also returns an id every later event must sort above (a written
+    /// snapshot's id). The floor is raised before the lock is released, so
+    /// no append can reuse it.
+    pub fn with_locked_log_raising_floor<F, R>(&self, f: F) -> AppResult<R>
     where
-        F: FnOnce(&Path, &[Event]) -> AppResult<R>,
+        F: FnOnce(&Path, &[Event]) -> AppResult<(R, Option<ulid::Ulid>)>,
     {
-        let _guard = self
+        let mut inner = self
             .inner
             .lock()
             .map_err(|e| AppError::Other(format!("EventLog inner lock poisoned: {e}")))?;
         let events = read_own_log_file(&self.path)?;
-        f(&self.path, &events)
+        let (result, floor) = f(&self.path, &events)?;
+        inner.last_id = inner.last_id.max(floor);
+        Ok(result)
     }
 
     /// Append one event. `ts` is the caller-chosen logical timestamp

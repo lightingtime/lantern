@@ -156,6 +156,22 @@
      accent on purpose, so a warning never looks like a button. */
   --color-warning: #a2731c;
 
+  /* What people are to the person in the middle of the relationship graph
+     (`people-graph/groups.ts`). Data, like the violets: a ground for a name,
+     and an edge a dot can wear too. */
+  --color-group-elder: #cfe0f0;
+  --color-group-elder-edge: #8fb1d0;
+  --color-group-peer: #cdeae6;
+  --color-group-peer-edge: #83bdb5;
+  --color-group-younger: #dcebc4;
+  --color-group-younger-edge: #a5c178;
+  --color-group-partner: #f7d3dc;
+  --color-group-partner-edge: #dc96a8;
+  --color-group-friend: #f8e6b0;
+  --color-group-friend-edge: #d9bb62;
+  --color-group-foe: #ddd3ec;
+  --color-group-foe-edge: #ab98cc;
+
   --color-link: #1f5fa8;
   --color-link-light: #3b7bc7;
 
@@ -569,6 +585,10 @@
       0 0 0 0.5px var(--glass-rim),
       var(--menu-shadow);
   }
+  /* A menu over covers: the tint twice, so that they hardly show through. */
+  .surface-menu.menu-dense {
+    background-image: linear-gradient(var(--menu-tint), var(--menu-tint));
+  }
   .surface-palette {
     border-radius: 22px;
     box-shadow:
@@ -594,7 +614,8 @@
   /* Retained non-reader Web BottomSheets use Tier-2 frosted glass (blur(24px)
      saturate(180%), max 2 translucent layers on screen). */
   .sheet-frosted {
-    background-color: var(--menu-tint);
+    /* Over a book the tint is its paper's (`getReaderThemeVars`). */
+    background-color: var(--sheet-tint, var(--menu-tint));
     -webkit-backdrop-filter: var(--menu-filter);
     backdrop-filter: var(--menu-filter);
     box-shadow:
@@ -715,6 +736,31 @@
       -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px);
       mask-image: linear-gradient(to bottom, transparent 0, #000 18px);
     }
+  }
+
+  /* A menu cut short to leave the selection in view (`data-cut`). What scrolls
+     fades out at the foot, or a cut between two lines looks like the end; the
+     padding lets the real last line clear the fade. With a few buttons under
+     the entry (`data-pinned`) the entry scrolls and they stay. Otherwise, or
+     when the card is too low for both, everything scrolls together. */
+  [data-cut="tall"] > .menu-body[data-pinned] {
+    display: flex;
+    flex-direction: column;
+  }
+  [data-cut="tall"] > .menu-body[data-pinned] > * {
+    flex-shrink: 0;
+  }
+  [data-cut="tall"] > .menu-body[data-pinned] > :first-child {
+    flex-shrink: 1;
+    min-height: 0;
+  }
+  [data-cut="tall"] > .menu-body[data-pinned] > :first-child,
+  [data-cut="tall"] > .menu-body:not([data-pinned]),
+  [data-cut="low"] > .menu-body {
+    overflow-y: auto;
+    padding-bottom: 20px;
+    -webkit-mask-image: linear-gradient(to top, transparent 0, #000 28px);
+    mask-image: linear-gradient(to top, transparent 0, #000 28px);
   }
 
   /* Edge fades: what sits behind something pinned to a screen edge (the
@@ -1118,6 +1164,19 @@
   --color-progress-fill: #f1ebe040;
   --color-progress-track: #f1ebe024;
 
+  --color-group-elder: #24384c;
+  --color-group-elder-edge: #4a6c8c;
+  --color-group-peer: #1f3f3c;
+  --color-group-peer-edge: #43786f;
+  --color-group-younger: #33421f;
+  --color-group-younger-edge: #667f40;
+  --color-group-partner: #4d2933;
+  --color-group-partner-edge: #8f5061;
+  --color-group-friend: #463a18;
+  --color-group-friend-edge: #857033;
+  --color-group-foe: #392e4c;
+  --color-group-foe-edge: #6b5a8c;
+
   --color-accent: #e08a4e;
   --color-accent-bg: #3a2718;
   --color-accent-text: #efa068;
@@ -1214,6 +1273,18 @@
   --color-border-light: #efe8da;
   --color-progress-fill: #1f1b1640;
   --color-progress-track: #1f1b1624;
+  --color-group-elder: #cfe0f0;
+  --color-group-elder-edge: #8fb1d0;
+  --color-group-peer: #cdeae6;
+  --color-group-peer-edge: #83bdb5;
+  --color-group-younger: #dcebc4;
+  --color-group-younger-edge: #a5c178;
+  --color-group-partner: #f7d3dc;
+  --color-group-partner-edge: #dc96a8;
+  --color-group-friend: #f8e6b0;
+  --color-group-friend-edge: #d9bb62;
+  --color-group-foe: #ddd3ec;
+  --color-group-foe-edge: #ab98cc;
   --color-accent: #b4561f;
   --color-accent-bg: #f6e5d6;
   --color-accent-text: #a04c19;
@@ -2402,6 +2473,13 @@ html::view-transition-new(reader-page) {
     -webkit-user-select: text;
     user-select: text;
     -webkit-touch-callout: default;
+  }
+
+  /* A row whose words can be picked (`SelectablePress`). The panel around it
+   * answers the long press, so the OS callout stays off. */
+  .selectable-press {
+    -webkit-user-select: text;
+    user-select: text;
   }
 }
 

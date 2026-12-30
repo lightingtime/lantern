@@ -431,6 +431,8 @@ test("4) useUpdater dismiss broadcasts settings-changed and updates subscribers"
     console,
     bus,
     react,
+    window: { setInterval() {} },
+    document: { addEventListener() {} },
     setTimeout,
     clearTimeout,
   });

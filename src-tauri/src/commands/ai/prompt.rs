@@ -177,6 +177,41 @@ fn strategy_for(mode: &str, cefr: &str, style: &str, shape: AnswerShape) -> Stri
     )
 }
 
+/// The card's language, said again after everything else. Named only early in
+/// a long English prompt, it is forgotten by small models: Haiku wrote 5 of 40
+/// cards for a B1 reader in English, and none of 40 with this. The modules in
+/// another language are named, or they are written in Chinese as well. `None`
+/// when English is the card's main language.
+pub(super) fn card_language_reminder(
+    mode: &str,
+    cefr: &str,
+    translation_language: Option<&str>,
+    has_custom_modules: bool,
+) -> Option<String> {
+    let english = match (
+        normalized_explanation_mode(Some(mode)),
+        normalized_cefr_level(cefr),
+    ) {
+        ("chinese", _) => "",
+        ("adaptive_bilingual", "A1" | "A2" | "B1") => {
+            " A short English sentence may follow the Chinese; it never replaces it."
+        }
+        _ => return None,
+    };
+    let translation = translation_language.map_or(String::new(), |code| {
+        let language = language_name(code);
+        format!(" The target_translation module is in {language}.")
+    });
+    let custom = if has_custom_modules {
+        " A custom module whose requirement names a language is in that language."
+    } else {
+        ""
+    };
+    Some(format!(
+        "\n\nBefore you answer, settle the language: write `summary`, `details`, and each item's `text` in Chinese (Simplified), 简体中文.{english} Source words, quotations, and example sentences stay in English.{translation}{custom}"
+    ))
+}
+
 pub(super) fn learning_language_strategy(
     mode: &str,
     cefr: &str,
@@ -345,6 +380,33 @@ mod tests {
         }
         // Chinese prose has no English level to fall short of.
         assert!(!explanation_strategy("chinese", "B1", "thorough").contains("above CEFR"));
+    }
+
+    #[test]
+    fn only_a_card_mainly_in_chinese_is_reminded_of_it() {
+        let reminder = |mode, level| card_language_reminder(mode, level, None, false);
+        for level in ["A1", "A2", "B1", ""] {
+            let said = reminder("adaptive_bilingual", level).unwrap();
+            assert!(
+                said.contains("简体中文. A short English sentence"),
+                "{level}"
+            );
+        }
+        for level in ["B1", "C2"] {
+            let said = reminder("chinese", level).unwrap();
+            assert!(said.contains("简体中文. Source words"), "{level}");
+        }
+        for (mode, level) in [
+            ("english_by_level", "B1"),
+            ("adaptive_bilingual", "B2"),
+            ("adaptive_bilingual", "C1"),
+        ] {
+            assert_eq!(reminder(mode, level), None, "{mode}/{level}");
+        }
+        // These may be in another language.
+        let said = card_language_reminder("chinese", "B1", Some("ja"), true).unwrap();
+        assert!(said.contains("The target_translation module is in Japanese."));
+        assert!(said.ends_with("is in that language."));
     }
 
     #[test]

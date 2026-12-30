@@ -12,7 +12,7 @@
     "src-tauri/src/commands/ocr/package.rs": 16,
     "src-tauri/src/commands/reader_exit.rs": 2,
     "src-tauri/src/commands/sync.rs": 1,
-    "src-tauri/src/lib.rs": 33,
+    "src-tauri/src/lib.rs": 29,
     "src-tauri/src/lifecycle.rs": 5,
     "src-tauri/src/reset.rs": 1,
     "src-tauri/src/secrets.rs": 5,

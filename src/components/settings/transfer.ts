@@ -1,5 +1,5 @@
 /**
- * Pure pieces of 导出到其他设备 / 从其他设备导入, kept free of React and
+ * Pure pieces of 导出成文件 / 从文件导入, kept free of React and
  * Tauri so they run under the plain `node:test` runner
  * (see tests/transfer.test.ts).
  */

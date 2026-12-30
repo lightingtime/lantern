@@ -9,6 +9,7 @@ export type SettingsSection =
   | "library"
   | "mcp"
   | "advanced"
+  | "feedback"
   | "about";
 
 /** Views inside a section that other surfaces can deep-link to. */
@@ -45,6 +46,7 @@ const SECTIONS = new Set<SettingsSection>([
   "library",
   "mcp",
   "advanced",
+  "feedback",
   "about",
 ]);
 

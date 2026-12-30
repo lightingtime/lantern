@@ -1,3 +1,4 @@
+import type { StartImport } from "./useDriveImport";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
@@ -18,7 +19,7 @@ import {
 } from "../../components/SyncStatus";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import { platform } from "../../services/platform";
-import { isNativeChromeActive, type NavItemPayload } from "../../services/native-ios-chrome/core";
+import { isNativeChromeActive, type MenuNodePayload, type NavItemPayload } from "../../services/native-ios-chrome/core";
 import {
   buildSyncNavItem,
   setHomeDashboardTrailingItems,
@@ -31,10 +32,10 @@ import { nameBookCover } from "../../utils/book-transition";
 import { bookCoverSrc, withCoverThumbs } from "../../utils/book-cover";
 import { useCoverThumbsReady } from "../../hooks/useCoverThumbsReady";
 import {
+  chapterLookups,
   greetingFor,
   lastReadOf,
   lastSevenDays,
-  latestChapterWords,
   minutesLeft,
   secondsPerDay,
   splitDuration,
@@ -47,7 +48,10 @@ interface HomeDashboardProps {
   refreshKey: number;
   /** Defers background IPC revalidation while a book-cover return morph is flying. */
   deferRefresh?: boolean;
-  onImport: () => void;
+  onImport: StartImport;
+  /** The two sources behind the native `+`, once a drive is connected. */
+  importMenu?: MenuNodePayload[];
+  onImportFrom: (source: string) => void;
   onReview: () => void;
   onOpenFilter: (filter: string) => void;
 }
@@ -61,7 +65,8 @@ interface WeekNumbers {
 
 let cachedContinueBook: Book | null = null;
 let cachedWeekNumbers: WeekNumbers | null = null;
-const cachedChapterWords = new Map<string, ReturnType<typeof latestChapterWords>>();
+interface ChapterWords { chapter: string; words: string[] }
+const cachedChapterWords = new Map<string, ChapterWords | null>();
 const cachedLeftMinutes = new Map<string, number | null>();
 
 /**
@@ -75,7 +80,7 @@ const cachedLeftMinutes = new Map<string, number | null>();
  * for), tucks the chapter's words out of the 接着读 card, and stands the three
  * 今日 tiles on end so they fit one row.
  */
-const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount, refreshKey, deferRefresh = false, onImport, onReview, onOpenFilter }: HomeDashboardProps) {
+const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount, refreshKey, deferRefresh = false, onImport, importMenu, onImportFrom, onReview, onOpenFilter }: HomeDashboardProps) {
   const { t, i18n } = useTranslation();
   const [now] = useState(() => new Date());
   const [book, setBook] = useState<Book | null>(() => cachedContinueBook);
@@ -167,7 +172,7 @@ const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount,
           )}
           {isNarrow ? (
             nativeChrome ? (
-              <NativeHomeNavBarSync userName={userName} onImport={onImport} />
+              <NativeHomeNavBarSync userName={userName} onImport={onImport} importMenu={importMenu} onImportFrom={onImportFrom} />
             ) : (
               <>
                 <SyncStatusCircleButton />
@@ -198,7 +203,7 @@ const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount,
         </TitlebarActions>
       </header>
 
-      {book && <ContinueCard book={book} now={now} deferRefresh={deferRefresh} />}
+      {book && <ContinueCard book={book} now={now} refreshKey={refreshKey} deferRefresh={deferRefresh} />}
 
       <section aria-label={t("home.today.label")} className="flex flex-col gap-2">
         {nativeChrome && isNarrow && (
@@ -255,18 +260,24 @@ export default HomeDashboard;
 function NativeHomeNavBarSync({
   userName,
   onImport,
+  importMenu,
+  onImportFrom,
 }: {
   userName: string;
   onImport: () => void;
+  importMenu?: MenuNodePayload[];
+  onImportFrom: (source: string) => void;
 }) {
   const { t } = useTranslation();
   const sync = useSyncButtonState();
   const [syncSheetOpen, setSyncSheetOpen] = useState(false);
   const onImportRef = useRef(onImport);
+  const onImportFromRef = useRef(onImportFrom);
 
   useEffect(() => {
     onImportRef.current = onImport;
-  }, [onImport]);
+    onImportFromRef.current = onImportFrom;
+  }, [onImport, onImportFrom]);
 
   const initials = avatarInitials(userName || t("settings.general.displayNameDefault"));
   const importLabel = t("home.import");
@@ -281,6 +292,7 @@ function NativeHomeNavBarSync({
       id: "import",
       sfSymbol: "plus",
       accessibilityLabel: importLabel,
+      ...(importMenu && { menu: importMenu }),
     });
     items.push({
       id: "avatar",
@@ -288,7 +300,7 @@ function NativeHomeNavBarSync({
       accessibilityLabel: settingsLabel,
     });
     return items;
-  }, [sync.visible, sync.state, sync.label, importLabel, initials, settingsLabel]);
+  }, [sync.visible, sync.state, sync.label, importLabel, importMenu, initials, settingsLabel]);
 
   useEffect(() => {
     setHomeDashboardTrailingItems(trailingItems);
@@ -301,8 +313,9 @@ function NativeHomeNavBarSync({
   }, []);
 
   useEffect(() => {
-    return subscribeNativeNavAction(({ actionId }) => {
+    return subscribeNativeNavAction(({ actionId, menuItemId }) => {
       if (actionId === "sync") setSyncSheetOpen(true);
+      else if (actionId === "import" && menuItemId) onImportFromRef.current(menuItemId);
       else if (actionId === "import") onImportRef.current();
       else if (actionId === "avatar") openSettings();
     });
@@ -325,29 +338,27 @@ function weekTitle(t: (key: string, options?: Record<string, unknown>) => string
   return minutes === 0 ? t("home.today.weekHoursOnly", { hours }) : t("home.today.weekHours", { hours, minutes });
 }
 
-function ContinueCard({ book, now, deferRefresh = false }: { book: Book; now: Date; deferRefresh?: boolean }) {
+function ContinueCard({ book, now, refreshKey, deferRefresh = false }: { book: Book; now: Date; refreshKey: HomeDashboardProps["refreshKey"]; deferRefresh?: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const openInReader = useOpenBook();
   const pace = useReadingPace(deferRefresh ? null : book.id);
   const { difficulty } = useBookDifficulty(deferRefresh ? undefined : book.id);
-  const [chapterWords, setChapterWords] = useState<ReturnType<typeof latestChapterWords>>(() => cachedChapterWords.get(book.id) ?? null);
+  const [chapterWords, setChapterWords] = useState<ChapterWords | null>(() => cachedChapterWords.get(book.id) ?? null);
 
   useEffect(() => {
     if (deferRefresh) return;
     let alive = true;
-    // The newest page only: the chapter comes from the newest lookup, and its
-    // words are the ones looked up last.
-    invoke<{ records: LookupRecord[] }>("list_all_lookup_records", { search: null, bookId: book.id, cursor: null, limit: 40 })
-      .then((page) => {
+    invoke<{ chapter: string; lookups: LookupRecord[] } | null>("current_chapter", { bookId: book.id })
+      .then((found) => found && { chapter: found.chapter, words: chapterLookups(found.lookups, found.chapter) })
+      .then((next) => {
         if (!alive) return;
-        const next = latestChapterWords(page.records);
         cachedChapterWords.set(book.id, next);
         setChapterWords(next);
       })
       .catch(() => { if (alive) setChapterWords(null); });
     return () => { alive = false; };
-  }, [book.id, deferRefresh]);
+  }, [book.id, book.current_cfi, refreshKey, deferRefresh]);
 
   const progress = Math.round(book.progress);
   const liveLeft = minutesLeft(
@@ -476,7 +487,7 @@ function TodayTile({ icon, title, detail, onClick, accent = false }: {
         {icon}
       </span>
       <span className="flex w-full min-w-0 flex-1 flex-col gap-1">
-        <span className="line-clamp-2 break-keep text-body font-semibold leading-snug text-text-primary md:truncate md:text-body md:leading-normal">{title}</span>
+        <span className="line-clamp-2 break-keep wrap-anywhere text-body font-semibold leading-snug text-text-primary md:truncate md:text-body md:leading-normal">{title}</span>
         {typeof detail === "string" ? <span className="truncate text-caption text-text-muted">{detail}</span> : detail}
       </span>
     </button>

@@ -37,7 +37,7 @@ pub struct GlanceInput {
 /// The caller is the context menu, and it owns the judgement: the definition
 /// rendered, the menu stayed open past the dwell, and no other action was
 /// taken. Everything downstream trusts that — see [`record_glance`].
-#[tauri::command]
+#[tauri::command(async)]
 pub fn record_dictionary_glance(
     input: GlanceInput,
     db: State<'_, Db>,

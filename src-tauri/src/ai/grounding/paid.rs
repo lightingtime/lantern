@@ -12,8 +12,8 @@
 //!
 //! Two stores, one rule:
 //! - `ai_result_cache` keeps text answers (context lines, section and book
-//!   summaries, the person-alias reply). Written through: every answer that is
-//!   used is also kept here.
+//!   summaries, the person-alias reply, relationships). Written through: every
+//!   answer that is used is also kept here; for relationships, every answer.
 //! - `book_chunk_vector_pool` keeps vectors whose chunk was just rebuilt (see
 //!   `index::ensure_index` and `vector::ensure_embeddings`). Moved, not
 //!   copied, so a vector lives in exactly one place at a time.
@@ -36,14 +36,22 @@ pub(crate) enum Kind {
     ContextLine,
     Summary,
     PersonAliases,
+    Relations,
+    PersonNames,
+    RelationChanges,
+    PersonIntro,
 }
 
 impl Kind {
-    fn as_db(self) -> &'static str {
+    pub(crate) fn as_db(self) -> &'static str {
         match self {
             Self::ContextLine => "context_line",
             Self::Summary => "summary",
             Self::PersonAliases => "person_aliases",
+            Self::Relations => "relations",
+            Self::PersonNames => "person_names",
+            Self::RelationChanges => "relation_changes",
+            Self::PersonIntro => "person_intro",
         }
     }
 }
@@ -118,6 +126,11 @@ pub(crate) fn keyer(db: &Db, kind: Kind, profile_id: Option<&str>) -> Option<Key
     })
 }
 
+/// The background model's name, where one is chosen.
+pub(crate) fn background_model(db: &Db) -> Option<String> {
+    pinned_model(&db.reader(), None)
+}
+
 impl Keyer {
     pub(crate) fn key(&self, messages: &[ChatMessage], max_tokens: Option<u32>) -> Key {
         Key {
@@ -129,17 +142,70 @@ impl Keyer {
 }
 
 pub(crate) fn lookup(conn: &Connection, book_id: &str, key: &Key) -> AppResult<Option<String>> {
+    lookup_since(conn, book_id, key, i64::MIN)
+}
+
+/// An answer that came at `since` or later.
+pub(crate) fn lookup_since(
+    conn: &Connection,
+    book_id: &str,
+    key: &Key,
+    since: i64,
+) -> AppResult<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT output FROM ai_result_cache
-             WHERE book_id = ?1 AND kind = ?2 AND input_sha256 = ?3 AND model = ?4",
-            params![book_id, key.kind.as_db(), key.input_sha256, key.model],
+             WHERE book_id = ?1 AND kind = ?2 AND input_sha256 = ?3 AND model = ?4
+               AND created_at >= ?5",
+            params![book_id, key.kind.as_db(), key.input_sha256, key.model, since],
             |row| row.get(0),
         )
         .optional()?)
 }
 
+/// What was last answered to this very input, whichever model it was.
+pub(crate) struct Asked {
+    pub(crate) output: String,
+    pub(crate) model: String,
+    pub(crate) at: i64,
+}
+
+/// Whether this has been asked: for passes where another model is no reason
+/// to ask again. The one record of it, since it outlives the book's index.
+pub(crate) fn asked(
+    conn: &Connection,
+    book_id: &str,
+    kind: Kind,
+    input_sha256: &str,
+) -> AppResult<Option<Asked>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT output, model, created_at FROM ai_result_cache
+             WHERE book_id = ?1 AND kind = ?2 AND input_sha256 = ?3
+             ORDER BY created_at DESC LIMIT 1",
+        )?
+        .query_row(params![book_id, kind.as_db(), input_sha256], |row| {
+            Ok(Asked {
+                output: row.get(0)?,
+                model: row.get(1)?,
+                at: row.get(2)?,
+            })
+        })
+        .optional()?)
+}
+
 pub(crate) fn store(conn: &Connection, book_id: &str, key: &Key, output: &str) -> AppResult<()> {
+    store_at(conn, book_id, key, output, crate::time::now_ms())
+}
+
+/// `store`, as an answer that came at `at`.
+pub(crate) fn store_at(
+    conn: &Connection,
+    book_id: &str,
+    key: &Key,
+    output: &str,
+    at: i64,
+) -> AppResult<()> {
     conn.execute(
         "INSERT INTO ai_result_cache (book_id, kind, input_sha256, model, output, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -151,10 +217,35 @@ pub(crate) fn store(conn: &Connection, book_id: &str, key: &Key, output: &str) -
             key.input_sha256,
             key.model,
             output,
-            crate::time::now_ms()
+            at
         ],
     )?;
     Ok(())
+}
+
+/// `store`, unless the book was deleted while the answer was on its way.
+pub(crate) fn store_for_book(
+    conn: &Connection,
+    book_id: &str,
+    key: &Key,
+    output: &str,
+) -> AppResult<()> {
+    let on_shelf = conn
+        .prepare_cached("SELECT 1 FROM books WHERE id = ?1")?
+        .exists(params![book_id])?;
+    if on_shelf {
+        store(conn, book_id, key, output)?;
+    }
+    Ok(())
+}
+
+/// How many answers of `kind` the book has on file.
+pub(crate) fn count(conn: &Connection, book_id: &str, kind: Kind) -> AppResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM ai_result_cache WHERE book_id = ?1 AND kind = ?2",
+        params![book_id, kind.as_db()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Drop this book's entries of one kind whose input is not in `keep` — called

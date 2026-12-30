@@ -122,7 +122,7 @@ jobs:
           # Only main saves; PRs read main's copy (one 1.6 GB cache, not one per PR).
           save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
       # Tauri 2 on Linux needs webkit2gtk and friends even for `cargo check`
-      # because tauri-runtime-wry links against them. cache-apt-pkgs-action
+      # because tauri-runtime-wry links against them. The apt-packages action
       # caches the *installed filesystem* (not just the .debs), so a cache
       # hit untars in ~3s.
       #
@@ -132,17 +132,12 @@ jobs:
       # consistently hit the 5-min wall on backend CI.
       #
       # `timeout-minutes` bounds the cold path so a stalled install fails
-      # fast instead of hanging the job; rerun to retry. Bump `version`
-      # when the package list changes to invalidate the cache.
+      # fast instead of hanging the job; rerun to retry.
       - name: Install system dependencies (cached)
-        # Pinned to v1.6.0 (2025-10-15) — `@v1` moves to v1.5.3 which has
-        # had cache-restore flakes; v1.6.0 picks up the "ls error when no
-        # tar files exist in cache restore" fix plus a few other patches.
-        uses: awalsh128/cache-apt-pkgs-action@v1.6.0
+        uses: ./.github/actions/apt-packages
         timeout-minutes: 5
         with:
           packages: libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
-          version: 1.0
       # `--all-targets` lints the tests too; `--all-features` covers the
       # `ocr-pipeline` code that every release build compiles. Clippy already
       # type-checks, so there is no separate `cargo check`.
@@ -200,15 +195,67 @@ jobs:
       - uses: ./.github/actions/test-assets
         id: assets
       - name: Install Calibre (cached)
-        uses: awalsh128/cache-apt-pkgs-action@v1.6.0
+        uses: ./.github/actions/apt-packages
         timeout-minutes: 10
         with:
           packages: calibre
-          version: 1.0
       - name: MOBI conversion feeds the book index (real Calibre)
         env:
           LANTERN_TEST_EPUB: ${{ steps.assets.outputs.dir }}/pride.epub
         run: cargo test --all-features --lib calibre_ -- --ignored --nocapture
+
+  # sync::SYNC_REPAIR_ENABLED is off in every shipped build. This runs the
+  # repair-sensitive tests with it on, so the switch is tested long before it
+  # is flipped. Not required yet: ci-ok does not wait on it. It runs only on a
+  # push to main and on a manual run, never on a pull request or in the merge
+  # queue: it takes about 10 minutes of a runner, runners are scarce, and the
+  # queue drops a pull request whose checks time out waiting for one. A red
+  # run therefore shows on main's commits, not on pull requests. The PR that
+  # makes it required removes the `if:` (ci-ok counts a skipped job as not
+  # green). RUSTFLAGS (not a Cargo feature) because `--all-features` in the
+  # backend job must stay off.
+  sync-repair-on:
+    name: Sync repair on (not required)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    env:
+      RUSTFLAGS: --cfg lantern_sync_repair_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          # RUSTFLAGS changes the cache key; one copy saved from main.
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
+      - name: Install system dependencies (cached)
+        uses: ./.github/actions/apt-packages
+        timeout-minutes: 5
+        with:
+          packages: libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Switch is on in this build
+        run: |
+          cargo test --all-features --lib sync_repair_test_cfg_turns_switch_on | tee "$RUNNER_TEMP/switch.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/switch.log"
+      - name: Repair-sensitive tests with the switch on
+        run: |
+          set +e
+          status=0
+          for filter in sync:: db:: commands::books commands::vocab; do
+            echo "::group::$filter"
+            cargo test --all-features --lib "$filter" 2>&1 | tee -a "$RUNNER_TEMP/sync-repair-on.log"
+            rc=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then echo "::error::$filter failed with the switch on"; status=1; fi
+          done
+          {
+            echo "### Sync repair on"
+            grep -E '^test .* FAILED$|^test result:' "$RUNNER_TEMP/sync-repair-on.log" || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
 
   # The one required check of this workflow: one name for the merge queue to
   # wait on, however the jobs above are split or renamed.

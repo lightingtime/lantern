@@ -89,6 +89,7 @@ const lineOf = (text, index) => text.slice(0, index).split("\n").length;
 export const CURRENT = [
   "AGENTS.md",
   "CLAUDE.md",
+  /^\.claude\/rules\/[^/]+\.md$/,
   "docs/README.md",
   /^docs\/arch\/[^/]+\.md$/,
   /^docs\/design\/[^/]+\.md$/,
@@ -567,20 +568,26 @@ async function checkGenerated() {
  */
 const FACTS = [
   {
-    doc: "CLAUDE.md",
+    doc: ".claude/rules/ui.md",
     what: "the type scale",
     fromDoc: (text) => Object.fromEntries([...text.matchAll(/`text-([a-z]+)` (\d+)/g)].map((m) => [m[1], m[2]])),
     fromCode: () => Object.fromEntries([...read("src/index.css").matchAll(/^\s*--text-([a-z]+):\s*(\d+)px;/gm)].map((m) => [m[1], m[2]])),
     code: "src/index.css",
   },
   {
-    doc: "CLAUDE.md",
+    doc: ".claude/rules/ui.md",
     what: "ROW_CONTROL_WIDTH",
     fromDoc: (text) => ({ ROW_CONTROL_WIDTH: /`ROW_CONTROL_WIDTH` \((\d+)\)/.exec(text)?.[1] }),
     fromCode: () => ({ ROW_CONTROL_WIDTH: /export const ROW_CONTROL_WIDTH\s*=\s*"[^"]*\bw-\[(\d+)px\]/.exec(read("src/components/settings/types.ts"))?.[1] }),
     code: "src/components/settings/types.ts",
   },
 ];
+
+/** A fact whose rule file or code file is gone would otherwise check nothing. */
+export function missingFactFiles(facts = FACTS, has = exists) {
+  const gone = new Set(facts.flatMap((f) => [f.doc, f.code]).filter((file) => !has(file)));
+  return [...gone];
+}
 
 /** Backticked names in the first column of the table under a heading that matches. */
 function tableNamesUnder(text, heading) {
@@ -633,6 +640,10 @@ function checkFacts() {
       report("facts", table.doc, `describes the dependency \`${name}\`, which ${table.manifest} does not have`,
         "Update the row to the package actually used, or remove it.");
     }
+  }
+  for (const file of missingFactFiles()) {
+    report("facts", file, "is missing, so the numbers checked against it are not being checked",
+      "Restore it, or if it was renamed or moved, point FACTS in scripts/check-docs.mjs at the new path.");
   }
   for (const fact of FACTS) {
     if (!exists(fact.doc) || !exists(fact.code)) continue;

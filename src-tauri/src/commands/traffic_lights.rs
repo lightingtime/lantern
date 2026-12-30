@@ -51,6 +51,11 @@ pub fn set_traffic_light_position(window: tauri::WebviewWindow, x: f64, y: f64) 
     Ok(())
 }
 
+#[tauri::command]
+pub fn set_traffic_lights_hidden(window: tauri::WebviewWindow, hidden: bool) {
+    crate::platform::traffic_lights::set_hidden(&window, hidden);
+}
+
 /// Place the lights of `window` at `(x, y)`. Callable from any thread; a no-op
 /// off macOS.
 pub fn place(window: &tauri::WebviewWindow, x: f64, y: f64) {

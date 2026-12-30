@@ -52,6 +52,24 @@ impl UpdateStatus {
     }
 }
 
+/// The name `scripts/tauri.mjs` gave a test build, `None` in a release. A test
+/// build never updates itself: the update would put the released app inside a
+/// bundle still called a test build.
+///
+/// `scripts/check-release-app.sh` looks for this text in a finished binary;
+/// `black_box` keeps the compiler from folding it away.
+pub fn test_build() -> Option<&'static str> {
+    named(std::hint::black_box(concat!(
+        "lantern-build-name:",
+        env!("LANTERN_BUILD_NAME")
+    )))
+}
+
+fn named(mark: &str) -> Option<&str> {
+    mark.strip_prefix("lantern-build-name:")
+        .filter(|name| *name != "release")
+}
+
 /// The same file the desktop updater reads (`tauri.conf.json` → endpoints).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const LATEST_JSON_URL: &str =
@@ -158,6 +176,16 @@ mod tests {
         assert!(!is_newer("4.0.0-rc.1", "4.0.0"));
         assert!(!is_newer("garbage", "4.0.0"));
         assert!(!is_newer("4.0", "3.0.0"));
+    }
+
+    #[test]
+    fn only_a_test_build_has_a_name() {
+        assert_eq!(named("lantern-build-name:release"), None);
+        assert_eq!(
+            named("lantern-build-name:测试版 4.3.0 (2154)"),
+            Some("测试版 4.3.0 (2154)")
+        );
+        assert_eq!(test_build(), None);
     }
 
     #[test]

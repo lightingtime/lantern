@@ -17,6 +17,8 @@ concurrency:
 
 permissions:
   contents: read
+  # On main, the descriptions of the pull requests just merged.
+  pull-requests: read
 
 jobs:
   drift:
@@ -28,4 +30,6 @@ jobs:
         with:
           # A pull request checks out its merge commit; the first parent is the base.
           fetch-depth: 2
-      - run: node scripts/check-doc-drift.mjs --event "$GITHUB_EVENT_PATH"
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/check-doc-drift.mjs --event "$GITHUB_EVENT_PATH"

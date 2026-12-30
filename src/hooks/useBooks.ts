@@ -19,6 +19,8 @@ export interface Book {
   render_format: string | null;
   preparation_state: "pending" | "preparing" | "ready" | "failed";
   preparation_error: string | null;
+  /** As the file names it ("en-GB", "zh"), or found in its text; null while neither is known. */
+  language?: string | null;
   genre: string | null;
   pages: number | null;
   status: "reading" | "finished" | "unread";
@@ -75,114 +77,181 @@ export function useBooks(
   // returns from `/reader/:id` render the shelf and target cover on the very
   // first commit instead of freezing `book-close` behind an async `list_books`
   // round-trip, while keeping VM-isolated unit tests self-contained).
+  // `stale`: a refresh was asked for and has not succeeded since, so the order
+  // behind this prefix may have moved and its cursor can't be paged from.
   const queryKey = JSON.stringify([filter || null, search || null, collectionId || null, sort || "recent"]);
-  const cached = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache ??= new Map()).get(queryKey);
-  const [books, setBooks] = useState<Book[]>(cached?.books ?? []);
-  const [total, setTotal] = useState(cached?.total ?? 0);
+  const [cache] = useState((useBooks as unknown as { _cache?: Map<string, BookPage & { stale?: boolean }> })._cache ??= new Map());
+  const cached = cache.get(queryKey);
+  // The published shelf: books, total and cursor always belong to one query
+  // and change together.
+  const [view, setView] = useState<{ query: string | null; books: Book[]; total: number; cursor: string | null }>({
+    query: cached ? queryKey : null,
+    books: cached?.books ?? [],
+    total: cached?.total ?? 0,
+    cursor: cached?.next_cursor ?? null,
+  });
   const [loading, setLoading] = useState(!cached);
   // The first page could not be read. Without it an unreadable library and an
   // empty one look the same, and the shelf invites the reader to import a book.
   const [failed, setFailed] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [cursor, setCursor] = useState<string | null>(cached?.next_cursor ?? null);
-  const [hasMore, setHasMore] = useState(cached ? cached.next_cursor !== null : false);
+  const [refreshing, setRefreshing] = useState(false);
+  // Gives `loadMore` a new identity so the sentinel rechecks a visible tail.
+  const [recheck, setRecheck] = useState(0);
   const generationRef = useRef(0);
+  const refreshingRef = useRef(0);
   const loadingCursorRef = useRef<string | null>(null);
-  const cursorQueryRef = useRef<string | null>(cached ? queryKey : null);
 
-  const refresh = useCallback(async () => {
+  const load = useCallback(async (fromTail: boolean) => {
     const generation = ++generationRef.current;
+    refreshingRef.current = generation;
     loadingCursorRef.current = null;
-    cursorQueryRef.current = null;
     setLoadingMore(false);
-    const cache = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache ??= new Map());
-    if (!cache.has(queryKey)) setLoading(true);
+    setRefreshing(true);
+    const before = cache.get(queryKey);
+    if (before) cache.set(queryKey, { ...before, stale: true });
+    else setLoading(true);
+    let succeeded = false;
     try {
-      const page = await invoke<BookPage>("list_books", {
-        filter: filter || null,
-        search: search || null,
-        collectionId: collectionId || null,
-        cursor: null,
-        limit: null,
-        sort: sort || "recent",
-      });
-      if (generation !== generationRef.current) return;
+      // Replace the loaded prefix atomically. Publishing page one first
+      // would clamp the restored scroll position on return from a reader.
+      const depth = before?.books.length ?? 0;
+      const page: BookPage = { books: [], next_cursor: null, total: 0 };
+      do {
+        const batch = await invoke<BookPage>("list_books", {
+          filter: filter || null,
+          search: search || null,
+          collectionId: collectionId || null,
+          cursor: page.next_cursor,
+          // The backend caps large refreshes and supplies the next cursor.
+          limit: depth > 20 ? depth - page.books.length : null,
+          sort: sort || "recent",
+        });
+        if (generation !== generationRef.current) return;
+        if (batch.next_cursor && (!batch.books.length || batch.next_cursor === page.next_cursor)) {
+          throw new Error("Book pagination did not advance");
+        }
+        page.books.push(...batch.books);
+        page.total = batch.total;
+        page.next_cursor = batch.next_cursor;
+      } while (page.next_cursor && page.books.length < depth);
       cache.set(queryKey, page);
-      cursorQueryRef.current = queryKey;
-      setBooks(page.books);
-      setTotal(page.total);
-      setCursor(page.next_cursor);
-      setHasMore(page.next_cursor !== null);
+      setView({ query: queryKey, books: page.books, total: page.total, cursor: page.next_cursor });
       setFailed(false);
+      succeeded = true;
     } catch (err) {
       if (generation !== generationRef.current) return;
       console.error("Failed to load books:", err);
+      // Never leave another query's books on screen: show this query's own
+      // cached prefix, or nothing with the way to retry.
+      const entry = cache.get(queryKey);
+      setView((current) => current.query === queryKey ? current : {
+        query: queryKey,
+        books: entry?.books ?? [],
+        total: entry?.total ?? 0,
+        cursor: entry?.next_cursor ?? null,
+      });
       setFailed(true);
     } finally {
-      if (generation === generationRef.current) setLoading(false);
+      if (generation === generationRef.current) {
+        refreshingRef.current = 0;
+        setRefreshing(false);
+        setLoading(false);
+        // A failed retry from the tail waits for the tail to come into view
+        // again; rechecking here would resend it forever.
+        if (succeeded || !fromTail) setRecheck((n) => n + 1);
+      }
     }
-  }, [filter, search, collectionId, sort, queryKey]);
+  }, [filter, search, collectionId, sort, queryKey, cache]);
 
-  const loadMore = useCallback(async () => {
-    if (!cursor || loading || loadingCursorRef.current || cursorQueryRef.current !== queryKey) return;
+  const refresh = useCallback(() => load(false), [load]);
+
+  /** True when a next-page request went out. */
+  const loadMore = useCallback(() => {
+    // Dependencies for its identity only: a settled refresh or a rendered page.
+    void recheck;
+    void view.cursor;
+    if (loading || loadingCursorRef.current || view.query !== queryKey ||
+        (refreshingRef.current && refreshingRef.current === generationRef.current)) return false;
+    // Put the prefix right first; paging resumes once it is published.
+    if (cache.get(queryKey)?.stale) {
+      void load(true);
+      return false;
+    }
+    // The cache is ahead of `view` until a new page renders.
+    const cursor = cache.get(queryKey)?.next_cursor;
+    if (!cursor) return false;
     const generation = generationRef.current;
     loadingCursorRef.current = cursor;
     setLoadingMore(true);
-    try {
-      const page = await invoke<BookPage>("list_books", {
-        filter: filter || null,
-        search: search || null,
-        collectionId: collectionId || null,
-        cursor,
-        limit: null,
-        sort: sort || "recent",
-      });
-      if (generation !== generationRef.current || loadingCursorRef.current !== cursor) return;
-      setBooks((prev) => [...prev, ...page.books]);
-      setCursor(page.next_cursor);
-      setHasMore(page.next_cursor !== null);
-    } catch (err) {
-      if (generation === generationRef.current) console.error("Failed to load more books:", err);
-    } finally {
-      if (generation === generationRef.current && loadingCursorRef.current === cursor) {
-        loadingCursorRef.current = null;
-        setLoadingMore(false);
+    void (async () => {
+      try {
+        const page = await invoke<BookPage>("list_books", {
+          filter: filter || null,
+          search: search || null,
+          collectionId: collectionId || null,
+          cursor,
+          limit: null,
+          sort: sort || "recent",
+        });
+        if (generation !== generationRef.current || loadingCursorRef.current !== cursor) return;
+        // Written now, not in a state updater: a call or a refresh can come
+        // before the render.
+        const books = [...(cache.get(queryKey)?.books ?? []), ...page.books];
+        cache.set(queryKey, { ...page, books });
+        setView({ query: queryKey, books, total: page.total, cursor: page.next_cursor });
+      } catch (err) {
+        if (generation === generationRef.current) console.error("Failed to load more books:", err);
+      } finally {
+        if (generation === generationRef.current && loadingCursorRef.current === cursor) {
+          loadingCursorRef.current = null;
+          setLoadingMore(false);
+        }
       }
-    }
-  }, [cursor, filter, search, collectionId, sort, loading, queryKey]);
+    })();
+    return true;
+  }, [view.query, view.cursor, filter, search, collectionId, sort, loading, queryKey, recheck, load, cache]);
 
   const reorderVisible = useCallback((from: number, to: number) => {
-    setBooks((current) => {
-      const next = [...current];
-      next.splice(to, 0, next.splice(from, 1)[0]);
-      const cache = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache ??= new Map());
-      const entry = cache.get(queryKey);
-      if (entry) cache.set(queryKey, { ...entry, books: next });
-      return next;
+    setView((current) => {
+      const books = [...current.books];
+      books.splice(to, 0, books.splice(from, 1)[0]);
+      const entry = current.query ? cache.get(current.query) : undefined;
+      if (current.query && entry) cache.set(current.query, { ...entry, books });
+      return { ...current, books };
     });
-  }, [queryKey]);
+  }, [cache]);
 
   const deferCachedRefresh = Boolean(options?.deferCachedRefresh);
   useEffect(() => {
-    const hasCached = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache)?.has(queryKey) ?? false;
-    if (deferCachedRefresh && hasCached) return;
+    if (deferCachedRefresh && cache.has(queryKey)) return;
     void refresh();
-  }, [refresh, deferCachedRefresh, queryKey]);
+  }, [refresh, deferCachedRefresh, queryKey, cache]);
 
-  useCoverThumbsReady((ready) => setBooks((current) => {
-    const next = withCoverThumbs(current, ready);
-    const cache = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache ??= new Map());
-    const entry = cache.get(queryKey);
-    if (entry && next !== current) cache.set(queryKey, { ...entry, books: next });
-    return next;
-  }));
+  useCoverThumbsReady((ready) => {
+    // The cache first, for the same reason: the next page is appended to it.
+    for (const [key, entry] of cache) {
+      const books = withCoverThumbs(entry.books, ready);
+      if (books !== entry.books) cache.set(key, { ...entry, books });
+    }
+    // The view takes the cache's own array: the shelf finds its saved layout by
+    // that identity when the reader comes back.
+    setView((current) => {
+      const entry = current.query ? cache.get(current.query) : undefined;
+      return !entry || entry.books === current.books ? current
+        : { ...current, books: entry.books, total: entry.total, cursor: entry.next_cursor };
+    });
+  });
 
   useLayoutEffect(() => () => {
     generationRef.current += 1;
     loadingCursorRef.current = null;
   }, [refresh]);
 
-  return { books, total, loading, failed, loadingMore, hasMore, loadMore, refresh, reorderVisible };
+  return {
+    books: view.books, total: view.total, loading, failed, loadingMore, refreshing,
+    hasMore: view.cursor !== null, loadMore, refresh, reorderVisible,
+  };
 }
 
 export async function moveBook(bookId: string, targetId: string, after: boolean, fromRecent: boolean): Promise<void> {
@@ -322,6 +391,16 @@ export async function updateBookMetadata(
 /** The picked file converted the way `updateBookCover` stores it (HEIC becomes JPEG). */
 export async function coverImagePreview(imagePath: string): Promise<ArrayBuffer> {
   return invoke("cover_image_preview", { imagePath });
+}
+
+/** The title the book came with, or null when the shelf still shows it. */
+export async function originalBookTitle(bookId: string): Promise<string | null> {
+  return invoke("original_book_title", { bookId });
+}
+
+/** A shorter title for a book whose own may have been edited, so it was only suggested. */
+export async function suggestedBookTitle(bookId: string): Promise<string | null> {
+  return invoke("suggested_book_title", { bookId });
 }
 
 export async function updateBookCover(id: string, imagePath: string): Promise<void> {

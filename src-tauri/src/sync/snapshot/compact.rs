@@ -77,6 +77,17 @@ impl Snapshot {
     pub fn write_import_atomic(&self, path: &Path, importer: &str) -> AppResult<()> {
         let mut stamped = self.stamped();
         stamped.imported_by = Some(importer);
+        // A repair build stamps words with the version that requires clocks,
+        // so a file from before repair gets the ones its own import infers.
+        if crate::sync::SYNC_REPAIR_ENABLED
+            && self.state.vocab_words.values().any(|row| row.field_clocks.is_none())
+        {
+            for row in stamped.state.to_mut().vocab_words.values_mut() {
+                if row.field_clocks.is_none() {
+                    row.field_clocks = Some(merge::inferred_vocab_clocks(row));
+                }
+            }
+        }
         let bytes = serde_json::to_vec(&stamped)
             .map_err(|e| AppError::Other(format!("snapshot serialize: {e}")))?;
         if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
@@ -434,7 +445,22 @@ pub fn compact_own_log(
     let snap_path = shared_dir
         .join("logs")
         .join(format!("{}.snapshot.json", log_handle.device()));
-    attempt_compaction(&snap_path, log_handle, db)
+    attempt_compaction(&snap_path, log_handle, db, false)
+}
+
+/// [`compact_own_log`] that writes a snapshot even when the own log is
+/// empty, under an id above the prior snapshot's so peers that already
+/// applied the prior one read it again. Used by forced publication
+/// (`publish::publish_requested_snapshot`).
+pub(super) fn compact_own_log_forced(
+    shared_dir: &Path,
+    log_handle: &EventLog,
+    db: &Db,
+) -> AppResult<CompactReport> {
+    let snap_path = shared_dir
+        .join("logs")
+        .join(format!("{}.snapshot.json", log_handle.device()));
+    attempt_compaction(&snap_path, log_handle, db, true)
 }
 
 /// From this many failures in a row the log line is an error: the own log
@@ -457,6 +483,7 @@ fn attempt_compaction(
     snap_path: &Path,
     log_handle: &EventLog,
     db: &Db,
+    force: bool,
 ) -> AppResult<CompactReport> {
     {
         let mut health = log_handle.compaction_health();
@@ -464,7 +491,7 @@ fn attempt_compaction(
         // Set again by `fold_log_into_snapshot` if this attempt is refused.
         health.refused_snapshot_bytes = None;
     }
-    let result = fold_log_into_snapshot(snap_path, log_handle, db);
+    let result = fold_log_into_snapshot(snap_path, log_handle, db, force);
     let mut health = log_handle.compaction_health();
     match &result {
         Ok(_) => {
@@ -486,6 +513,16 @@ fn attempt_compaction(
         }
     }
     result
+}
+
+/// An id strictly above `floor` (a ULID string): `now` when it already is,
+/// otherwise the next ULID after `floor`, so a prior snapshot stamped ahead
+/// of this device's clock is still superseded.
+pub(super) fn forced_snapshot_id(floor: &str, now: Ulid) -> String {
+    match floor.parse::<Ulid>() {
+        Ok(floor) if now <= floor => floor.increment().unwrap_or(floor).to_string(),
+        _ => now.to_string(),
+    }
 }
 
 /// Snapshot path that belongs to `log`: `<shared>/logs/<device>.jsonl` sits
@@ -546,7 +583,7 @@ pub fn make_room_for_append(
     if !backing_off {
         // A failure is logged by `attempt_compaction`; whether to append
         // anyway is decided on what is on disk afterwards, as after a success.
-        let _ = attempt_compaction(&snapshot_path_beside(log_handle), log_handle, db);
+        let _ = attempt_compaction(&snapshot_path_beside(log_handle), log_handle, db, false);
     }
 
     let bytes = log_bytes(path)?;
@@ -577,6 +614,7 @@ fn fold_log_into_snapshot(
     snap_path: &Path,
     log_handle: &EventLog,
     db: &Db,
+    force: bool,
 ) -> AppResult<CompactReport> {
     let local_state = {
         let conn = db.reader();
@@ -592,9 +630,9 @@ fn fold_log_into_snapshot(
         .map(|m| m.len() as i64)
         .unwrap_or(0);
 
-    let report = log_handle.with_locked_log(|log_path, events| {
-        if events.is_empty() {
-            return Ok(CompactReport::default());
+    let report = log_handle.with_locked_log_raising_floor(|log_path, events| {
+        if events.is_empty() && !force {
+            return Ok((CompactReport::default(), None));
         }
 
         // Fold the local view + the prior snapshot (if any) + every log
@@ -650,12 +688,18 @@ fn fold_log_into_snapshot(
             .max()
             .max(prior.as_ref().map(|s| s.id.clone()));
 
+        let mut id = new_truncated
+            .clone()
+            .unwrap_or_else(|| Ulid::new().to_string());
+        if force {
+            // A forced publication must look new to a peer whose watermark
+            // already sits at the prior snapshot (or the last folded event).
+            id = forced_snapshot_id(&id, Ulid::new());
+        }
         let new_snap = Snapshot {
             v: SNAPSHOT_SCHEMA_VERSION,
             device: device.clone(),
-            id: new_truncated
-                .clone()
-                .unwrap_or_else(|| Ulid::new().to_string()),
+            id,
             generated_at: crate::time::now_ms(),
             truncated_before: new_truncated,
             state,
@@ -696,11 +740,18 @@ fn fold_log_into_snapshot(
         fs::rename(&tmp, log_path)?;
         fsync_parent_dir(log_path)?;
 
-        Ok(CompactReport {
-            events_folded: events.len(),
-            snapshot_written: true,
-            bytes_freed: 0, // computed below
-        })
+        // Every later own event must sort above this snapshot's id, or a
+        // later compaction could reuse it and peers would skip that one as
+        // already applied. Matters when a forced id was bumped past a floor.
+        let floor = new_snap.id.parse::<Ulid>().ok();
+        Ok((
+            CompactReport {
+                events_folded: events.len(),
+                snapshot_written: true,
+                bytes_freed: 0, // computed below
+            },
+            floor,
+        ))
     })?;
 
     if !report.snapshot_written {

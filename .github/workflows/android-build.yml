@@ -63,6 +63,7 @@ on:
       - scripts/android-launch-check.sh
       - scripts/android-manifest-check.sh
       - scripts/android-import-check.sh
+      - scripts/check-release-app.sh
       - src-tauri/src/commands/books/import.rs
       - src-tauri/gen/android/**
       - src-tauri/src/platform/**
@@ -197,6 +198,11 @@ jobs:
             "$tools/apksigner" verify --print-certs "$out" | head -3
             echo "lantern-$abi.apk: $(du -h "$out" | cut -f1)"
             scripts/android-manifest-check.sh "$tools/aapt2" "$out"
+            # Not a test build (scripts/tauri.mjs): plain name, updater on.
+            badging=$("$tools/aapt2" dump badging "$out")
+            grep -qx "application-label:'Lantern'" <<<"$badging" || { echo "the APK is not called Lantern"; exit 1; }
+            unzip -p "$out" 'lib/*/liblantern_lib.so' > "$RUNNER_TEMP/liblantern_lib.so"
+            scripts/check-release-app.sh "$RUNNER_TEMP/liblantern_lib.so"
             echo "largest entries (uncompressed bytes):"
             unzip -lv "$out" | awk 'NR>3 && $1 ~ /^[0-9]+$/ {print $1, $3, $NF}' | sort -rn | head -12
           done

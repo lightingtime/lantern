@@ -281,10 +281,10 @@ async fn rate_limit_bench() {
     println!("BENCH {line}");
 }
 
-fn short(result: &Result<crate::error::AppResult<()>, tokio::time::error::Elapsed>) -> String {
+fn short<T>(result: &Result<crate::error::AppResult<T>, tokio::time::error::Elapsed>) -> String {
     match result {
         Err(_) => "timed out after 20 min".to_string(),
-        Ok(Ok(())) => "Ok".to_string(),
+        Ok(Ok(_)) => "Ok".to_string(),
         Ok(Err(error)) => format!(
             "Err: {}",
             error.to_string().chars().take(160).collect::<String>()

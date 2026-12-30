@@ -1,73 +1,103 @@
-import type { CitedSource } from "../hooks/useAiChat.ts";
 import { parseAiFailure, type AiFailure } from "../utils/aiFailure.ts";
 
-export type XrayScope = "safe" | "wholeBook";
-export type XrayKind = "person" | "term" | "unknown";
+/** `person_card` refuses a longer subject. */
+const XRAY_ENTITY_MAX_CHARS = 256;
 
-export interface XrayCardResult {
-  kind: XrayKind;
-  title: string;
-  subtitle: string;
-  summary: string;
-  facts: Array<{ label: string; value: string }>;
-  relations: Array<{ name: string; description: string }>;
-  relationPaths: Array<{ target: string; label: string; explanation: string }>;
-  sources: CitedSource[];
-  scope: XrayScope;
-  progress: number;
+/**
+ * Whether a selection can be somebody's name or a term. A clause or a sentence
+ * is neither: its card could only say that it found nothing.
+ */
+export function mayNamePerson(text: string): boolean {
+  // The book's file may break a line inside a name.
+  const name = text.replace(/\s+/g, " ").replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "")
+    .replace(/, (?:Jr|Sr|Esq|Ph\.? ?D|[A-Z](?:\.? ?[A-Z])*)$/, "");
+  // The stop of "Mr.", "Prof." and an initial belongs to a name; one after an ordinary word ends a sentence.
+  if (!name || /[,;:!?，。；：！？]|(?:^|[^\p{L}])\p{Ll}{4,}\.\s|\p{L}{7,}\.\s/u.test(name)) return false;
+  if (/\p{Script=Han}/u.test(name)) {
+    const parts = name.split(/[·・•‧]/);
+    return parts.length <= 5 && parts.every((part) => Array.from(part).length <= (parts.length > 1 ? 8 : 12));
+  }
+  return name.split(" ").length <= 5;
+}
+
+/** One person or term opened in the card. The last step of a trail is on screen. */
+export interface XrayStep {
+  entity: string;
+  wholeBook: boolean;
+  /** The name the card settled on, once it was there. */
+  title?: string;
+  /** The read-so-far step a whole-book one replaced, to return to if it fails. */
+  readSoFar?: XrayStep;
+}
+
+export function xrayStepName(step: XrayStep): string {
+  // A person whose name is somebody else's too is asked for as "Mr. Dashwood (10)".
+  return step.title || step.entity.replace(/ \(\d+\)$/, "");
 }
 
 /**
- * Inserts a key into a Map with a bounded insertion-order LRU eviction: the
- * key is moved to the most-recently-used end, and the oldest entries are
- * dropped once the map exceeds `limit`. Maps preserve insertion order, so no
- * separate LRU data structure is needed.
+ * What a sentence picked from the card is about, for the reader and the AI to
+ * read alike: how the reader came to this person, what the sentence describes
+ * and how far into the book the card was written from. Names are cut short, so
+ * that a quote has room for all three (`aiAboutText`).
  */
-export function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): void {
-  cache.delete(key);
-  cache.set(key, value);
-  while (cache.size > limit) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey === undefined) break;
-    cache.delete(oldestKey);
-  }
+export function xrayAbout(trail: readonly XrayStep[], scope: string, subject?: string): string {
+  const short = (text: string, max: number) => {
+    const letters = Array.from(text);
+    return letters.length > max ? `${letters.slice(0, max).join("")}…` : text;
+  };
+  const path = trail.slice(-4).map((step) => short(xrayStepName(step), 48)).join(" › ");
+  return [path, subject && short(subject, 160), scope].filter(Boolean).join(" · ");
 }
 
-export function xrayCacheKey(bookId: string, entity: string, spoilerGuardEnabled = true): string {
-  const mode: XrayScope = spoilerGuardEnabled ? "safe" : "wholeBook";
-  return `${bookId}\u0000${entity.trim().toLocaleLowerCase()}\u0000${mode}`;
+/**
+ * The name in what the reader picked: a right click in speech takes the quote
+ * marks and the full stop along (“Bingley.”), and nobody is known by those. The
+ * stop of an initial or a short form stays (J. P., Jr.).
+ */
+export function pickedName(text: string): string {
+  const words = text.replace(/\s+/g, " ").trim();
+  const inner = words.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, "");
+  if (!inner) return words;
+  const stop = words.startsWith(`${inner}.`, words.indexOf(inner));
+  return stop && /(?:^|[^\p{L}])(?:\p{Lu}|[JS]r|Esq)$/u.test(inner) ? `${inner}.` : inner;
 }
 
-export function canReuseXrayCache(
-  cachedLocation: string,
-  currentLocation: string,
-  cachedScope?: XrayScope,
-  spoilerGuardEnabled?: boolean,
+function isXrayStepFor(step: XrayStep, entity: string): boolean {
+  const wanted = entity.toLocaleLowerCase();
+  return [step.entity, step.title].some((name) => name?.trim().toLocaleLowerCase() === wanted);
+}
+
+/**
+ * Open `name` from the card on screen, in that card's scope. Returns the same
+ * trail when there is nowhere to go.
+ */
+export function openXrayStep(trail: readonly XrayStep[], name: string): readonly XrayStep[] {
+  const entity = Array.from(name.trim()).slice(0, XRAY_ENTITY_MAX_CHARS).join("");
+  const from: XrayStep | undefined = trail[trail.length - 1];
+  if (!from || !entity || isXrayStepFor(from, entity)) return trail;
+  return [...trail, { entity, wholeBook: from.wholeBook }];
+}
+
+/**
+ * Whether the reader is still at, or has read on from, `origin`. `compare`
+ * orders the start of `origin` against the end of the page on screen. Equal is
+ * a no: one page ends exactly where the next begins. So is null, an order that
+ * cannot be told.
+ */
+export function isAtOrPastXrayOrigin(
+  origin: string,
+  current: string,
+  compare: (left: string, right: string) => number | null,
 ): boolean {
-  if (cachedScope !== undefined && spoilerGuardEnabled !== undefined) {
-    const expectedScope: XrayScope = spoilerGuardEnabled ? "safe" : "wholeBook";
-    if (cachedScope !== expectedScope) return false;
-  }
-  return cachedLocation === currentLocation;
-}
-
-export function canApplyXrayLoad(
-  activeGeneration: number,
-  completedGeneration: number,
-): boolean {
-  return activeGeneration === completedGeneration;
+  if (origin === current) return true;
+  const order = compare(origin, current);
+  return order !== null && order < 0;
 }
 
 /** Navigation callbacks must explicitly acknowledge a completed jump. */
 export function didXrayNavigationSucceed(value: unknown): value is true {
   return value === true;
-}
-
-export function shouldOfferXrayUpdate(
-  result: Pick<XrayCardResult, "scope" | "progress">,
-  currentProgress: number,
-): boolean {
-  return result.scope === "safe" && currentProgress > result.progress;
 }
 
 export type XrayLoadErrorKind = "ai" | "indexBuilding" | "indexFailed" | "indexUnsupported" | "generic";
@@ -81,7 +111,7 @@ export interface XrayLoadErrorPresentation {
 }
 
 /**
- * `ai_xray` fails for reasons that need different UI: a missing/disabled AI
+ * The card fails for reasons that need different UI: a missing/disabled AI
  * provider (or a cooling-down key) needs a settings link, a still-building
  * index needs a wait-and-retry, a failed or unsupported index needs neither.
  * Collapsing all of these into one generic "try again later" message (as the
@@ -121,14 +151,4 @@ export function shouldContinueXrayIndexBuildingPoll(
   attemptsSoFar: number,
 ): boolean {
   return kind === "indexBuilding" && attemptsSoFar < XRAY_INDEX_BUILDING_POLL_MAX_ATTEMPTS;
-}
-
-export function isEmptyXrayResult(
-  result: Pick<XrayCardResult, "kind" | "summary" | "facts" | "relations" | "relationPaths">,
-): boolean {
-  return result.kind === "unknown"
-    && !result.summary.trim()
-    && result.facts.length === 0
-    && result.relations.length === 0
-    && result.relationPaths.length === 0;
 }

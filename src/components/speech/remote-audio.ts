@@ -14,8 +14,8 @@ export function audioMimeType(bytes: Uint8Array): string {
   return WAV_MAGIC.every((byte, index) => bytes[index] === byte) ? "audio/wav" : "audio/mpeg";
 }
 
-async function fetchAudio(command: string, text: string, accent: SpeechAccent): Promise<Blob> {
-  const raw = await invoke<ArrayBuffer | number[]>(command, { text, accent });
+async function fetchAudio(command: string, text: string, accent: SpeechAccent, protocol?: string): Promise<Blob> {
+  const raw = await invoke<ArrayBuffer | number[]>(command, { text, accent, protocol });
   const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : Uint8Array.from(raw);
   if (bytes.byteLength === 0) throw new Error("SPEECH_EMPTY_AUDIO");
   return new Blob([bytes], { type: audioMimeType(bytes) });
@@ -78,6 +78,6 @@ export async function fetchEdgeAudio(text: string, accent: SpeechAccent): Promis
  * The metered path. Rejects with `SPEECH_CUSTOM_NOT_CONFIGURED` when the
  * provider settings or key are missing or rejected.
  */
-export function fetchCustomAudio(text: string, accent: SpeechAccent): Promise<Blob> {
-  return fetchAudio("speech_custom_audio", text, accent);
+export function fetchCustomAudio(text: string, accent: SpeechAccent, protocol: "openai" | "mimo" = "openai"): Promise<Blob> {
+  return fetchAudio("speech_custom_audio", text, accent, protocol);
 }

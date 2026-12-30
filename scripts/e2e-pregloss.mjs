@@ -16,7 +16,8 @@
 // translation lines, then for the glosses and checks them; then a real click
 // on one, and the card is checked. Then the lines are checked and one gets a
 // real click and its card; in the text book (second, as 这句我懂 hides that
-// sentence in every book) 这句我懂 must take the line away. Last the
+// sentence in every book) 这句我懂 must take the line away. The text book's
+// second chapter must have its glosses too. Last the
 // interface goes English (setting and cache, then a reload) and a pregloss
 // card's footer buttons must sit on one line. Every part must pass.
 // <out-dir>/report.json holds everything.
@@ -276,6 +277,23 @@ try {
     await sentences(kind, came);
   }
 
+  // The loop ends in the text book: now its second chapter.
+  const chapterTwo = {};
+  report.textChapterTwo = chapterTwo;
+  try {
+    Object.assign(chapterTwo, await step("waitForChapterTwo"));
+    console.log(`e2e: text chapter 2 glosses ${JSON.stringify(chapterTwo.checks)}`);
+    await shot("windows-text-chapter-2");
+    if (!chapterTwo.checks.pass) throw new Error(`glosses: ${JSON.stringify(chapterTwo.checks)}`);
+    chapterTwo.status = "pass";
+  } catch (error) {
+    chapterTwo.status = "fail";
+    chapterTwo.error = error.message.slice(0, 500);
+    chapterTwo.page = await step("probe").catch(() => null);
+    await shot("windows-text-chapter-2-failed").catch(() => {});
+    console.error(`e2e: text chapter 2 FAILED: ${chapterTwo.error}`);
+  }
+
   // English interface: a pregloss card's footer buttons on one line.
   const english = { };
   report.english = english;
@@ -316,7 +334,7 @@ try {
   ai.kill();
 }
 
-for (const name of ["epub", "text", "epubSentence", "textSentence", "english"]) {
+for (const name of ["epub", "text", "epubSentence", "textSentence", "textChapterTwo", "english"]) {
   const result = report[name];
   if (result?.status !== "pass") report.failures.push(`${name}: ${result?.status ?? "not run"} ${result?.error ?? ""}`.trim());
 }

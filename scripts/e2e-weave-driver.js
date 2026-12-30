@@ -191,6 +191,21 @@
     return page.books.map((book) => ({ id: book.id, title: book.title, format: book.format }));
   };
 
+  /**
+   * Turns pages, with the reader's own key, until the first paragraph of the
+   * chapter is on screen. A chapter of a text book starts a new page (#501),
+   * so a book opened for the first time shows its title alone.
+   */
+  async function turnToFirstParagraph() {
+    const paragraph = () => document.querySelector(".text-book-reader :is(h2, h3) ~ p");
+    for (let turns = 0; turns < 3; turns += 1) {
+      const left = paragraph()?.getClientRects()[0]?.left;
+      if (left !== undefined && left < innerWidth) return;
+      dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await sleep(1500);
+    }
+  }
+
   /** Opens the EPUB (`epub`) or the plain-text book (`text`), from the shelf. */
   steps.open = async (kind) => {
     const books = await steps.books();
@@ -208,6 +223,7 @@
         (view.renderer?.getContents?.() ?? []).some(({ doc }) => doc?.body?.textContent.includes(STORY))), "the EPUB chapter", 90_000);
     } else {
       await waitFor(() => document.querySelector(".text-book-reader")?.textContent.includes(STORY), "the text book", 90_000);
+      await turnToFirstParagraph();
     }
     return { book, viewport: { width: innerWidth, height: innerHeight } };
   };

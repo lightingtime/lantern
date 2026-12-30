@@ -50,10 +50,12 @@ async function loadBundledModule<T>(entryPoint: string): Promise<T> {
             export const invoke = async () => null;
             export const emit = async () => {};
             export const listen = async () => () => {};
-            export const arch = () => "aarch64";
+            export const arch = () => "aarch64"; export const version = () => "26.1";
             export const platform = () => "macos";
             export const Search = noop;
             export const SearchX = noop;
+            export const ChevronDown = noop;
+            export const ChevronUp = noop;
           `,
           loader: "js",
         }));

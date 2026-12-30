@@ -30,7 +30,7 @@ use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::super::xray::{assemble_xray, XrayEnvelope};
+use super::super::{person_card, person_intro};
 use super::chat::{assemble_chat, ChatEnv, ChatEnvelope};
 use crate::ai::grounding::index::{ensure_index, IndexStatus};
 use crate::ai::grounding::query_rewrite::AntiLeakageContext;
@@ -139,9 +139,8 @@ struct EvalXray {
     entity: String,
     visible_context: Option<String>,
     current_location: Option<String>,
-    current_chapter: Option<String>,
     #[serde(default)]
-    spoiler_override: bool,
+    whole_book: bool,
 }
 
 #[derive(Deserialize)]
@@ -358,13 +357,14 @@ fn seed_library_quotes(db: &Db, quotes: &[LibraryQuote]) {
         conn.execute(
             "INSERT INTO books (
                  id, title, author, file_path, format, render_format, status, progress,
-                 current_cfi, created_at, updated_at
+                 current_cfi, pages, created_at, updated_at
              ) VALUES (?1, ?2, '', '/nonexistent', 'epub', 'epub', 'finished', 100, ?3,
-                       0, 0)",
+                       ?4, 0, 0)",
             params![
                 quote.book_id,
                 quote.book_title,
                 format!("epubcfi(/6/{}!/4/2/1:0)", (quote.section_index + 2) * 2),
+                quote.section_index + 2,
             ],
         )
         .unwrap();
@@ -437,6 +437,7 @@ async fn assemble(request: &EvalRequest) -> Value {
                     book_title: translation.book_title.clone(),
                     book_author: translation.book_author.clone(),
                     chapter: translation.chapter.clone(),
+                    weave_replacements: None,
                 },
                 &translation.target_language,
             );
@@ -451,24 +452,21 @@ async fn assemble(request: &EvalRequest) -> Value {
                 .xray
                 .as_ref()
                 .unwrap_or_else(|| panic!("{}: missing xray payload", request.id));
-            let assembly = assemble_xray(
+            let card = person_card::gather(
                 &db,
-                &OfflineEnv,
-                XrayEnvelope {
+                &person_card::CardAsk {
                     book_id: request.book.id.clone(),
                     entity: xray.entity.clone(),
                     visible_context: xray.visible_context.clone(),
                     current_location: xray.current_location.clone(),
-                    current_chapter: xray.current_chapter.clone(),
-                    spoiler_override: xray.spoiler_override,
+                    whole_book: xray.whole_book,
                 },
             )
-            .await
             .unwrap_or_else(|error| panic!("{}: {error}", request.id));
             json!({
-                "route": "ai_xray",
-                "spoilerGuardActive": assembly.cutoff_active,
-                "messages": serialize_messages(&assembly.messages),
+                "route": "ai_person_intro",
+                "spoilerGuardActive": card.cutoff_active,
+                "messages": serialize_messages(&person_intro::request_for(&card)),
             })
         }
         "chat" => {
@@ -553,6 +551,8 @@ struct EvalLearningCardRequest {
     lookup_memory: Option<EvalLookupMemory>,
     text: String,
     context: Option<String>,
+    #[serde(default)]
+    occurrence: Option<String>,
     kind: String,
     book_title: Option<String>,
     book_author: Option<String>,
@@ -667,11 +667,13 @@ fn assemble_learning_card_request(request: &EvalLearningCardRequest) -> Value {
         &LearningCardInput {
             text: &request.text,
             context: request.context.as_deref(),
+            occurrence: request.occurrence.as_deref(),
             kind: &request.kind,
             book_title: request.book_title.as_deref(),
             book_author: request.book_author.as_deref(),
             chapter: request.chapter.as_deref(),
             card_config: &request.card_config,
+            weave_replacements: None,
         },
         EVAL_NOW_MS,
     )
@@ -792,6 +794,7 @@ fn assemble_explain_request(request: &EvalExplainRequest) -> Value {
             book_title: request.book_title.as_deref(),
             book_author: request.book_author.as_deref(),
             chapter: request.chapter.as_deref(),
+            weave_replacements: None,
         },
     );
     json!({
@@ -872,6 +875,7 @@ fn learning_card_eval_injects_profile_in_stable_prefix_and_omits_when_empty() {
             "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit."
                 .to_string(),
         ),
+        occurrence: None,
         kind: "word".to_string(),
         book_title: Some("The House of Usher".to_string()),
         book_author: Some("Edgar Allan Poe".to_string()),

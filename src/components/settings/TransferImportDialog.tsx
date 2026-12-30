@@ -14,7 +14,7 @@ interface TransferImportDialogProps {
 }
 
 /**
- * Confirmation for 从其他设备导入: where the file came from, what it holds,
+ * Confirmation for 从文件导入: where the file came from, what it holds,
  * and what merging does. A file that cannot be merged shows why instead of
  * the merge button. Focus starts on 取消, as in 从备份恢复.
  */

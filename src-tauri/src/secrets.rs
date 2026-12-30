@@ -8,6 +8,8 @@ use crate::error::{AppError, AppResult};
 const SENSITIVE_KEYS: &[&str] = &[
     "ai_api_key",
     "tts_api_key",
+    "tts_mimo_api_key",
+    "tts_mimo_consent",
     "oauth_access_token",
     "oauth_refresh_token",
     "oauth_expires_at",
@@ -209,6 +211,10 @@ impl Secrets {
             .operation_lock
             .lock()
             .map_err(|error| AppError::Other(error.to_string()))?;
+        #[cfg(test)]
+        if values.iter().any(|(_, value)| value.is_none()) {
+            self.fail_delete_if_asked()?;
+        }
         let conn = self
             .conn
             .lock()
@@ -309,15 +315,7 @@ impl Secrets {
             .lock()
             .map_err(|error| AppError::Other(error.to_string()))?;
         #[cfg(test)]
-        {
-            let mut faults = self
-                .faults
-                .lock()
-                .map_err(|error| AppError::Other(error.to_string()))?;
-            if std::mem::take(&mut faults.fail_next_delete) {
-                return Err(AppError::Other("TEST_SECRET_DELETE_FAILED".to_string()));
-            }
-        }
+        self.fail_delete_if_asked()?;
         let conn = self
             .conn
             .lock()
@@ -375,6 +373,13 @@ impl Secrets {
             operation_lock: Arc::new(Mutex::new(())),
             faults: Arc::new(Mutex::new(TestFaults::default())),
         })
+    }
+
+    fn fail_delete_if_asked(&self) -> AppResult<()> {
+        if std::mem::take(&mut self.faults.lock().unwrap().fail_next_delete) {
+            return Err(AppError::Other("TEST_SECRET_DELETE_FAILED".to_string()));
+        }
+        Ok(())
     }
 
     pub fn fail_next_delete_for_test(&self) {

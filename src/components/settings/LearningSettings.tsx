@@ -1,6 +1,6 @@
 import { createSettingsSaveFeedback, runSettingsSave } from "./settings-save-feedback";
 import { Presence } from "../presence";
-import { useCallback, useState, useEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight, Trash2 } from "../icons.ts";
@@ -153,7 +153,7 @@ export default function LearningSettings({ settings, loading, save, saveBulk, sh
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const migratedLanguageSignatureRef = useRef<string | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (loading) return;
     if (settings.lookup_history_retention_days) {
       setLookupHistoryRetention(settings.lookup_history_retention_days);

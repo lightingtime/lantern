@@ -4,7 +4,7 @@
 
 # Lantern
 
-**为英语原著而生的阅读器，查词、翻译、问 AI，让读原著更轻松**
+**为英语原著而生的阅读器，查词、翻译、看人物关系、问 AI，让读原著更轻松**
 
 [![Platform](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-555?style=flat-square)](#下载)
 [![Release](https://img.shields.io/github/v/release/OA-Creation/lantern?style=flat-square&color=1f6feb&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/OA-Creation/lantern/releases/latest)
@@ -14,15 +14,30 @@
 
 </div>
 
-Lantern 是一款给中文读者用的英语原著阅读器。它按你的水平提前标出可能不认识的词和难句；选中任何词句，讲解出现在句旁，按你的英语等级来写，引用能点回原文；你的每次查词和反馈，都会让之后的标注和讲解更贴合你。支持 EPUB、PDF、TXT，用你自己的 AI 服务（OpenAI 兼容接口、Anthropic、Ollama）。
+Lantern 是一款给中文读者用的英语原著阅读器。它按你的水平提前标出可能不认识的词和难句；选中任何词句，讲解出现在句旁，按你的英语等级来写，引用能点回原文；选中人名，就能看到人物关系；你的每次查词和反馈，都会让之后的标注和讲解更贴合你。支持 EPUB、PDF、TXT，用你自己的 AI 服务（OpenAI 兼容接口、Anthropic、Ollama）。
 
-![阅读页：句旁讲解卡和书内对话](assets/screenshots/hero.png)
+<a href="https://www.bilibili.com/video/BV1Rf2wzYESh/"><img src="assets/promo-cover.jpg" width="100%" alt="观看 Lantern 宣传片"></a>
+<p align="center">▶ 宣传片，85 秒：<a href="https://www.bilibili.com/video/BV1Rf2wzYESh/">在 B 站观看</a></p>
 
 ## AI 怎样融入阅读
 
 <table>
 <tr>
+<td colspan="2" valign="top">
+<b>人物关系：人物再多，也记得谁是谁</b><br><br>
+选中一个人名，就能看到这是谁、和谁有关系。点「看关系图」，这个人和身边的人就画成一张图：连线是书里写明的，还是某个人物说的，一眼分得清。每条关系都带着书里的原句，点一下跳到那一处。默认只写到你读到的地方。<br><br>
+<img src="assets/screenshots/people-graph.png" alt="人物关系图：Elizabeth 身边的人" width="58%"> <img src="assets/screenshots/person-card.png" alt="人物卡：这是谁、和谁有关系" width="40%">
+</td>
+</tr>
+<tr>
 <td width="46%" valign="top">
+<b>哪里不懂，选中就问</b><br><br>
+读到不懂的一句，选中它，点「讨论这句」，写下你的问题。回答就在书旁边，带着这一句和前后文，可以接着追问。译文、讲解、人物卡和自己的笔记里的句子，也能这样问。
+</td>
+<td><img src="assets/screenshots/ask-select.png" alt="选中一句，点「讨论这句」" width="49%"> <img src="assets/screenshots/ask-answer.png" alt="在书旁边得到回答" width="49%"></td>
+</tr>
+<tr>
+<td valign="top">
 <b>不等你卡住：预标注</b><br><br>
 打开一章，Lantern 按你的词汇水平估计哪些词你可能不认识，提前在词上方标好中文；常见词的生僻义项和习语也一并标出。明显超出水平的少数难句，上方加一行译文，原句保留。点一下「我认识」，这个词在所有书里都不再标注。
 </td>
@@ -72,6 +87,8 @@ Lantern 是一款给中文读者用的英语原著阅读器。它按你的水平
 | **AI 查词和讲解** | 单词、短语、整段都能讲，也能整段翻译、在书里连续追问。讲解语言可选中文、中英对照或全英文 |
 | **按英语水平讲解** | 设置 CEFR 等级，或用雅思、托福、四六级成绩换算；用词和长短跟着调整 |
 | **预标注** | 英文书难词预注、难句译文；中文书换英文词。按章处理，结果存在本机，重读不再花额度 |
+| **人物关系** | 选中人名看身份、关系和书里的原句；关系图可拖动、放大，也能看两个人怎么连上 |
+| **哪里都能接着问** | 译文、讲解、人物卡、脚注、自己的笔记，选中其中一句就能讨论 |
 | **引用回到原文** | 回答带角标，点一下翻到书里那一句，可跨书跳转。全书建索引检索，用中文人名提问也能找到英文原文 |
 | **防剧透** | 默认只根据已读部分回答，需要时可改为结合全书 |
 | **生词本和复习** | 查过的词自动收进生词本，掌握程度随阅读自动更新；复习用原句挖空，按 FSRS 安排间隔 |
@@ -83,7 +100,7 @@ Lantern 是一款给中文读者用的英语原著阅读器。它按你的水平
 | **排版** | 纸色和深色主题、中英文字体分开设置、字号行距页边距、滚动或翻页 |
 | **自定义** | 划词菜单和讲解卡内容可开关、排序；自己写提示词新增操作和模块；快捷键、双击、三击可绑定任意操作 |
 | **用户画像** | 你写的偏好加 AI 从追问中总结的偏好，AI 每次回答前先读；可查看依据、改写、关闭 |
-| **同步和备份** | iCloud 同步 Mac 和 iPhone；备份恢复；导出 Markdown、CSV、Anki |
+| **同步和备份** | iCloud 同步 Mac 和 iPhone；WebDAV 网盘同步 Windows、Android 和苹果设备；备份恢复；导出 Markdown、CSV、Anki |
 | **扫描版 PDF** | 本机文字识别，识别时可以先读 |
 | **阅读统计** | 阅读时间、阅读日历、学习记录 |
 | **MCP** | 内置 MCP 服务器，Claude Code、Codex 等可读取书库和生词 |
@@ -92,7 +109,7 @@ Lantern 是一款给中文读者用的英语原著阅读器。它按你的水平
 
 ## 截图
 
-https://github.com/user-attachments/assets/b9c2a311-f394-4341-a3f7-2e71f5605f38
+![阅读页：句旁讲解卡和书内对话](assets/screenshots/hero.png)
 
 <table>
 <tr>

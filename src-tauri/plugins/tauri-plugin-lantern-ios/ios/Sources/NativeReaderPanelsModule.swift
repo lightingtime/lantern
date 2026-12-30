@@ -50,6 +50,7 @@ private struct SyncReaderTocSheetArgs: Decodable {
 private struct ReaderSelectOptionArgs: Decodable, Equatable {
   let value: String
   let label: String
+  let group: String?
   let disabled: Bool?
 }
 
@@ -287,6 +288,29 @@ func makeSheetCloseButton(
   return btn
 }
 
+/// A reader sheet takes the look of the book's paper, also when the phone's own
+/// appearance differs. The container and the presented view belong to UIKit and
+/// follow the phone, so they are told each time the sheet comes up.
+class ReaderSheetViewController: UIViewController {
+  var themeScheme: String = "light"
+
+  override func viewWillAppear(_ animated: Bool) {
+    super.viewWillAppear(animated)
+    applySheetContainerStyle()
+  }
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    applySheetContainerStyle()
+  }
+
+  func applySheetContainerStyle() {
+    let uiStyle: UIUserInterfaceStyle = (themeScheme == "dark") ? .dark : .light
+    presentationController?.containerView?.overrideUserInterfaceStyle = uiStyle
+    sheetPresentationController?.presentedView?.overrideUserInterfaceStyle = uiStyle
+  }
+}
+
 @MainActor
 func applySheetBackdrop(
   in vc: UIViewController,
@@ -299,7 +323,9 @@ func applySheetBackdrop(
   if tier == .tierA {
     // On iOS 26+, leaving the sheet root background clear exposes the native
     // Liquid Glass sheet surface rendered by UISheetPresentationController.
-    vc.view.backgroundColor = .clear
+    // A light system can still tint that glass bright, so dark paper lays a
+    // translucent fill of its own over it.
+    vc.view.backgroundColor = (scheme == "dark") ? surfaceColor.withAlphaComponent(0.84) : .clear
     backdropView?.isHidden = true
   } else {
     vc.view.backgroundColor = .clear
@@ -471,7 +497,7 @@ private final class TocChapterCell: UITableViewCell {
   }
 }
 
-private final class NativeReaderTocSheetVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
+private final class NativeReaderTocSheetVC: ReaderSheetViewController, UITableViewDataSource, UITableViewDelegate {
   private var backdropView: UIVisualEffectView?
   private let headerView = UIView()
   private let titleLabel = UILabel()
@@ -489,7 +515,6 @@ private final class NativeReaderTocSheetVC: UIViewController, UITableViewDataSou
   private var accentColor: UIColor = .systemIndigo
   private var primaryTextColor: UIColor = .label
   private var surfaceColor: UIColor = .systemBackground
-  private var themeScheme: String = "light"
   private var hasScrolledToActive: Bool = false
 
   var onNavigate: ((Int) -> Void)?
@@ -617,6 +642,7 @@ private final class NativeReaderTocSheetVC: UIViewController, UITableViewDataSou
     primaryTextColor = primary
     guard isViewLoaded else { return }
     applySheetBackdrop(in: self, backdropView: &backdropView, scheme: scheme, surfaceColor: surface)
+    applySheetContainerStyle()
     summaryCard.backgroundColor = (scheme == "dark")
       ? UIColor.white.withAlphaComponent(0.08)
       : UIColor.white.withAlphaComponent(0.58)
@@ -708,7 +734,7 @@ private final class NativeReaderTocSheetVC: UIViewController, UITableViewDataSou
 
 // MARK: - Native Aa Typography Sheet View Controller
 
-private final class NativeReaderTypographySheetVC: UIViewController {
+private final class NativeReaderTypographySheetVC: ReaderSheetViewController {
   private var backdropView: UIVisualEffectView?
   private let headerView = UIView()
   private let titleLabel = UILabel()
@@ -717,7 +743,6 @@ private final class NativeReaderTypographySheetVC: UIViewController {
   private let contentStack = UIStackView()
 
   // Live theme
-  private var themeScheme: String = "light"
   private var accentColor: UIColor = .systemIndigo
   private var surfaceColor: UIColor = .systemBackground
   private var primaryTextColor: UIColor = .label
@@ -1117,6 +1142,8 @@ private final class NativeReaderTypographySheetVC: UIViewController {
     configureMenuRow(container: latinFontRow, label: latinFontLabel, button: latinFontButton)
     latinFontButton.accessibilityIdentifier = "lantern.reader.aa.latinFont"
     configureMenuRow(container: cjkFontRow, label: cjkFontLabel, button: cjkFontButton)
+    cjkFontButton.configuration?.titleLineBreakMode = .byTruncatingTail
+    cjkFontButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     cjkFontButton.accessibilityIdentifier = "lantern.reader.aa.cjkFont"
     fontPickersStack.addArrangedSubview(latinFontRow)
     fontPickersStack.addArrangedSubview(cjkFontRow)
@@ -1446,6 +1473,7 @@ private final class NativeReaderTypographySheetVC: UIViewController {
     primaryTextColor = primary
     guard isViewLoaded else { return }
     applySheetBackdrop(in: self, backdropView: &backdropView, scheme: scheme, surfaceColor: surface)
+    applySheetContainerStyle()
 
     let cardFill = (scheme == "dark")
       ? UIColor.white.withAlphaComponent(0.08)
@@ -1762,7 +1790,7 @@ private final class NativeReaderTypographySheetVC: UIViewController {
       )
       button.configuration = cfg
     }
-    let actions = options.map { opt -> UIAction in
+    func action(_ opt: ReaderSelectOptionArgs) -> UIAction {
       var attrs: UIMenuElement.Attributes = []
       if opt.disabled ?? false {
         attrs.insert(.disabled)
@@ -1775,7 +1803,19 @@ private final class NativeReaderTypographySheetVC: UIViewController {
         onSelect(opt.value)
       }
     }
-    button.menu = UIMenu(children: actions)
+    var children: [UIMenuElement] = []
+    var remaining = options[...]
+    while let first = remaining.first {
+      if let group = first.group {
+        let section = remaining.prefix { $0.group == group }
+        children.append(UIMenu(title: group, options: .displayInline, children: section.map(action)))
+        remaining = remaining.dropFirst(section.count)
+      } else {
+        children.append(action(first))
+        remaining = remaining.dropFirst()
+      }
+    }
+    button.menu = UIMenu(children: children)
   }
 
   private func rebuildThemeSwatches(_ themes: [ReaderThemeOptionArgs], selectedId: String) {

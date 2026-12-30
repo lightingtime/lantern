@@ -6,8 +6,9 @@ const readRepo = (path: string) => readFile(new URL(`../${path}`, import.meta.ur
 
 test("a cache miss opens the learning card reasoning region before the first token", async () => {
   const controller = await readRepo("src/components/learning-card/LearningCardController.tsx");
-  const cacheMiss = controller.indexOf("setThinking(true);", controller.indexOf("if (retry === 0 && bookId)"));
-  const streamListener = controller.indexOf("unlisten = await listen<LearningCardStreamChunk>");
+  const cacheMiss = controller.indexOf("setThinking(!kept);", controller.indexOf("if (retry === 0 && bookId)"));
+  // `askCard` (requests.ts) opens the stream.
+  const streamListener = controller.indexOf("await askCard(");
 
   assert.ok(cacheMiss > 0, "a cache miss should enter the thinking state");
   assert.ok(cacheMiss < streamListener, "thinking must be visible before the stream can emit reasoning");

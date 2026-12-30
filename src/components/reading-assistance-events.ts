@@ -9,7 +9,7 @@ export const WEAVE_ENABLED_SETTING_KEY = "auto_analysis_enabled_weave";
 export const WEAVE_MAX_PERCENT_SETTING_KEY = "weave_max_percent";
 /** 「新词中文提示」: first / chapter / never. */
 export const WEAVE_HINT_SETTING_KEY = "weave_hint";
-/** 「学法」: consolidate / mixed / stretch. Read by the backend. */
+/** 「学法」: consolidate / mixed / stretch. Applied locally by both readers. */
 export const WEAVE_MODE_SETTING_KEY = "weave_mode";
 /** 「整句换成英文」. */
 export const WEAVE_SENTENCES_SETTING_KEY = "weave_sentences";

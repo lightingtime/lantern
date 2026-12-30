@@ -1,11 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getAllSettings } from "../../hooks/useSettings";
 import type { DictionaryWord } from "../../hooks/useDictionary";
-import { createUuid } from "../../utils/randomUuid";
 import { enqueueByKey, vocabQueueKey } from "../../utils/write-queue.ts";
 import { LEARNING_CARD_SOURCE_SETTING_KEY, parseCardDesignConfig } from "../learning-card/config.ts";
 import { cardVocabFields } from "../learning-card/projection.ts";
-import type { LearningCardResult } from "../learning-card/types.ts";
+import { askCard, enabledModuleIds, wholeCard } from "../learning-card/requests.ts";
+import { cardTransport } from "../learning-card/transport.ts";
 import { serializeCardSnapshot } from "./cardSnapshot.ts";
 import { resolveVocabGloss } from "./collect.ts";
 
@@ -39,19 +39,23 @@ export async function regenerateVocabCard(word: DictionaryWord): Promise<Diction
   const config = parseCardDesignConfig(settings.learning_card_config, {
     source: settings[LEARNING_CARD_SOURCE_SETTING_KEY],
   });
-  const result = await invoke<LearningCardResult>("ai_learning_card", {
-    text: word.word,
-    context: word.context_sentence,
-    kind: "word",
-    bookTitle: word.book_title || null,
-    // The vocabulary row carries no author, and the chapter only when the
-    // listing resolved one. Both are hints in the prompt, so an absent one
-    // costs a little context — inventing one would cost more.
-    bookAuthor: null,
-    chapter: word.chapter || null,
-    cardConfig: JSON.stringify(config),
-    requestId: createUuid(),
-  });
+  // Half a card must not replace the whole one the reader has.
+  const result = wholeCard(await askCard(cardTransport, {
+    question: {
+      text: word.word,
+      context: word.context_sentence,
+      kind: "word",
+      bookTitle: word.book_title,
+      // The vocabulary row carries no author, and the chapter only when the
+      // listing resolved one. Both are hints in the prompt, so an absent one
+      // costs a little context — inventing one would cost more.
+      bookAuthor: null,
+      chapter: word.chapter,
+      config,
+    },
+    ids: enabledModuleIds(config, "word"),
+    signal: new AbortController().signal,
+  }));
 
   const fields = cardVocabFields(result);
   // The same funnel the collect path uses, for the same reason: the card's

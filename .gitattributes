@@ -6,3 +6,7 @@ tests/fixtures/reader-compat/*.pdf binary
 
 # Recorded sync samples are compared byte for byte; never convert line endings.
 src-tauri/tests/fixtures/sync-compat/** -text
+
+# Windows checks out text with CRLF, which bash cannot run; release.yml runs
+# scripts/check-release-app.sh there.
+*.sh text eol=lf

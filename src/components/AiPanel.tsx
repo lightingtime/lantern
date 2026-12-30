@@ -21,6 +21,8 @@ import ChatComposer, { MenuButton, MenuHeading, MenuRow } from "./composer/ChatC
 import { useJumpToLatest } from "./composer/useJumpToLatest";
 import { ToggleTrack } from "./ui/Toggle";
 import { emptyTitleKey, placeholderKey, type ComposerScene } from "./composer/composer-prompts";
+import type { AiSurface, WeaveReplacement } from "./reader-interaction";
+import type { ChatViewport } from "../services/aiHandoff";
 import { useAiChat } from "../hooks/useAiChat";
 import { usePinnedQuestionScroll } from "../hooks/usePinnedQuestionScroll";
 import { timeAgo } from "../utils/timeAgo";
@@ -29,6 +31,10 @@ import type { AiChatScope, CitedSource, ContextKind, QuotedSource } from "../hoo
 import IndexManagerModal from "./IndexManagerModal";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { useIsNarrow } from "../hooks/useIsNarrow";
+import { quoteLabel } from "./quote-label";
+import { useReadingTrail } from "../hooks/useReadingTrail";
+import { clearReadingTrail, restoreReadingTrail, takeReadingTrail } from "../services/reading-trail";
+import ReadingTrailChip from "./ReadingTrailChip";
 import { usePanelTextSelection, type PanelSelectionSource } from "../hooks/usePanelTextSelection";
 import { chatSendHintKey, isSendKey } from "./chat-input-keys";
 import { isPaletteRowActivation } from "./command-palette/palette-model";
@@ -49,7 +55,7 @@ interface AiPanelProps {
   currentScopeEndIndex?: number;
   currentScopeAmbiguous?: boolean;
   currentCfi?: string;
-  getViewportText?: () => string | undefined;
+  getViewportText?: () => ChatViewport | undefined;
   /** The reader's live selection, read when the composer is used. Built by
    *  `services/aiHandoff.ts` like every other quote the reader hands over. */
   getSelectionQuote?: () => ComposerQuote | undefined;
@@ -96,10 +102,26 @@ interface ComposerQuote {
   focusWord?: string;
   /** The original Chinese behind a swapped (中文替换) passage. */
   weaveQuote?: string;
+  weaveReplacements?: WeaveReplacement[];
+  surface?: AiSurface;
+  about?: string;
+  footnote?: string;
 }
 
 function quoteIdentity(quote: ComposerQuote): string {
+  if (quote.weaveReplacements?.length) {
+    const spans = quote.weaveReplacements.map((item) => [item.position, item.original, item.english, item.selected]);
+    return JSON.stringify(["weave", quote.text, spans]);
+  }
   return quote.cfi ? `passage:${quote.cfi}` : `${quote.kind ?? "passage"}:${quote.text}`;
+}
+
+/** Whether two quotes are the same passage. In a text book the live selection
+ *  has no location while the quote handed over from it has one. */
+function samePassage(a: ComposerQuote, b: ComposerQuote): boolean {
+  return quoteIdentity(a) === quoteIdentity(b)
+    || (!(a.cfi && b.cfi) && a.text === b.text && (a.kind ?? "passage") === (b.kind ?? "passage")
+      && !a.weaveReplacements?.length && !b.weaveReplacements?.length);
 }
 
 function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, currentSectionIndex, currentScopeStartIndex, currentScopeEndIndex, currentScopeAmbiguous, currentCfi, getViewportText, getSelectionQuote, context, initialChatId, onContextConsumed, onNavigateToCfi, onNavigateToSource, onNavigateToQuote, onLookupWord, onSelectText, onStreamingChange, atChapterEnd = false, nativeHeader = false, showNativeCloseButton = true, onNativeClose }: AiPanelProps) {
@@ -143,6 +165,9 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
   // swallows the other, and so a dismissal can be remembered per passage.
   const [autoQuote, setAutoQuote] = useState<ComposerQuote | undefined>();
   const dismissedSelectionRef = useRef<string | undefined>(undefined);
+  // The selection the last question already carried. It may stay selected on
+  // the page long after; see `takeQuotes`.
+  const sentSelectionRef = useRef<string | undefined>(undefined);
   const panelWasActiveRef = useRef(false);
   const contextRoutingGenerationRef = useRef(0);
   const [contextRouting, setContextRouting] = useState(false);
@@ -261,6 +286,13 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     ));
   }, []);
 
+  // A passage handed over from the page is the start of a question. Without
+  // the focus, what a desktop reader types next goes to the book and turns
+  // its pages. A touch device would open its keyboard over the passage.
+  const focusComposer = useCallback(() => {
+    if (!coarsePointer) composerRef.current?.focus({ preventScroll: true });
+  }, [coarsePointer]);
+
   // Book locations route conversations; display text never does. A reply quote
   // never enters this effect, and a detached quote without a location stays in
   // the visible conversation. Those two fixed rules keep summarising an answer
@@ -281,6 +313,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       setAutoQuote(undefined);
       dismissedSelectionRef.current = undefined;
       onContextConsumed?.();
+      focusComposer();
       return;
     }
 
@@ -315,6 +348,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       if (disposed || contextRoutingGenerationRef.current !== generation) return;
       setContextRouting(false);
       onContextConsumed?.();
+      focusComposer();
     })();
 
     return () => {
@@ -325,6 +359,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     context,
     addQuote,
     findChatIdByContextCfi,
+    focusComposer,
     loadChat,
     newPassageStartsNewChat,
     newPassageStartsNewChatWhileOpen,
@@ -340,17 +375,19 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
   }, [addQuote]);
 
   // Explicit quotes, plus the reader selection once the composer picked it up.
-  const quoteChips = autoQuote && !pendingQuotes.some((quote) => quoteIdentity(quote) === quoteIdentity(autoQuote))
+  const quoteChips = autoQuote && !pendingQuotes.some((quote) => samePassage(quote, autoQuote))
     ? [...pendingQuotes, autoQuote]
     : pendingQuotes;
+  const trail = useReadingTrail(bookId);
   const composerScene: ComposerScene = quoteChips.length > 0 ? "selection" : atChapterEnd ? "chapterEnd" : "open";
 
   // The live selection still counts at send time even when the composer
-  // never picked it up as a chip.
+  // never picked it up as a chip, but not when the last question carried it:
+  // a quote nobody sees goes along once. Focusing the composer again shows it.
   const takeQuotes = (): ComposerQuote[] => {
     if (quoteChips.length > 0) return quoteChips;
     const selected = readSelection();
-    return selected ? [selected] : [];
+    return selected && quoteIdentity(selected) !== sentSelectionRef.current ? [selected] : [];
   };
 
   // Not `quotes[0]` — the lookup card is whichever chip carries a word, and a
@@ -363,6 +400,8 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     pinLatestQuestion();
     const question = input;
     const quotes = takeQuotes();
+    // It is in the conversation from here on; the next question need not repeat it.
+    const visited = takeReadingTrail(bookId);
     void send(input.trim(), quotes[0]?.text, quotes[0]?.cfi, quotes[0]?.analysis, {
       scope,
       contextKind: quotes[0]?.kind,
@@ -370,14 +409,18 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       contextPreviousSentence: quotes[0]?.previousSentence,
       contextNextSentence: quotes[0]?.nextSentence,
       contexts: quotes,
+      trail: visited && [...visited.places],
       focusWord: takeFocusWord(quotes),
     }).then((taken) => {
       // Not taken (this discussion is still writing an answer another view
       // started): the question waits in the composer, with its quotes.
       if (taken) return;
       setInput((current) => current || question);
+      restoreReadingTrail(visited);
       setPendingQuotes((current) => (current.length > 0 ? current : quotes));
     });
+    const live = getSelectionQuote?.();
+    sentSelectionRef.current = live && quoteIdentity(live);
     clearQuotes();
     setInput("");
   };
@@ -632,6 +675,9 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     kick();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(kick) : null;
     ro?.observe(slot);
+    // The slot keeps its size when the sheet around it moves, and closing the
+    // keyboard from its own bar sends no touch: watch the panel's box as well.
+    if (slot.parentElement) ro?.observe(slot.parentElement);
     window.addEventListener("resize", kick);
     window.addEventListener("pointerdown", kick, { passive: true });
     window.addEventListener("pointermove", kick, { passive: true });
@@ -708,7 +754,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
    * at the top of the sheet, right under the header: the sheet opens from a
    * sentence, and that sentence is the first thing it should show.
    */
-  const quoteChipList = quoteChips.length > 0 ? (
+  const quoteChipList = quoteChips.length > 0 || trail ? (
     <>
         {quoteChips.map((quote) => (
           <div
@@ -716,9 +762,9 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
             className="flex items-start gap-2 px-2.5 py-2 rounded-lg bg-accent-bg border-l-2 border-accent"
           >
             <div className="flex-1 min-w-0">
-              {quote.kind === "reply" && (
+              {quoteLabel(t, quote) && (
                 <p className="text-caption font-medium text-text-muted tracking-[-0.08px]">
-                  {t("aiPanel.quoteChip.replyLabel")}
+                  {quoteLabel(t, quote)}
                 </p>
               )}
               <p className="text-caption italic text-text-muted line-clamp-2 tracking-[-0.08px]">
@@ -735,6 +781,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
             </button>
           </div>
         ))}
+        {trail && <ReadingTrailChip places={trail} onDismiss={clearReadingTrail} />}
     </>
   ) : null;
 
@@ -961,7 +1008,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       {/* Input */}
       <ChatComposer
         active={active}
-        className="px-4 pb-4 [--edge-color:var(--color-bg-surface)] md:[--edge-color:var(--color-bg-muted)]"
+        className={`px-4 pb-4 ${nativeHeader ? "[--edge-color:var(--color-bg-muted)]" : "[--edge-color:var(--color-bg-surface)] md:[--edge-color:var(--color-bg-muted)]"}`}
         value={input}
         onChange={setInput}
         onKeyDown={handleKeyDown}

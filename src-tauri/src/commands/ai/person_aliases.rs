@@ -73,7 +73,7 @@ pub async fn build_person_aliases(
 /// vector and stays inert until the book's next index run backfills it. The
 /// chat's teach button uses `teach_description_alias` below instead, which
 /// embeds it on the spot.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_person_alias(
     book_id: String,
     canonical: String,
@@ -125,12 +125,12 @@ pub async fn teach_description_alias(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_person_alias(id: String, db: State<'_, Db>) -> AppResult<()> {
     aliases::delete_person_alias(&db, &id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_person_aliases(book_id: String, db: State<'_, Db>) -> AppResult<()> {
     crate::sync::validation::validate_entity_id(&book_id)?;
     aliases::clear_person_aliases(&db, &book_id)

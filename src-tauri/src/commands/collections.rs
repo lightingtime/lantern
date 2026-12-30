@@ -94,7 +94,7 @@ pub(crate) fn do_create_collection(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_collection(
     name: String,
     db: State<'_, Db>,
@@ -129,7 +129,7 @@ pub(crate) fn do_rename_collection(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_collection(
     id: String,
     name: String,
@@ -167,7 +167,7 @@ pub(crate) fn do_delete_collection(id: &str, db: &Db, sync: &SyncWriter) -> AppR
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_collection(
     id: String,
     db: State<'_, Db>,
@@ -176,6 +176,8 @@ pub fn delete_collection(
     do_delete_collection(&id, &db, &sync)
 }
 
+// Stays on the main thread: the shelf bar fires reorders without awaiting
+// them, and two off-thread reorders could land in the wrong order.
 #[tauri::command]
 pub fn reorder_collections(
     ids: Vec<String>,
@@ -239,7 +241,7 @@ pub(crate) fn do_add_book_to_collection(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_book_to_collection(
     collection_id: String,
     book_id: String,
@@ -327,7 +329,7 @@ fn membership_stamp(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_book_from_collection(
     collection_id: String,
     book_id: String,

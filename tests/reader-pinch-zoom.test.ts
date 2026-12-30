@@ -22,7 +22,7 @@ async function loadUseReaderZoomModule() {
         }));
         b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
           contents: `
-            export const arch = () => "aarch64";
+            export const arch = () => "aarch64"; export const version = () => "26.1";
             export const platform = () => "macos";
           `,
           loader: "js",
@@ -301,7 +301,7 @@ async function loadUseReaderZoomForPlatform(platformId: "ios" | "android" | "mac
       setup(b) {
         b.onResolve({ filter: /^@tauri-apps\/plugin-os$/ }, (a) => ({ path: a.path, namespace: "stub-os" }));
         b.onLoad({ filter: /.*/, namespace: "stub-os" }, () => ({
-          contents: `export const arch = () => "aarch64"; export const platform = () => ${JSON.stringify(platformId)};`,
+          contents: `export const arch = () => "aarch64"; export const version = () => "26.1"; export const platform = () => ${JSON.stringify(platformId)};`,
           loader: "js",
         }));
         b.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, (a) => ({ path: a.path, namespace: "stub-core" }));

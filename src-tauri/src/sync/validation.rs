@@ -463,7 +463,7 @@ pub(super) fn validate_vocab_status(status: &str) -> AppResult<()> {
     Ok(())
 }
 
-pub(super) fn validate_event_mode(
+pub(crate) fn validate_event_mode(
     event: &Event,
     expected_device: &str,
     repair: bool,
@@ -1204,7 +1204,9 @@ mod tests {
     fn validates_snapshot_tombstone_timestamp_bounds() {
         assert!(ensure_valid_sync_timestamp(0, "test").is_ok());
         assert!(ensure_valid_sync_timestamp(-1, "test").is_err());
-        let future = crate::time::now_ms() + MAX_FUTURE_CLOCK_SKEW_MS + 1;
+        // The check reads the clock again: a margin of 1 ms was used up
+        // whenever a busy machine paused between the two readings.
+        let future = crate::time::now_ms() + MAX_FUTURE_CLOCK_SKEW_MS + 60_000;
         assert!(ensure_valid_sync_timestamp(future, "test").is_err());
     }
 

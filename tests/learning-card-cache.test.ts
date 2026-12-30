@@ -7,6 +7,7 @@ import {
   learningCardCacheSignature,
 } from "../src/components/learning-card/cache.ts";
 import { DEFAULT_CARD_DESIGN_CONFIG } from "../src/components/learning-card/config.ts";
+import { readingAssistReplacementsOf } from "../src/services/aiHandoff.ts";
 import type { LearningCardResult } from "../src/components/learning-card/types.ts";
 
 const wordCard = () => structuredClone(DEFAULT_CARD_DESIGN_CONFIG.cards.word);
@@ -25,6 +26,43 @@ test("reuses a stored card when the card design is unchanged", () => {
     cachedLearningCardResult(stored, "word", signature)?.modules,
     result.modules,
   );
+});
+
+test("does not reuse a card across reading-assist replacements", () => {
+  const card = wordCard();
+  const signatureFor = (original: string) => {
+    const replacements = original ? [{ kind: "word" as const, english: "notice", original, selected: "notice" }] : [];
+    const payload = readingAssistReplacementsOf({ weaveReplacements: replacements });
+    return learningCardCacheSignature(card, payload ? JSON.stringify(payload) : undefined);
+  };
+  const withSwap = signatureFor("注意到");
+  const changedPair = signatureFor("告示");
+  const withoutSwap = signatureFor("");
+  const empty = learningCardCacheSignature(card, "");
+  assert.notEqual(withSwap, withoutSwap);
+  assert.notEqual(withSwap, changedPair);
+  assert.equal(withSwap, signatureFor("注意到"));
+  assert.equal(empty, withoutSwap);
+  const stored = learningCardCacheEnvelope(result, withSwap);
+  assert.equal(cachedLearningCardResult(stored, "word", withoutSwap), null);
+});
+
+test("reads a stored pre-change envelope when the production mapping is absent or empty", () => {
+  const oldSample = `{"version":1,"kind":"word","sourceText":"spoiling","modules":{"context_meaning":{"summary":"宠爱"}},"cacheSignature":"3|compact|1|3|collocations:inherit,common_senses:inherit,context_meaning:detailed,synonyms:standard,word_info:inherit|"}`;
+  const signature = learningCardCacheSignature(wordCard());
+  const productionSignature = (original?: string) => {
+    const replacements = original ? [{ kind: "word" as const, english: "notice", original, selected: "notice" }] : [];
+    const payload = readingAssistReplacementsOf({ weaveReplacements: replacements });
+    return learningCardCacheSignature(wordCard(), payload ? JSON.stringify(payload) : undefined);
+  };
+  assert.equal(productionSignature(), signature);
+  assert.equal(productionSignature(""), signature);
+  assert.equal(cachedLearningCardResult(oldSample, "word", productionSignature())?.sourceText, "spoiling");
+  const activeSignature = productionSignature("注意到");
+  assert.notEqual(activeSignature, signature);
+  assert.equal(productionSignature("注意到"), activeSignature);
+  assert.equal(productionSignature(), signature);
+  assert.equal(cachedLearningCardResult(oldSample, "word", activeSignature), null);
 });
 
 test("drops a stored card once the card design changes", () => {

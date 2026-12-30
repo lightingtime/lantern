@@ -8,6 +8,7 @@ pub mod auto_highlights;
 mod book_cost_measure;
 pub mod book_difficulty;
 pub mod book_difficulty_backfill;
+pub mod book_title;
 pub mod bookmarks;
 pub mod books;
 pub mod chats;
@@ -27,6 +28,7 @@ pub mod level_word_class;
 // Desktop-only: it needs a native folder chooser and a folder the user owns.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod library_backup;
+pub mod library_drive;
 pub mod lookup_history;
 pub mod mastery_events;
 pub mod mcp;

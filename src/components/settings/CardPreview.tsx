@@ -18,16 +18,16 @@ import { createUuid } from "../../utils/randomUuid";
 import {
   getLearningCardFixture,
   LearningCardView,
-  LearningCardStreamParser,
   learningCardErrorKey,
   MENU_ACTION_DEFINITIONS,
-  settleCard,
   type CardDesignConfigV1,
   type LearningCardResult,
   type LearningCardKind,
   type SelectionMenuActionId,
   type SelectionMenuKind,
 } from "../learning-card";
+import { askCard, enabledModuleIds } from "../learning-card/requests";
+import { cardTransport } from "../learning-card/transport";
 import Spinner from "../ui/Spinner";
 import { aiFailureOf, aiFailureSentence, parseAiFailure } from "../../utils/aiFailure";
 
@@ -170,7 +170,7 @@ export default function CardPreview({
   const { t } = useTranslation();
   const frameRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const previewRequestRef = useRef<string | null>(null);
+  const previewRequestRef = useRef<AbortController | null>(null);
   const scrollCancelRef = useRef<(() => void) | null>(null);
   const targetFrameRef = useRef(0);
   const highlightTimerRef = useRef(0);
@@ -255,7 +255,7 @@ export default function CardPreview({
 
   useEffect(() => {
     if (previewRequestRef.current) {
-      invoke("ai_cancel", { requestId: previewRequestRef.current }).catch(() => {});
+      previewRequestRef.current.abort();
       previewRequestRef.current = null;
     }
     setRealResult(null);
@@ -265,7 +265,7 @@ export default function CardPreview({
 
   useEffect(() => () => {
     if (previewRequestRef.current) {
-      invoke("ai_cancel", { requestId: previewRequestRef.current }).catch(() => {});
+      previewRequestRef.current.abort();
     }
   }, []);
 
@@ -362,53 +362,31 @@ export default function CardPreview({
   const result = realResult ?? localResult;
 
   const generateRealPreview = async (sourceText = localResult.sourceText) => {
-    const requestId = createUuid();
-    if (previewRequestRef.current) {
-      await invoke("ai_cancel", { requestId: previewRequestRef.current }).catch(() => {});
-    }
-    previewRequestRef.current = requestId;
+    previewRequestRef.current?.abort();
+    const controller = new AbortController();
+    previewRequestRef.current = controller;
     setRealLoading(true);
     setRealError(null);
     setRealResult({ version: 1, kind, sourceText, modules: {} });
-    const allowedIds = new Set(config.cards[kind].modules.filter((module) => module.enabled).map((module) => module.id));
-    const parser = new LearningCardStreamParser(allowedIds);
-    const shown: LearningCardResult["modules"] = {};
-    let unlisten: UnlistenFn | undefined;
-    try {
-      unlisten = await listen<{ delta: string; done: boolean }>(`ai-learning-card-chunk-${requestId}`, (event) => {
-        if (previewRequestRef.current !== requestId || event.payload.done || !event.payload.delta) return;
-        const modules = parser.push(event.payload.delta);
-        if (Object.keys(modules).length === 0) return;
-        Object.assign(shown, modules);
-        setRealResult((current) => current ? { ...current, modules: { ...current.modules, ...modules } } : current);
-      });
-      const response = await invoke<LearningCardResult>("ai_learning_card", {
-        text: sourceText,
-        context: sourceText,
-        kind,
-        bookTitle: null,
-        bookAuthor: null,
-        chapter: null,
-        cardConfig: JSON.stringify(config),
-        requestId,
-      });
-      if (previewRequestRef.current === requestId) {
-        setRealResult(settleCard(response, shown));
-        if (response.complete === false) setRealError(t("learningCard.sectionsMissing"));
-      }
-    } catch (error) {
-      if (previewRequestRef.current === requestId) {
-        const message = error instanceof Error ? error.message : String(error);
-        const failure = parseAiFailure(message);
-        const key = learningCardErrorKey(message);
-        setRealError(failure ? aiFailureSentence(failure, t) : key ? t(key) : message);
-      }
-    } finally {
-      unlisten?.();
-      if (previewRequestRef.current === requestId) {
-        previewRequestRef.current = null;
-        setRealLoading(false);
-      }
+    const { card: answered, missing, failure } = await askCard(cardTransport, {
+      question: { text: sourceText, context: sourceText, kind, config },
+      ids: enabledModuleIds(config, kind),
+      signal: controller.signal,
+      onModules: (arrived) => {
+        setRealResult((current) => current ? { ...current, modules: { ...current.modules, ...arrived } } : current);
+      },
+    });
+    if (controller.signal.aborted) return;
+    previewRequestRef.current = null;
+    setRealLoading(false);
+    if (Object.keys(answered.modules).length > 0) setRealResult(answered);
+    if (failure !== null) {
+      const message = failure instanceof Error ? failure.message : String(failure);
+      const routeFailure = parseAiFailure(message);
+      const key = learningCardErrorKey(message);
+      setRealError(routeFailure ? aiFailureSentence(routeFailure, t) : key ? t(key) : message);
+    } else if (missing.length > 0) {
+      setRealError(t("learningCard.sectionsMissing"));
     }
   };
 

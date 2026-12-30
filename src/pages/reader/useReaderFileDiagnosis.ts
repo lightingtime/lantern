@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   bookDownloadEventName,
   diagnoseBookFile,
+  getBook,
   isCellularConsentError,
   retryDiagnoseBookFileAfterConsent,
   type BookAvailability,
@@ -55,11 +56,13 @@ export function useReaderFileDiagnosis(
   requestConsent: () => Promise<"allow" | "deny">,
   onReady?: () => void,
 ) {
-  const undiagnosed = readerError !== null && readerError.fileStatus === undefined;
+  // Keep the original effect alive when the watched diagnosis fills fileStatus.
+  const watching = readerError !== null && (readerError.fileStatus === undefined
+    || ("keep_watching" in readerError && readerError.keep_watching === true));
   const [download, setDownload] = useState<BookDownloadProgress | null>(null);
 
   useEffect(() => {
-    if (!bookId || !undiagnosed) return;
+    if (!bookId || !watching) return;
     let cancelled = false;
     // Fresh per run: the backend refuses to reuse a live watch's request id.
     const requestId = createUuid();
@@ -67,27 +70,55 @@ export function useReaderFileDiagnosis(
     // Merged into whatever error is current rather than the one captured
     // when the effect ran: a retry can fail again while the probe is in
     // flight, and the answer is about the file either way.
-    const applyStatus = (status: BookAvailability["status"]) => {
-      if (cancelled) return;
-      setReaderError((current) => (
-        current && current.fileStatus === undefined
-          ? { ...current, fileStatus: status }
-          : current
-      ));
-    };
-
     let unlisten: (() => void) | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let diagnosed = false;
+    let keepWatching = false;
+    let terminal: BookDownloadProgress | undefined;
+    const stop = () => {
+      cancelled = true;
+      clearTimeout(timeout);
+      unlisten?.();
+    };
+    const finish = async (event: BookDownloadProgress) => {
+      if (cancelled) return;
+      if (keepWatching && event.phase === "ready") {
+        const book = await getBook(bookId).catch(() => null);
+        if (cancelled) return;
+        if (book?.id !== bookId || !book.available || book.preparation_state !== "ready") {
+          setDownload({ ...event, phase: "failed" });
+          stop();
+          return;
+        }
+      }
+      if (keepWatching) stop();
+      if (event.phase === "ready") onReady?.();
+    };
+    const apply = (result: BookAvailability & { keep_watching?: boolean }) => {
+      if (cancelled) return;
+      diagnosed = true;
+      keepWatching = result.keep_watching === true;
+      setReaderError((current) => current && current.fileStatus === undefined
+        ? { ...current, fileStatus: result.status, ...(keepWatching && { keep_watching: true }) }
+        : current);
+      if (keepWatching) {
+        timeout = setTimeout(() => {
+          setDownload({ book_id: bookId, phase: "failed", done: true });
+          stop();
+        }, 60_000);
+      }
+      if (terminal) void finish(terminal);
+    };
     const run = async () => {
       unlisten = await listen<BookDownloadProgress>(
         bookDownloadEventName(requestId),
         ({ payload }) => {
-          if (cancelled) return;
+          if (cancelled || terminal) return;
           setDownload(payload);
-          // `ready` is the only phase the reader can act on. The others are
-          // states to show, not to move on from: a failed or cancelled
-          // download leaves the same unopenable file that was already on
-          // screen.
-          if (payload.phase === "ready") onReady?.();
+          if (payload.phase !== "downloading") {
+            terminal = payload;
+            if (diagnosed) void finish(payload);
+          }
         },
       );
       if (cancelled) {
@@ -96,27 +127,24 @@ export function useReaderFileDiagnosis(
       }
 
       try {
-        const result = await diagnoseBookFile(bookId, requestId);
-        applyStatus(result.status);
+        apply(await diagnoseBookFile(bookId, requestId));
       } catch (error) {
-        if (!isCellularConsentError(error)) return;
+        if (cancelled || !isCellularConsentError(error)) return;
         const answer = await requestConsent();
         if (cancelled) return;
         if (answer === "allow") {
-          const result = await retryDiagnoseBookFileAfterConsent(bookId, requestId);
-          applyStatus(result.status);
+          apply(await retryDiagnoseBookFileAfterConsent(bookId, requestId));
         } else {
-          applyStatus("icloud_placeholder");
+          apply({ status: "icloud_placeholder", available: false });
         }
       }
     };
     run().catch(() => {});
 
     return () => {
-      cancelled = true;
-      unlisten?.();
+      if (!cancelled) stop();
     };
-  }, [bookId, undiagnosed, setReaderError, requestConsent, onReady]);
+  }, [bookId, watching, setReaderError, requestConsent, onReady]);
 
   // Cleared alongside the error it describes, so a second failure never opens
   // on the previous book's progress bar.

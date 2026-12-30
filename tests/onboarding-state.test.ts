@@ -2,11 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   AUTO_ANALYSIS_INTRO_KEY,
+  AUTO_ANALYSIS_INTRO_PENDING,
   AUTO_JOBS_ALL_ON_KEY,
   shouldTurnAllAutoJobsOn,
   ONBOARDING_STATE_KEY,
   ONBOARDING_DONE,
   afterAdvance,
+  isAutoAnalysisIntroPending,
   shouldIntroduceAutoAnalysis,
   shouldOfferReadingAids,
   readingAidValuesToKeep,
@@ -104,6 +106,12 @@ test("what runs on its own is disclosed once, by whichever surface gets there fi
   // The onboarding step and the AI settings pane both read this one key, so
   // the reader is told exactly once no matter which of them said it.
   assert.ok(!shouldIntroduceAutoAnalysis({ [AUTO_ANALYSIS_INTRO_KEY]: "true" }));
+});
+
+test("the disclosure stays up until the reader answers it", () => {
+  assert.ok(!isAutoAnalysisIntroPending({}));
+  assert.ok(isAutoAnalysisIntroPending({ [AUTO_ANALYSIS_INTRO_KEY]: AUTO_ANALYSIS_INTRO_PENDING }));
+  assert.ok(!isAutoAnalysisIntroPending({ [AUTO_ANALYSIS_INTRO_KEY]: "true" }));
 });
 
 test("the fourth step is not something you can advance into", () => {

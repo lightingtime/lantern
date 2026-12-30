@@ -37,11 +37,13 @@ import {
   readingAidEnabled,
 } from "../../components/reading-assistance-events";
 import {
+  DEFAULT_WEAVE_MODE,
   DEFAULT_WEAVE_STYLE,
-  WEAVE_CHANGED_EVENT,
   WEAVE_DEFAULT_PERCENT,
   parseWeavePercent,
+  parseWeaveMode,
   parseWeaveStyle,
+  type WeaveMode,
   type WeaveStyle,
 } from "../../components/weave";
 import { PREGLOSS_CHANGED_EVENT } from "../../components/pregloss";
@@ -86,24 +88,27 @@ export function useReadingAssistanceSettings() {
   const [sentenceGlossEnabled, setSentenceGlossEnabled] = useState(false);
   const [weaveEnabled, setWeaveEnabled] = useState(false);
   const [weavePercent, setWeavePercent] = useState(WEAVE_DEFAULT_PERCENT);
+  const [weavePercentExplicit, setWeavePercentExplicit] = useState(false);
+  const [weaveMode, setWeaveMode] = useState<WeaveMode>(DEFAULT_WEAVE_MODE);
   const [weaveStyle, setWeaveStyle] = useState<WeaveStyle>(DEFAULT_WEAVE_STYLE);
-  // The backend reads these two itself; a change means asking it again.
-  const backendChoicesRef = useRef<{ mode?: string; density?: string } | null>(null);
+  // Only pregloss density needs a new backend selection. Weave modes share one candidate list.
+  const backendChoicesRef = useRef<{ density?: string } | null>(null);
 
   const applyReadingAssistanceSettings = useCallback((settings: Record<string, string>) => {
     setPreglossEnabled(readingAidEnabled(settings[PREGLOSS_ENABLED_SETTING_KEY]));
     setSentenceGlossEnabled(readingAidEnabled(settings[SENTENCE_GLOSS_ENABLED_SETTING_KEY]));
     setWeaveEnabled(readingAidEnabled(settings[WEAVE_ENABLED_SETTING_KEY]));
-    setWeavePercent(parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
+    const mode = settings[WEAVE_MODE_SETTING_KEY];
+    setWeavePercent(parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY], mode));
+    setWeavePercentExplicit(settings[WEAVE_MAX_PERCENT_SETTING_KEY] !== undefined);
+    setWeaveMode(parseWeaveMode(mode));
     setWeaveStyle((current) => {
       const next = parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]);
       return next.sentences === current.sentences && next.hint === current.hint ? current : next;
     });
     const previous = backendChoicesRef.current;
-    const mode = settings[WEAVE_MODE_SETTING_KEY];
     const density = settings[PREGLOSS_DENSITY_SETTING_KEY];
-    backendChoicesRef.current = { mode, density };
-    if (previous && previous.mode !== mode) window.dispatchEvent(new CustomEvent(WEAVE_CHANGED_EVENT));
+    backendChoicesRef.current = { density };
     if (previous && previous.density !== density) window.dispatchEvent(new CustomEvent(PREGLOSS_CHANGED_EVENT));
     const doubleClick = settings.double_click_quick_lookup !== "false";
     const nextMarkerStyle = parseMarkerStyleConfig(settings[MARKER_STYLE_SETTING_KEY]);
@@ -197,7 +202,9 @@ export function useReadingAssistanceSettings() {
     tripleClickQuickSelectRef,
     tripleClickScopeRef,
     weaveEnabled,
+    weaveMode,
     weavePercent,
+    weavePercentExplicit,
     weaveStyle,
   };
 }

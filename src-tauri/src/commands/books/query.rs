@@ -1,5 +1,7 @@
 use super::*;
 use crate::commands::ocr::{assets, resolver};
+use crate::commands::remote_sync::Delivery;
+use crate::sync::merge::book_source::{self, Observed};
 
 pub(super) fn cover_blob_to_data_uri(bytes: &[u8]) -> String {
     let mime = if bytes.starts_with(b"\x89PNG") {
@@ -26,7 +28,7 @@ pub(super) fn cover_blob_to_data_uri(bytes: &[u8]) -> String {
 ///
 /// The cover bytes are not in here: only `list_books`/`get_book` with
 /// `full_cover` read them, and they append the column themselves.
-pub(super) const BOOK_COLUMNS: &str = "books.id, books.title, books.author, books.description, books.cover_path, books.file_path, books.format, books.source_format, books.render_format, books.source_file_path, books.source_sha256, books.conversion_version, books.genre, books.pages, books.status, books.progress, books.current_cfi, books.created_at, books.updated_at, books.preparation_state, books.preparation_error";
+pub(super) const BOOK_COLUMNS: &str = "books.id, books.title, books.author, books.description, books.cover_path, books.file_path, books.format, books.source_format, books.render_format, books.source_file_path, books.source_sha256, books.conversion_version, books.genre, books.pages, books.status, books.progress, books.current_cfi, books.created_at, books.updated_at, books.preparation_state, books.preparation_error, books.language";
 
 /// Map a `books` row selected with [`BOOK_COLUMNS`] to a `Book`.
 ///
@@ -58,6 +60,7 @@ pub(super) fn row_to_book(
             .unwrap_or(0),
         preparation_state: row.get("preparation_state")?,
         preparation_error: row.get("preparation_error")?,
+        language: row.get("language")?,
         genre: row.get("genre")?,
         pages: row.get("pages")?,
         status: row.get("status")?,
@@ -91,7 +94,17 @@ pub(super) fn resolve_paths_with_cache(
     app: Option<&AppHandle>,
     keyed: bool,
 ) -> AppResult<()> {
-    resolve_paths(book, db, app, keyed, None)
+    let original = keyed.then(|| book.file_path.clone());
+    resolve_paths(book, db, app, keyed, None)?;
+    if let Some(original) = original.filter(|_| book.available) {
+        if db.resolve_path(&original)? != Path::new(&book.file_path) {
+            return Ok(());
+        }
+        let path = Path::new(&book.file_path);
+        book.available = icloud::file_readability(path) == icloud::FileAvailability::Available
+            && source_sha256(path).is_ok_and(|hash| Some(&hash) == book.source_sha256.as_ref());
+    }
+    Ok(())
 }
 
 fn is_pdf_source(book: &Book) -> bool {
@@ -108,6 +121,12 @@ fn resolve_paths(
     keyed: bool,
     listed: Option<&assets::ListedAssets>,
 ) -> AppResult<()> {
+    if keyed && source_identity_unavailable(db, &book.id)? {
+        // A path that can't be resolved is a missing file, not one to wait for.
+        db.resolve_path(&book.file_path)?;
+        book.available = false;
+        return Ok(());
+    }
     // A converted book (EPUB render format from a non-EPUB source) reads from
     // the local, non-synced converted artifact once preparation is `ready`.
     // The synced `file_path` still points at the source blob and is used by
@@ -146,7 +165,21 @@ fn resolve_paths(
         let path = match listed {
             Some(assets) => resolver::listed_pdf_path(&data_dir, book, assets)?,
             None => {
-                resolver::resolve_active_asset(&db.reader(), &data_dir, &book.id)?.absolute_path
+                let resolved = resolver::resolve_active_asset(&db.reader(), &data_dir, &book.id)?;
+                if !keyed
+                    || resolved.asset.as_ref().is_some_and(|asset| {
+                        Some(&asset.source_sha256) == book.source_sha256.as_ref()
+                            && icloud::file_readability(&resolved.absolute_path)
+                                == icloud::FileAvailability::Available
+                            && source_sha256(&resolved.absolute_path)
+                                .is_ok_and(|hash| hash == asset.content_sha256)
+                    })
+                {
+                    resolved.absolute_path
+                } else {
+                    // The caller verifies the original against the book hash.
+                    db.resolve_path(&book.file_path)?
+                }
             }
         };
         book.file_path = path.to_string_lossy().to_string();
@@ -170,6 +203,18 @@ fn resolve_paths(
     book.available =
         !(keyed && converted) && icloud::is_file_downloaded(std::path::Path::new(&book.file_path));
     Ok(())
+}
+
+pub(super) fn source_identity_unavailable(db: &Db, book_id: &str) -> AppResult<bool> {
+    let conn = db.reader();
+    conn.query_row(
+        "SELECT source_quality IN ('conflicting', 'provisional') OR
+                source_sha256 IS NULL
+         FROM books WHERE id=?1",
+        [book_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -797,6 +842,14 @@ pub fn check_book_available(
     probe_book_availability(&db, &id, Some(&app), Probe::Stat)
 }
 
+#[derive(Serialize)]
+pub struct Diagnosis {
+    #[serde(flatten)]
+    availability: BookAvailability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_watching: Option<bool>,
+}
+
 /// Diagnose a book whose file failed to open, once, at the point of failure,
 /// and — on the phone's ordinary path — start fetching it back.
 ///
@@ -816,8 +869,16 @@ pub fn diagnose_book_file(
     request_id: Option<String>,
     db: State<'_, Db>,
     app: AppHandle,
-) -> AppResult<BookAvailability> {
-    probe_book_availability_watched(&db, &id, Some(&app), Probe::Read, request_id.as_deref())
+) -> AppResult<Diagnosis> {
+    let availability =
+        probe_book_availability_watched(&db, &id, Some(&app), Probe::Read, request_id.as_deref())?;
+    Ok(Diagnosis {
+        keep_watching: (crate::sync::SYNC_REPAIR_ENABLED
+            && request_id.is_some()
+            && availability.status == STATUS_ON_DRIVE)
+            .then_some(true),
+        availability,
+    })
 }
 
 /// `BookAvailability::status` for a book on the cloud drive and on its way
@@ -873,32 +934,222 @@ pub(super) fn probe_with_cache(
     watch: Option<&str>,
     keyed: bool,
 ) -> AppResult<BookAvailability> {
-    let mut book = query_book(db, id)?;
-    resolve_paths_with_cache(&mut book, db, app, keyed)?;
+    probe_delivery(
+        db,
+        id,
+        (app, watch),
+        probe,
+        keyed,
+        |path| {
+            let app = app?;
+            let rel = crate::commands::remote_sync::drive_rel_for(app, path)?;
+            Some(crate::commands::remote_sync::fetch_book_for_reader(
+                app, id, rel, watch,
+            ))
+        },
+        |render| {
+            if let Some(app) = app {
+                schedule_preparation(app, id, render);
+            }
+        },
+    )
+}
 
-    let abs_path = std::path::PathBuf::from(&book.file_path);
+pub(super) fn schedule_preparation<R: tauri::Runtime>(app: &AppHandle<R>, id: &str, render: &str) {
+    if render == "text" {
+        super::schedule_text_book_preparation(app.clone(), id.into());
+    } else {
+        schedule_book_conversion(app.clone(), id.into());
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct RepairMode;
+
+impl Book {
+    pub(crate) fn repair_enabled<R: tauri::Runtime>(_app: &AppHandle<R>) -> bool {
+        #[cfg(test)]
+        if _app.try_state::<RepairMode>().is_some() {
+            return true;
+        }
+        crate::sync::SYNC_REPAIR_ENABLED
+    }
+
+    pub(crate) fn after_drive_delivery<R: tauri::Runtime>(
+        app: &AppHandle<R>,
+        db: &Db,
+        id: &str,
+        relative: &str,
+        seen: Observed,
+    ) -> AppResult<Delivery> {
+        let Some(mut expected) = book_source::load(&db.reader(), id)? else {
+            return Ok(Delivery::Failed);
+        };
+        if seen.source.file_path != relative
+            || (seen != expected
+                && !source_hash_backfill::verified_completion(db, &seen, &expected)?)
+        {
+            return Ok(Delivery::Failed);
+        }
+        let probe = || {
+            probe_delivery(
+                db,
+                id,
+                (None, None),
+                Probe::Read,
+                true,
+                |_| None,
+                |render| schedule_preparation(app, id, render),
+            )
+        };
+        let mut result = probe()?;
+        let Some(current) = book_source::load(&db.reader(), id)? else {
+            return Ok(Delivery::Failed);
+        };
+        if current.source.source_sha256.is_none()
+            || (current != expected
+                && !source_hash_backfill::verified_completion(db, &expected, &current)?)
+        {
+            return Ok(Delivery::Failed);
+        }
+        expected = current;
+        if result.status == "converting" {
+            // Wait on SQL state only. Rehash and resolve the artifact once after preparation.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                if std::time::Instant::now() >= deadline
+                    || book_source::load(&db.reader(), id)?.as_ref() != Some(&expected)
+                {
+                    return Ok(Delivery::Failed);
+                }
+                match query_book(db, id)?.preparation_state.as_str() {
+                    "pending" | "preparing" => {
+                        std::thread::sleep(std::time::Duration::from_millis(100))
+                    }
+                    "ready" => break,
+                    _ => return Ok(Delivery::Failed),
+                }
+            }
+            result = probe()?;
+        }
+        let book = query_book(db, id)?;
+        if book_source::load(&db.reader(), id)?.as_ref() != Some(&expected) {
+            return Ok(Delivery::Failed);
+        }
+        Ok(if result.available && book.preparation_state == "ready" {
+            Delivery::Verified
+        } else {
+            Delivery::Failed
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static RETRY_BARRIER: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn retry_missing_source(db: &Db, book: &mut Book, observed: &Observed) -> AppResult<bool> {
+    #[cfg(test)]
+    if let Some(barrier) = RETRY_BARRIER.take() {
+        barrier.wait();
+    }
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    if book_source::load(&conn, &book.id)?.as_ref() != Some(observed) {
+        return Ok(false);
+    }
+    let changed = conn.execute(
+        "UPDATE books SET preparation_state='pending', preparation_error=NULL
+         WHERE id=?1 AND preparation_state='failed' AND preparation_error=?2",
+        params![book.id, book.preparation_error],
+    )?;
+    if changed == 1 {
+        book.preparation_state = "pending".into();
+        book.preparation_error = None;
+        return Ok(true);
+    }
+    let current = query_book_on(&conn, &book.id, false)?;
+    if book_source::load(&conn, &book.id)?.as_ref() != Some(observed)
+        || !matches!(
+            current.preparation_state.as_str(),
+            "pending" | "preparing" | "ready"
+        )
+    {
+        return Ok(false);
+    }
+    book.preparation_state = current.preparation_state;
+    book.preparation_error = current.preparation_error;
+    Ok(true)
+}
+
+pub(super) fn probe_delivery(
+    db: &Db,
+    id: &str,
+    (app, watch): (Option<&AppHandle>, Option<&str>),
+    probe: Probe,
+    keyed: bool,
+    fetch: impl FnOnce(&Path) -> Option<crate::commands::remote_sync::DriveFetch>,
+    schedule: impl Fn(&str),
+) -> AppResult<BookAvailability> {
+    let unavailable = || BookAvailability {
+        status: icloud::FileAvailability::Missing.as_str().into(),
+        available: false,
+    };
+    let mut book = query_book(db, id)?;
+    let retry = if keyed && import::preparation_stopped_for_a_missing_file(&book) {
+        let Some(seen) = book_source::load(&db.reader(), id)? else {
+            return Ok(unavailable());
+        };
+        if seen.source.file_path != book.file_path
+            || seen.source.source_file_path != book.file_path
+            || seen.source.source_sha256 != book.source_sha256
+        {
+            return Ok(unavailable());
+        }
+        Some(seen)
+    } else {
+        None
+    };
+    // Only the download probe may use an unverified path. Direct opens,
+    // including the OCR and converted cache paths, stay closed.
+    let (abs_path, observed) = if keyed && source_identity_unavailable(db, id)? {
+        let Some(seen) = crate::sync::merge::book_source::load(&db.reader(), id)? else {
+            return Ok(unavailable());
+        };
+        if !matches!(seen.quality.as_str(), "legacy" | "provisional")
+            || seen.source.source_sha256.is_some()
+            || seen.source.validate_replacement().is_err()
+        {
+            return Ok(unavailable());
+        }
+        (db.resolve_path(&seen.source.file_path)?, Some(seen))
+    } else {
+        resolve_paths_with_cache(&mut book, db, app, keyed)?;
+        (PathBuf::from(&book.file_path), None)
+    };
     let availability = match probe {
-        Probe::Stat => icloud::file_availability(&abs_path),
-        Probe::Read => icloud::file_readability(&abs_path),
+        Probe::Stat if !keyed => icloud::file_availability(&abs_path),
+        _ => icloud::file_readability(&abs_path),
     };
     // A phone on the cloud drive keeps books there until one is opened
     // (package 10). Not here yet and the drive would have it: fetch it, with
     // progress on the reader's channel when one is watching. The reader
     // keeps polling while the status is not `missing`.
     if availability == icloud::FileAvailability::Missing {
-        if let Some(app) = app {
-            if let Some(rel) = crate::commands::remote_sync::drive_rel_for(app, &abs_path) {
-                use crate::commands::remote_sync::{fetch_book_for_reader, DriveFetch};
-                let status = match fetch_book_for_reader(app, id, rel, watch) {
-                    DriveFetch::Fetching => STATUS_ON_DRIVE,
-                    DriveFetch::NotOnDrive => icloud::FileAvailability::Missing.as_str(),
-                    DriveFetch::Failed => STATUS_DRIVE_FAILED,
-                };
-                return Ok(BookAvailability {
-                    status: status.to_string(),
-                    available: false,
-                });
-            }
+        if let Some(result) = fetch(&abs_path) {
+            use crate::commands::remote_sync::DriveFetch;
+            let status = match result {
+                DriveFetch::Fetching => STATUS_ON_DRIVE,
+                DriveFetch::NotOnDrive => icloud::FileAvailability::Missing.as_str(),
+                DriveFetch::Failed => STATUS_DRIVE_FAILED,
+            };
+            return Ok(BookAvailability {
+                status: status.to_string(),
+                available: false,
+            });
         }
     }
     if availability == icloud::FileAvailability::ICloudPlaceholder {
@@ -910,20 +1161,74 @@ pub(super) fn probe_with_cache(
         icloud::cellular::enforce(db)?;
         match (watch, app) {
             (Some(request_id), Some(app)) => {
-                icloud::download::start_watch(app, id, abs_path, request_id)?
+                icloud::download::start_watch(app, id, abs_path.clone(), request_id)?
             }
             // No reader is watching, so the request is all that can be made.
             _ => icloud::trigger_download_file(&abs_path),
         }
     }
     let available = availability == icloud::FileAvailability::Available;
+    if available && keyed {
+        if let Some(seen) = observed {
+            if !source_hash_backfill::repair_observed(db, id, seen)? {
+                return Ok(unavailable());
+            }
+            book = query_book(db, id)?;
+            if db.resolve_path(&book.file_path)? != abs_path || source_identity_unavailable(db, id)?
+            {
+                return Ok(unavailable());
+            }
+            resolve_paths_with_cache(&mut book, db, app, keyed)?;
+        }
+        let converted =
+            is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref());
+        if converted
+            && book.preparation_state != "ready"
+            && (book.source_sha256.is_none() || source_sha256(&abs_path).ok() != book.source_sha256)
+        {
+            return Ok(unavailable());
+        }
+        if let Some(ref seen) = retry {
+            if (!converted && !book.available) || !retry_missing_source(db, &mut book, seen)? {
+                return Ok(unavailable());
+            }
+        }
+        if converted && retry.is_some() && book.preparation_state == "ready" {
+            book = query_book(db, id)?;
+            resolve_paths_with_cache(&mut book, db, app, keyed)?;
+            if !book.available {
+                return Ok(unavailable());
+            }
+        }
+        if !converted {
+            if !book.available {
+                return Ok(unavailable());
+            }
+            if book.render_format.as_deref() == Some("text") {
+                if book.preparation_state == "pending" {
+                    schedule("text");
+                }
+                if book.preparation_state != "ready" {
+                    return Ok(BookAvailability {
+                        status: if book.preparation_state == "failed" {
+                            "conversion_failed"
+                        } else {
+                            "converting"
+                        }
+                        .into(),
+                        available: false,
+                    });
+                }
+            }
+        }
+    }
     if available
         && keyed
         && book.preparation_state != "ready"
         && is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref())
     {
-        if let (Some(app), "pending") = (app, book.preparation_state.as_str()) {
-            schedule_book_conversion(app.clone(), id.into());
+        if book.preparation_state == "pending" {
+            schedule("epub");
         }
         return Ok(BookAvailability {
             status: if book.preparation_state == "failed" {
@@ -1057,20 +1362,19 @@ mod paging_tests {
                 ("b", "other", 1, "hash", "available_verified"),
             ] {
                 let path = assets::expected_relative_path(book, id);
+                let file = dir.path().join(&path);
+                fs::write(&file, if id == "wrong-size" { "bad" } else { "data" }).unwrap();
+                let content = source_sha256(&file).unwrap();
+                if id == "missing" {
+                    fs::remove_file(&file).unwrap();
+                }
                 conn.execute(
                     "INSERT INTO book_assets (id,book_id,relative_path,content_sha256,byte_size,
                         source_sha256,pipeline,language_profile,page_count,created_at,updated_at,updated_by_device)
-                     VALUES (?1,?2,?3,?1,4,?4,'ocrmypdf','eng',1,1,?5,'dev')",
-                    params![id, book, path, hash, ts],
+                     VALUES (?1,?2,?3,?6,4,?4,'ocrmypdf','eng',1,1,?5,'dev')",
+                    params![id, book, path, hash, ts, content],
                 ).unwrap();
                 assets::set_local_state(&conn, id, availability, Some(1), None, 1).unwrap();
-                if id != "missing" {
-                    fs::write(
-                        dir.path().join(path),
-                        if id == "wrong-size" { "bad" } else { "data" },
-                    )
-                    .unwrap();
-                }
             }
         }
         let grouped = assets::listed_assets(&db.reader(), &["a", "b", "c"]).unwrap();

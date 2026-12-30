@@ -194,6 +194,8 @@ public final class NativeNavBarModule: NSObject, ChromeOverlayModule {
   ) {
     runOnMainActor {
       self.refreshAppearance()
+      // Each button holds the ink colour it was built with.
+      self.rebuildAllItems()
     }
   }
 

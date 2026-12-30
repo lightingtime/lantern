@@ -8,6 +8,7 @@
 //! | `logs/<uuid>.jsonl`, `logs/<uuid>.snapshot.json` | that device only | up from its owner, down to everyone else |
 //! | `devices/<uuid>.json` | that device only | same |
 //! | `covers/`, `imported-fonts/` | any device, content-named | both ways |
+//! | `ai-notes/<book>.<uuid>.json.gz` | that device only, one file per book (`sync::ai_notes`) | both ways, as shared content; only with [`super::transfer::TransferConfig::ai_notes`] |
 //! | `books/`, `sources/` | any device, named by book | both ways; down only when asked, unless set to fetch eagerly |
 //!
 //! Anything else (hidden files, temporary names, iCloud placeholders, names
@@ -16,11 +17,12 @@
 
 use uuid::Uuid;
 
+use crate::sync::ai_notes::{self, MAX_AI_NOTES_BYTES};
 use crate::sync::log::MAX_LOG_FILE_BYTES;
 use crate::sync::snapshot::MAX_SNAPSHOT_BYTES;
 use crate::sync::validation;
 
-/// Folders under the sync root that are mirrored, in listing order.
+/// Folders under the sync root that are always mirrored, in listing order.
 pub const SYNC_DIRS: [&str; 6] = ["logs", "devices", "covers", "imported-fonts", "books", "sources"];
 
 /// Device manifests are a few hundred bytes. Anything near this is not one.
@@ -44,6 +46,7 @@ pub enum FileKind {
     Manifest,
     Cover,
     Font,
+    AiNotes,
     Book,
     Source,
 }
@@ -59,6 +62,7 @@ impl FileKind {
             FileKind::Manifest => MAX_MANIFEST_BYTES,
             FileKind::Cover => MAX_COVER_BYTES,
             FileKind::Font => MAX_FONT_BYTES,
+            FileKind::AiNotes => MAX_AI_NOTES_BYTES,
             FileKind::Book | FileKind::Source => MAX_BOOK_BYTES,
         }
     }
@@ -133,6 +137,10 @@ pub fn classify(dir: &str, name: &str, own: &Uuid) -> Option<Classified> {
         "imported-fonts" => validation::validate_font_path(&rel)
             .ok()
             .map(|()| Classified { kind: FileKind::Font, owner: Owner::Shared }),
+        // Shared, although one device writes each: any device removes a deleted
+        // book's files, and a relay carries them both ways like a cover.
+        ai_notes::DIR => ai_notes::parse_path(&rel)
+            .map(|_| Classified { kind: FileKind::AiNotes, owner: Owner::Shared }),
         "books" => validation::validate_book_path(&rel)
             .ok()
             .map(|()| Classified { kind: FileKind::Book, owner: Owner::Shared }),
@@ -181,6 +189,8 @@ mod tests {
             ("books", "a.exe"),
             ("imported-fonts", "short.ttf"),
             ("other", "x.epub"),
+            ("ai-notes", "b1.json.gz"),
+            ("ai-notes", "b1.Annas-MacBook.json.gz"),
             ("books", "a/b.epub"),
             ("books", "a.epub.icloud"),
             ("books", "a:b.epub"),
@@ -196,6 +206,8 @@ mod tests {
         assert_eq!(classify("covers", "b1.abc.img", &me).unwrap().kind, FileKind::Cover);
         assert_eq!(classify("books", "傲慢与偏见 b1.epub", &me).unwrap().kind, FileKind::Book);
         assert_eq!(classify("sources", "b1.txt", &me).unwrap().kind, FileKind::Source);
+        let notes = classify("ai-notes", &format!("b1.{PEER}.json.gz"), &me).unwrap();
+        assert_eq!(notes, Classified { kind: FileKind::AiNotes, owner: Owner::Shared });
         let font = format!("{}.woff2", "a".repeat(64));
         assert_eq!(classify("imported-fonts", &font, &me).unwrap().kind, FileKind::Font);
     }

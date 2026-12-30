@@ -3,7 +3,7 @@
 #
 #   scripts/e2e-backup-restore.sh <lantern-binary> <book.epub>
 #
-# <lantern-binary> is a debug build (`npx tauri build --debug --no-bundle`
+# <lantern-binary> is a debug build (`npm run tauri build -- --debug --no-bundle`
 # gives src-tauri/target/debug/lantern). Everything runs under a throwaway
 # HOME for the app, so the real library, settings and logs are never touched.
 #

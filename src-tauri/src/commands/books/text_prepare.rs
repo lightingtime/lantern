@@ -393,6 +393,14 @@ pub(super) fn run_text_preparation<R: tauri::Runtime>(
     app: &AppHandle<R>,
     book_id: &str,
 ) -> AppResult<()> {
+    run_text_with_cache(app, book_id, Book::repair_enabled(app))
+}
+
+fn run_text_with_cache<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    book_id: &str,
+    keyed: bool,
+) -> AppResult<()> {
     crate::sync::validation::validate_entity_id(book_id)?;
     let db = app.state::<Db>();
     let local_dir = app.state::<LocalDir>();
@@ -404,8 +412,9 @@ pub(super) fn run_text_preparation<R: tauri::Runtime>(
         let changed = conn.execute(
             "UPDATE books
              SET preparation_state = 'preparing', preparation_error = NULL
-             WHERE id = ?1 AND render_format = 'text' AND preparation_state = 'pending'",
-            params![book_id],
+             WHERE id = ?1 AND render_format = 'text' AND preparation_state = 'pending'
+               AND (NOT ?2 OR (source_sha256 IS NOT NULL AND source_quality <> 'conflicting'))",
+            params![book_id, keyed],
         )?;
         if changed == 0 {
             return Ok(());
@@ -636,6 +645,11 @@ pub fn get_text_book_document<R: tauri::Runtime>(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?
     };
+    if Book::repair_enabled(&app)
+        && (state.2.is_none() || query::source_identity_unavailable(&db, &book_id)?)
+    {
+        return Err(AppError::Other("TEXT_PREPARATION_PENDING".into()));
+    }
     match state.0.as_str() {
         "ready" => {
             let path = prepared_document_path(&local_dir.0, &book_id);
@@ -734,6 +748,100 @@ mod tests {
             }
         });
         (app, jobs, events)
+    }
+
+    #[test]
+    fn placeholder_delivery_commits_before_text_sidecar_recovery() {
+        use crate::ai::grounding::source::{readable_with_cache, BookSource};
+        for backup in [false, true] {
+            let (dir, db) = setup();
+            let (app, jobs, events) = mock_text_app(&db, 1);
+            let id = "cloud-text";
+            insert_text_book(&db, id, "pending", None);
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE books SET format='text',source_quality='provisional'",
+                    [],
+                )
+                .unwrap();
+            let path = dir.path().join("sources/cloud-text.txt");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let placeholder = icloud::icloud_placeholder_path(&path).unwrap();
+            fs::write(&placeholder, []).unwrap();
+            let probe =
+                || query::probe_with_cache(&db, id, None, query::Probe::Read, None, true).unwrap();
+            assert_eq!(probe().status, "icloud_placeholder");
+            assert!(matches!(
+                readable_with_cache(&db, id, true).unwrap(),
+                BookSource::Unsupported { .. }
+            ));
+            fs::remove_file(placeholder).unwrap();
+            let hash = write_text_source(dir.path(), id, "The new edition");
+            let dest = prepared_document_path(&db.local_data_dir().unwrap(), id);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            let recovery = if backup {
+                prepared_document_backup_path(&dest).unwrap()
+            } else {
+                prepared_document_temporary_path(&dest).unwrap()
+            };
+            let mut cached = prepare_text_document(&path, "txt", Some(hash.clone())).unwrap();
+            cached.chunks[0].blocks[0].text = "Recovered".into();
+            fs::write(&recovery, serde_json::to_vec(&cached).unwrap()).unwrap();
+            run_text_with_cache(app.handle(), id, true).unwrap();
+            assert!(events.lock().unwrap().is_empty());
+            assert_eq!(book_prep_state(&db, id).0, "pending");
+            assert!(!dest.exists());
+            let mut book = query_book(&db, id).unwrap();
+            query::resolve_paths_with_cache(&mut book, &db, None, true).unwrap();
+            assert!(!book.available);
+            crate::commands::books::source_hash_backfill::apply_authority(
+                &db,
+                id,
+                b"The new edition",
+            );
+            let result = query::probe_delivery(
+                &db,
+                id,
+                (None, None),
+                query::Probe::Read,
+                true,
+                |_| panic!(),
+                |render| {
+                    assert_eq!(render, "text");
+                    assert_eq!(
+                        query_book(&db, id).unwrap().source_sha256.as_ref(),
+                        Some(&hash)
+                    );
+                    run_text_with_cache(app.handle(), id, true).unwrap();
+                },
+            )
+            .unwrap();
+            assert_eq!(result.status, "converting");
+            assert!(!result.available);
+            jobs.wait_idle();
+            assert_eq!(book_prep_state(&db, id).0, "ready");
+            assert!(probe().available);
+            assert!(!recovery.exists());
+            let document =
+                get_text_book_document(id.into(), app.state(), app.state(), app.handle().clone())
+                    .unwrap();
+            assert_eq!(document.chunks[0].blocks[0].text, "Recovered");
+        }
+    }
+
+    #[test]
+    fn disabled_repair_keeps_pending_text_source_available() {
+        let (dir, db) = setup();
+        let id = "legacy-text";
+        let hash = write_text_source(dir.path(), id, "Book text");
+        insert_text_book(&db, id, "pending", Some(&hash));
+        let result =
+            query::probe_with_cache(&db, id, None, query::Probe::Read, None, false).unwrap();
+        assert!(result.available);
+        assert_eq!(result.status, "available");
+        assert_eq!(book_prep_state(&db, id).0, "pending");
     }
 
     fn insert_text_book(db: &Db, id: &str, state: &str, sha256: Option<&str>) {
@@ -1008,5 +1116,153 @@ mod tests {
 
         assert!(events.lock().unwrap().is_empty());
         assert!(!prepared_document_path(&db.local_data_dir().unwrap(), "gone").exists());
+    }
+    use crate::commands::remote_sync::{drive_db, watched_delivery};
+
+    #[test]
+    fn watched_delivery_replays_path_queues_text_and_reads_current_document() {
+        use crate::sync::{log::EventLog, replay::ReplayEngine};
+        let root = tempfile::tempdir().unwrap();
+        let db = drive_db(root.path());
+        let (app, jobs, _) = mock_text_app(&db, 1);
+        app.manage(query::RepairMode);
+        let id = "story";
+        insert_text_book(&db, id, "ready", Some(&"a".repeat(64)));
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET format='text'", [])
+            .unwrap();
+        let dir = db.data_dir().unwrap();
+        let peer = EventLog::open(&dir.join("logs/peer-a.jsonl"), "peer-a", false).unwrap();
+        let own = EventLog::open(&dir.join("logs/dev-local.jsonl"), "dev-local", false).unwrap();
+        let rel = "sources/replaced.txt";
+        peer.append(
+            EventBody::BookMetadataSet {
+                book: id.into(),
+                field: "file_path".into(),
+                value: rel.into(),
+            },
+            crate::time::now_ms() + 1,
+        )
+        .unwrap();
+        ReplayEngine::new(dir.clone(), "dev-local".into(), std::sync::Arc::new(own))
+            .with_repair()
+            .tick(&db)
+            .unwrap();
+        let seen = crate::sync::merge::book_source::load(&db.reader(), id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen.quality, "provisional");
+        assert_eq!(seen.source.file_path, rel);
+        let deliver = || {
+            watched_delivery(app.handle(), id, rel, |path| {
+                fs::write(path, b"New text").unwrap()
+            })
+        };
+        assert_eq!(deliver(), ["downloading", "failed"]);
+        assert!(
+            get_text_book_document(id.into(), app.state(), app.state(), app.handle().clone())
+                .is_err()
+        );
+        fs::remove_file(dir.join(rel)).unwrap();
+        source_hash_backfill::apply_authority(&db, id, b"New text");
+        resume_interrupted_text_book_preparations(app.handle().clone());
+        jobs.wait_idle();
+        assert_eq!(
+            book_prep_state(&db, id),
+            ("failed".into(), Some("TEXT_SOURCE_UNAVAILABLE".into()))
+        );
+        assert_eq!(deliver(), ["downloading", "ready"]);
+        jobs.wait_idle();
+        let document =
+            get_text_book_document(id.into(), app.state(), app.state(), app.handle().clone())
+                .unwrap();
+        assert_eq!(document.chunks[0].blocks[0].text, "New text");
+    }
+
+    #[test]
+    fn watched_delivery_retries_only_missing_text_after_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let db = drive_db(root.path());
+        let (app, jobs, _) = mock_text_app(&db, 1);
+        app.manage(query::RepairMode);
+        let id = "known";
+        insert_text_book(
+            &db,
+            id,
+            "pending",
+            Some(&format!("{:x}", Sha256::digest(b"Text"))),
+        );
+        resume_interrupted_text_book_preparations(app.handle().clone());
+        jobs.wait_idle();
+        assert_eq!(
+            book_prep_state(&db, id).1.as_deref(),
+            Some("TEXT_SOURCE_UNAVAILABLE")
+        );
+        let deliver = || {
+            watched_delivery(app.handle(), id, "sources/known.txt", |path| {
+                fs::write(path, b"Text").unwrap()
+            })
+        };
+        deliver();
+        jobs.wait_idle();
+        assert_eq!(book_prep_state(&db, id).0, "ready");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE books SET preparation_state='failed',preparation_error='EMPTY_BOOK'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(deliver(), ["downloading", "failed"]);
+        jobs.wait_idle();
+        assert_eq!(book_prep_state(&db, id).1.as_deref(), Some("EMPTY_BOOK"));
+    }
+
+    #[test]
+    fn watched_delivery_waits_for_text_queue_success_and_failure() {
+        for text in ["Book text", ""] {
+            let root = tempfile::tempdir().unwrap();
+            let db = drive_db(root.path());
+            let (app, jobs, _) = mock_text_app(&db, 1);
+            app.manage(query::RepairMode);
+            let id = "delayed-text";
+            let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+            insert_text_book(&db, id, "pending", Some(&hash));
+            let gate = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+            let held = gate.clone();
+            jobs.submit(JobKind::Index, "blocker", Priority::Batch, move || {
+                let mut open = held.0.lock().unwrap();
+                while !*open {
+                    open = held.1.wait(open).unwrap();
+                }
+            });
+            let open = gate.clone();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                *open.0.lock().unwrap() = true;
+                open.1.notify_all();
+            });
+            let phases =
+                watched_delivery(app.handle(), id, "sources/delayed-text.txt", move |path| {
+                    fs::write(path, text).unwrap()
+                });
+            release.join().unwrap();
+            jobs.wait_idle();
+            assert_eq!(
+                phases,
+                if text.is_empty() {
+                    vec!["downloading", "failed"]
+                } else {
+                    vec!["downloading", "ready"]
+                }
+            );
+            assert_eq!(
+                book_prep_state(&db, id).0,
+                if text.is_empty() { "failed" } else { "ready" }
+            );
+        }
     }
 }

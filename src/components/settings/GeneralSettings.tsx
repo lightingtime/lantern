@@ -26,10 +26,10 @@ import { isPaletteRowActivation } from "../command-palette/palette-model";
 import { runReset, type ResetDataSummary, type ResetStep } from "./reset-data";
 
 /**
- * 通用 — the app-shell layer only. Six flat rows, no sub-groups: interface
+ * 通用 — the app-shell layer only. Flat rows: interface
  * language leads (the escape hatch from a wrong language pick has to be the
  * very first thing on the very first section), then theme, display name,
- * auto-update, onboarding replay, and log access — then, set apart at the
+ * auto-update, onboarding replay, log access and (on Windows) Quit — then, set apart at the
  * very bottom, the 危险操作 zone with 重置全部数据.
  *
  * Everything that used to live here about *how Lantern explains English* —
@@ -74,7 +74,7 @@ export default function GeneralSettings({ settings, loading, save, showSavedToas
   const hapticsEnabled = hapticsEnabledFrom(settings[HAPTIC_FEEDBACK_SETTING_KEY]);
 
   const [resetStep, setResetStep] = useState<ResetStep>("closed");
-  const [resetSummary, setResetSummary] = useState<ResetDataSummary>({ bookCount: 0, syncEnabled: false });
+  const [resetSummary, setResetSummary] = useState<ResetDataSummary>({ bookCount: 0, sync: null, unsent: null });
   const [resetError, setResetError] = useState<string | null>(null);
   const closeReset = useCallback(() => {
     setResetStep("closed");
@@ -176,14 +176,14 @@ export default function GeneralSettings({ settings, loading, save, showSavedToas
             }}
             onKeyDown={(e) => { if (isPaletteRowActivation(e.nativeEvent)) (e.target as HTMLInputElement).blur(); }}
             placeholder={t("settings.general.displayNameDefault")}
-            className={`field-soft ${ROW_CONTROL_WIDTH} h-8 bg-white dark:bg-bg-surface rounded-full px-3 text-body font-medium text-text-secondary text-center outline-none`}
+            className={`field-soft ${ROW_CONTROL_WIDTH} h-8 bg-bg-input rounded-full px-3 text-body font-medium text-text-secondary text-center outline-none`}
           />
         )}
       />
 
       {/* The only update control anywhere in Settings. Everything else about
           an update happens in the toast; this row just decides whether the
-          launch check runs at all. Gone where there is no updater to run. */}
+          automatic check runs at all. Gone where there is no updater to run. */}
       {platform.hasUpdater && (
         <Row
           title={t("settings.general.autoCheckUpdates")}
@@ -252,6 +252,23 @@ export default function GeneralSettings({ settings, loading, save, showSavedToas
               }}
             >
               {t("settings.diagnostics.revealLogsButton")}
+            </Button>
+          )}
+        />
+      )}
+
+      {platform.hasSettingsQuit && (
+        <Row
+          title={t("settings.general.quit")}
+          control={(
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                void invoke("quit_app").catch(() => showSavedToast(t("readerSettings.scope.actionFailed")));
+              }}
+            >
+              {t("settings.general.quitButton")}
             </Button>
           )}
         />

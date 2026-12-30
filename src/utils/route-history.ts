@@ -9,6 +9,7 @@ import {
   runNativeBookOpen,
 } from "../services/native-ios-chrome/book-transition";
 import { bookCoverSrc } from "./book-cover";
+import { recordRouteEntry } from "./reader-exit";
 import { cancelBookOpenMorph, isBookOpenMorphActive, readBookOpenBackground, runBookOpenMorph } from "./book-open-morph";
 import {
   acquireBookMorphIsolation,
@@ -50,13 +51,21 @@ function fallbackCoverSnapshot(bookId: string): BookCoverSnapshot | null {
  * the pure-GPU compositor cover-return flight (`book-return-morph.ts`) without
  * `startViewTransition` full-screen snapshot stalls.
  */
+/** The router's own entry number, which it keeps in `history.state.idx`. */
+function currentIdx(): number {
+  const idx = (window.history.state as { idx?: number } | null)?.idx;
+  return typeof idx === "number" ? idx : 0;
+}
+
 export function createTransitionHistory({ standalone }: { standalone: boolean }): BrowserHistory {
   const history = createBrowserHistory({ window, v5Compat: true });
   const listen = history.listen.bind(history);
   let lastPath = history.location.pathname;
   let lastHref = `${history.location.pathname}${history.location.search}${history.location.hash}`;
 
+  recordRouteEntry(currentIdx(), history.location.pathname, "REPLACE");
   history.listen = (listener: Listener) => listen((update) => {
+    recordRouteEntry(currentIdx(), update.location.pathname, update.action);
     const from = lastPath;
     const to = update.location.pathname;
     const toHref = `${to}${update.location.search}${update.location.hash}`;

@@ -330,7 +330,9 @@ public final class DrawerGestureBridge: NSObject, UIGestureRecognizerDelegate {
       let alpha = Self.edgeBackFadeAlpha(for: f)
       let interactive = f <= 0.02
       for box in edgeBackFadeViews {
-        guard let view = box.view else { continue }
+        // The Home bar is on both tracks. A mode change resets this one (back from
+        // a settings page), and must not bring the bar back over an open drawer.
+        guard let view = box.view, !isHeldByOpenDrawer(view) else { continue }
         view.layer.opacity = Float(alpha)
         view.isUserInteractionEnabled = interactive
       }
@@ -338,6 +340,10 @@ public final class DrawerGestureBridge: NSObject, UIGestureRecognizerDelegate {
     case .settingsSwipe:
       applySettingsSwipeFrame(f)
     }
+  }
+
+  private func isHeldByOpenDrawer(_ view: UIView) -> Bool {
+    isDrawerOpen && drawerFadeViews.contains { $0.view === view }
   }
 
   private func applySettingsSwipeFrame(_ fraction: Double) {

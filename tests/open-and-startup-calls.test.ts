@@ -148,3 +148,31 @@ test("a batch never passes the backend's 4,096-character message limit", () => {
   for (const message of sent) assert.ok(message.length <= 4_096);
   assert.equal(sent.join("\n").split("\n").length, 7);
 });
+
+const bookAiStateSource = await bundle("src/services/book-ai-state.ts", {
+  "^@tauri-apps/api/core$": "export const invoke = (...args) => globalThis.host.invoke(...args);",
+});
+
+test("the AI panel's two readers of a book's AI state share one call per turn", async () => {
+  const sent: string[] = [];
+  const module = { exports: {} as { readBookAiState(bookId: string): Promise<unknown> } };
+  runInNewContext(bookAiStateSource, { module, exports: module.exports,
+    host: { invoke(_command: string, args: { bookId: string }) { sent.push(args.bookId); return Promise.resolve(sent.length); } },
+  });
+  const { readBookAiState } = module.exports;
+  const a = readBookAiState("a"); const b = readBookAiState("a"); const other = readBookAiState("b");
+  assert.deepEqual(sent, ["a", "b"]);
+  assert.equal(await a, await b);
+  await other;
+  await readBookAiState("a");
+  assert.equal(sent.length, 3, "a later refresh asks again");
+});
+
+const fixtureSource = await bundle("harness/fixture-data.ts", { "^@tauri-apps/api/core$": "export const invoke = () => {};" });
+
+test("the harness is a settled install: opening it writes no one-time marker", async () => {
+  const module = { exports: {} as { SETTINGS: Record<string, string> } };
+  runInNewContext(fixtureSource, { module, exports: module.exports, console, window: {}, btoa, URLSearchParams, location: { search: "" } });
+  const { readingModeDefaultRows } = await import("../src/pages/reader/reading-mode-default.ts");
+  assert.equal(readingModeDefaultRows(module.exports.SETTINGS), null);
+});

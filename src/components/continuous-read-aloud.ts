@@ -66,7 +66,7 @@ export interface ContinuousReadPlayer {
   prefetch?(sentence: ContinuousReadSentence, rate: number): void;
   pause(): void;
   resume(): void;
-  stop(): void;
+  stop(reason?: "skip"): void;
 }
 
 export type ContinuousReadStatus = "idle" | "loading" | "playing" | "paused" | "finished" | "error";
@@ -465,7 +465,7 @@ export class ContinuousReadAloudController {
     if (!current) return this.start();
     const token = ++this.generation;
     this.pauseRequested = false;
-    this.player.stop();
+    this.player.stop("skip");
     // Pressing skip is a request for a sentence, not just for its audio: a
     // source that had stopped following the reader's page owes them this one.
     this.source.refocus?.();

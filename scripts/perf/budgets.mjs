@@ -31,10 +31,11 @@ const OPEN_BASE = 18;
 // each to "false"; keep the two lists in step) and, per command, the most one
 // open may issue with the feature on. Off, a feature issues none. The AI aids
 // each load the first chapter as section-aids.ts does: one cache read, one
-// fill, one fill of the next chapter.
+// fill, then one fill for each of the next two chapters (the 2-chapter
+// lookahead of #471).
 const OPEN_FEATURES = [
-  { feature: "pregloss", setting: "auto_analysis_enabled_pregloss", commands: { pregloss_visible: 1, pregloss_section: 2 } },
-  { feature: "sentence translations", setting: "auto_analysis_enabled_sentence_gloss", commands: { sentence_gloss_visible: 1, sentence_gloss_section: 2 } },
+  { feature: "pregloss", setting: "auto_analysis_enabled_pregloss", commands: { pregloss_visible: 1, pregloss_section: 3 } },
+  { feature: "sentence translations", setting: "auto_analysis_enabled_sentence_gloss", commands: { sentence_gloss_visible: 1, sentence_gloss_section: 3 } },
   { feature: "weave", setting: "auto_analysis_enabled_weave", commands: { weave_visible: 1, weave_section: 2 } },
   // Drawn from the vocabulary the base already reads: no command of its own.
   { feature: "saved-word glosses", setting: "passive_vocab_enabled", commands: {} },

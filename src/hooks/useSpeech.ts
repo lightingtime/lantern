@@ -1,3 +1,5 @@
+import { message } from "@tauri-apps/plugin-dialog";
+import i18n from "i18next";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import {
   fetchCustomAudio,
@@ -8,6 +10,7 @@ import {
   cancelSpeech,
   pauseSpeech,
   playerState,
+  playbackGeneration,
   resumeSpeech,
   speak as playerSpeak,
   subscribeToPlayer,
@@ -23,6 +26,7 @@ import {
 import {
   ensureSpeechSettings,
   speechSettings,
+  speechSettingsPending,
   subscribeToSpeechSettings,
   updateSpeechSettings,
 } from "../components/speech/settings-store";
@@ -78,6 +82,26 @@ function withDeadline<T>(pending: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+export function createMimoRun() {
+  let warned = false;
+  let limited = false;
+  let suspended = false;
+  return {
+    get suspended() { return suspended; },
+    success() { limited = false; },
+    fail(error: unknown) {
+      const code = String(error);
+      suspended = ["SPEECH_MIMO_AUTH", "SPEECH_MIMO_BALANCE", "SPEECH_MIMO_ACCESS", "SPEECH_CUSTOM_NOT_CONFIGURED"].includes(code)
+        || (limited && code === "SPEECH_MIMO_LIMIT");
+      limited = code === "SPEECH_MIMO_LIMIT";
+      if (warned) return;
+      warned = true;
+      const reason = i18n.t([`settings.speech.mimo.errors.${code}`, "settings.speech.mimo.errors.unavailable"]);
+      void message(i18n.t("settings.speech.mimo.fallback", { reason }), { kind: "warning" }).catch(() => {});
+    },
+  };
+}
+
 /**
  * Plays one chunk through the first source in `plan` that answers.
  *
@@ -95,9 +119,11 @@ async function playbackForChunk(
   text: string,
   plan: SpeechRoute[],
   settings: SpeechSettings,
+  mimoRun: ReturnType<typeof createMimoRun> | undefined,
   language?: string,
   rate = settings.rate,
 ): Promise<Playback> {
+  const generation = playbackGeneration();
   for (const [index, route] of plan.entries()) {
     if (route === "system") return systemPlayback(text, settings, language, rate);
     const isLast = index === plan.length - 1;
@@ -112,11 +138,23 @@ async function playbackForChunk(
           const { blob, timings } = await fetchEdgeAudio(text, settings.accent);
           return { kind: "audio", text, blob, timings, rate };
         }
-        case "custom":
-          return { kind: "audio", text, blob: await fetchCustomAudio(text, settings.accent), rate };
+        case "custom": {
+          if (mimoRun?.suspended) continue;
+          const blob = await fetchCustomAudio(text, settings.accent, mimoRun ? "mimo" : "openai");
+          if (!mimoRun) return { kind: "audio", text, blob, rate };
+          if (generation === playbackGeneration()) mimoRun.success();
+          return {
+            kind: "audio", text, blob, rate,
+            fallback: () => {
+              const voice = systemPlayback(text, settings, language, rate);
+              mimoRun.fail("SPEECH_MIMO_INVALID");
+              return voice;
+            },
+          };
+        }
       }
-    } catch {
-      // Try the next source in the plan.
+    } catch (error) {
+      if (generation === playbackGeneration()) mimoRun?.fail(error);
     }
   }
   return systemPlayback(text, settings, language, rate);
@@ -131,15 +169,21 @@ export function planSpeechPlayback(
   text: string,
   kind: SpeechKind,
   settings: SpeechSettings,
-  options: { language?: string; rate?: number } = {},
+  options: { language?: string; rate?: number; mimoRun?: ReturnType<typeof createMimoRun> } = {},
 ): PlaybackStep[] {
   const language = speechLanguage(options.language, text);
-  const plan = language === "en" ? planSources(kind, settings) : ["system" as const];
+  const plan = planSources(kind, settings, language);
+  const mimoRun = settings.protocol === "mimo" && plan.includes("custom")
+    ? options.mimoRun ?? createMimoRun() : undefined;
   // System voices read any length, so splitting would only insert pauses.
   const chunks = plan.every((route) => route === "system")
     ? [text]
     : chunkForSynthesis(text, MAX_SYNTHESIS_CHARS);
-  return chunks.map((chunk) => () => playbackForChunk(chunk, plan, settings, language, options.rate));
+  return chunks.map((chunk) => {
+    const step: PlaybackStep = () => playbackForChunk(chunk, plan, settings, mimoRun, language, options.rate);
+    if (mimoRun) step.prefetch = false;
+    return step;
+  });
 }
 
 export interface UseSpeech {
@@ -197,7 +241,10 @@ export function useSpeech(): UseSpeech {
     if (!trimmed) return;
     void playerSpeak(
       ownerId,
-      async () => planSpeechPlayback(trimmed, kind, speechSettings()),
+      async () => {
+        await speechSettingsPending?.();
+        return planSpeechPlayback(trimmed, kind, speechSettings());
+      },
       { detached: playbackDetaches(kind) },
     );
   }, [ownerId]);

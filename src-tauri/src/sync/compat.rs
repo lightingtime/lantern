@@ -531,7 +531,7 @@ mod tests {
     fn every_unit_that_exists_today_asks_for_the_baseline_and_stops_older_readers() {
         let body = EventBody::BookDelete { id: "b1".into() };
         assert_eq!(
-            event_requirement(&body),
+            event_requirement_mode(&body, false),
             Requirement::stop_below(EVENT_BASELINE)
         );
         assert_eq!(decide_event(event_requirement(&body)), Decision::Apply);

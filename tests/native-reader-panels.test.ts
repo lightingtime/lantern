@@ -271,6 +271,33 @@ describe("native-reader-panels Swift, Rust, and Reader wiring invariants", () =>
     assert.match(swift, /try plugin\.trigger\(\s*"readerAiHeaderAction"/);
   });
 
+  it("gives every native reader sheet the look of the book's paper, whatever the phone's own appearance", () => {
+    const sources = "src-tauri/plugins/tauri-plugin-lantern-ios/ios/Sources";
+    const panels = read(`${sources}/NativeReaderPanelsModule.swift`);
+    const sheets = [panels, read(`${sources}/NativeReaderSearchModule.swift`)]
+      .flatMap((swift) => [...swift.matchAll(/final class (\w+SheetVC):\s*(\w+)([\s\S]*?)\n}\n/g)]);
+    assert.deepEqual(
+      sheets.map(([, name]) => name),
+      ["NativeReaderTocSheetVC", "NativeReaderTypographySheetVC", "NativeReaderSearchSheetVC"],
+    );
+    for (const [, name, base, body] of sheets) {
+      assert.equal(base, "ReaderSheetViewController", name);
+      assert.match(body, /applySheetBackdrop\(in: self[^\n]*\n\s*applySheetContainerStyle\(\)/, name);
+      assert.doesNotMatch(body, /var themeScheme|view\.backgroundColor =/, name);
+    }
+    const base = panels.match(/class ReaderSheetViewController: UIViewController \{[\s\S]*?\n}\n/)?.[0] ?? "";
+    assert.match(base, /viewWillAppear[\s\S]*applySheetContainerStyle\(\)[\s\S]*viewDidAppear[\s\S]*applySheetContainerStyle\(\)/);
+    assert.match(base, /containerView\?\.overrideUserInterfaceStyle = uiStyle/);
+    assert.match(base, /presentedView\?\.overrideUserInterfaceStyle = uiStyle/);
+    assert.match(panels, /vc\.view\.backgroundColor = \(scheme == "dark"\) \? surfaceColor\.withAlphaComponent\(0\.84\) : \.clear/);
+  });
+
+  it("moves the AI header when the sheet resizes without a touch", () => {
+    const aiPanelTsx = read("src/components/AiPanel.tsx");
+    assert.match(aiPanelTsx, /ro\?\.observe\(slot\);/);
+    assert.match(aiPanelTsx, /if \(slot\.parentElement\) ro\?\.observe\(slot\.parentElement\);/);
+  });
+
   it("registers panel commands across Rust plugin, permissions, Reader.tsx, and AiPanel.tsx", () => {
     const buildRs = read("src-tauri/plugins/tauri-plugin-lantern-ios/build.rs");
     const perms = read("src-tauri/plugins/tauri-plugin-lantern-ios/permissions/default.toml");

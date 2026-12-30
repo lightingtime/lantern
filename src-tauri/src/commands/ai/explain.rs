@@ -3,6 +3,9 @@
 use tauri::{AppHandle, State};
 
 use super::context::learner::LearnerSettings;
+use super::learning_card::{
+    append_reading_assist_rule, validate_reading_assist_replacements, ReadingAssistReplacements,
+};
 use super::prompt::{book_reference_block, sentences_explanation_strategy};
 use super::stream::{ensure_stream_credentials_ready, spawn_routed_stream};
 use super::ChatMessage;
@@ -31,6 +34,7 @@ pub(super) struct ExplainInput<'a> {
     pub book_title: Option<&'a str>,
     pub book_author: Option<&'a str>,
     pub chapter: Option<&'a str>,
+    pub weave_replacements: Option<&'a ReadingAssistReplacements>,
 }
 
 /// The messages `ai_explain` sends. Reads the reader's settings and profile;
@@ -59,6 +63,11 @@ pub(super) fn assemble_explain(db: &Db, input: &ExplainInput<'_>) -> Vec<ChatMes
         // The block opens with its own blank line.
         system_prompt.push_str(&profile);
     }
+    if let Some(replacements) =
+        append_reading_assist_rule(&mut system_prompt, input.weave_replacements)
+    {
+        replacements.append_reference(&mut user_content);
+    }
     vec![
         ChatMessage {
             role: "system".to_string(),
@@ -79,6 +88,7 @@ pub async fn ai_explain(
     book_title: Option<String>,
     book_author: Option<String>,
     chapter: Option<String>,
+    weave_replacements: Option<ReadingAssistReplacements>,
     request_id: String,
     // `true` only when the user asked again after a failure, so the router may
     // look past a cooldown it recorded itself.
@@ -87,6 +97,9 @@ pub async fn ai_explain(
     db: State<'_, Db>,
     secrets: State<'_, Secrets>,
 ) -> AppResult<()> {
+    if let Some(replacements) = weave_replacements.as_ref() {
+        validate_reading_assist_replacements(replacements)?;
+    }
     let messages = assemble_explain(
         &db,
         &ExplainInput {
@@ -95,6 +108,7 @@ pub async fn ai_explain(
             book_title: book_title.as_deref(),
             book_author: book_author.as_deref(),
             chapter: chapter.as_deref(),
+            weave_replacements: weave_replacements.as_ref(),
         },
     );
 
@@ -212,6 +226,7 @@ mod tests {
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
+                weave_replacements: None,
             },
         );
         let system = &messages[0].content;
@@ -241,8 +256,52 @@ mod tests {
                 book_title: None,
                 book_author: None,
                 chapter: None,
+                weave_replacements: None,
             },
         );
         assert!(!messages[0].content.contains("Victorian"));
+    }
+
+    #[test]
+    fn explain_keeps_sentence_mapping_outside_the_selected_word() {
+        let (_dir, db) = library(&[]);
+        let input = ExplainInput {
+            passage: "period",
+            surrounding: None,
+            book_title: None,
+            book_author: None,
+            chapter: None,
+            weave_replacements: None,
+        };
+        let plain = assemble_explain(&db, &input);
+        assert_eq!(plain[1].content, r#"Passage: "period""#);
+        let data = ReadingAssistReplacements {
+            pairs: vec![super::super::learning_card::LearningCardReplacement {
+                english: "Each period lasts 10,800 years.".into(),
+                original: "每會該一萬八百歲。".into(),
+                kind: "sentence".into(),
+                selected: Some("period".into()),
+            }],
+            order: vec![[0, 1]],
+            omitted_occurrence_count: 0,
+        };
+        let mapped = assemble_explain(
+            &db,
+            &ExplainInput {
+                weave_replacements: Some(&data),
+                ..input
+            },
+        );
+        let rule = super::super::learning_card::READING_ASSIST_SOURCE_RULE;
+        let schema = super::super::learning_card::READING_ASSIST_FORMAT;
+        assert_eq!(
+            mapped[0].content,
+            format!("{}\n\n{rule}{schema}", plain[0].content)
+        );
+        assert!(mapped[1].content.starts_with(&plain[1].content));
+        assert!(mapped[1].content.contains("每會該一萬八百歲。"));
+        assert!(mapped[1]
+            .content
+            .contains("Each period lasts 10,800 years."));
     }
 }

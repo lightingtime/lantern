@@ -21,7 +21,7 @@ import {
   getResponsiveLearningCardWidth,
 } from "./config";
 import LearningCardActions from "./LearningCardActions";
-import LearningCardModules from "./LearningCardModules";
+import LearningCardModules, { type CardWriting } from "./LearningCardModules";
 import LearningCardNotes from "./LearningCardNotes";
 import PronounceButton from "../speech/PronounceButton";
 import { receiptParts, type LearningCardReceipt } from "./receipt";
@@ -43,6 +43,8 @@ interface LearningCardViewProps {
   availableWidth?: number;
   maxHeight?: string | number;
   loading?: boolean;
+  /** Which modules are still being written; the reader's card only. */
+  writing?: CardWriting;
   /** The model is reasoning and has not started its answer yet. */
   thinking?: boolean;
   /** What the model has thought so far, streamed as it arrives. */
@@ -129,6 +131,7 @@ export default function LearningCardView({
   availableWidth,
   maxHeight = "75dvh",
   loading = false,
+  writing,
   thinking = false,
   reasoning = "",
   error = null,
@@ -212,8 +215,9 @@ export default function LearningCardView({
       role={presentationMode ? "region" : "dialog"}
       aria-modal={presentationMode ? undefined : true}
       aria-labelledby={titleId}
-      className={`flex min-h-0 max-w-full flex-col overflow-hidden bg-bg-surface ${
-        sheetPresentation ? "w-full" : "rounded-[var(--radius-card)] border border-border/80 shadow-context"
+      className={`flex min-h-0 max-w-full flex-col overflow-hidden ${
+        // A sheet brings its own paper; a fill here would show as a second colour on it.
+        sheetPresentation ? "w-full" : "rounded-[var(--radius-card)] border border-border/80 bg-bg-surface shadow-context"
       }`}
       style={sheetPresentation ? { maxHeight } : { width: `${width}px`, maxHeight }}
     >
@@ -265,7 +269,7 @@ export default function LearningCardView({
       {receiptLine && (
         <p
           aria-label={t("learningCard.receipt.label")}
-          className="flex shrink-0 items-start gap-1.5 border-b border-border/60 bg-bg-surface px-4 py-1.5 text-caption leading-4 text-text-muted"
+          className="flex shrink-0 items-start gap-1.5 border-b border-border/60 px-4 py-1.5 text-caption leading-4 text-text-muted"
         >
           <span aria-hidden="true" className="mt-[5px] size-1.5 shrink-0 rounded-full bg-accent" />
           <span className="min-w-0 break-words">{receiptLine}</span>
@@ -273,7 +277,7 @@ export default function LearningCardView({
       )}
 
       {routeSwitch && !loading && (
-        <div className="shrink-0 border-b border-border/60 bg-bg-surface px-4 py-1.5">
+        <div className="shrink-0 border-b border-border/60 px-4 py-1.5">
           <AiSwitchNote
             change={routeSwitch}
             beforeOpenSettings={onClose}
@@ -366,6 +370,7 @@ export default function LearningCardView({
                 {reasoningOpen && (
                   <div
                     ref={reasoningRef}
+                    data-ai-surface="lookup_card"
                     aria-busy={thinking}
                     className="mt-1.5 max-h-28 overflow-y-auto whitespace-pre-wrap text-caption leading-[17px] text-text-muted"
                   >
@@ -380,14 +385,18 @@ export default function LearningCardView({
                 )}
               </div>
             )}
-            <LearningCardModules
-              card={card}
-              kind={result.kind}
-              content={result.modules}
-              loading={loading}
-              highlightedModuleId={highlightedModuleId}
-              animateChanges={animateModuleChanges}
-            />
+            <div data-ai-surface="lookup_card">
+              <LearningCardModules
+                card={card}
+                kind={result.kind}
+                content={result.modules}
+                loading={loading}
+                writing={writing}
+                name={result.sourceText}
+                highlightedModuleId={highlightedModuleId}
+                animateChanges={animateModuleChanges}
+              />
+            </div>
             {/* Preserve readable modules while reporting the specific failure below them. */}
             {partial && (
               <div

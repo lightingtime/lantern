@@ -37,8 +37,19 @@ use crate::LocalDir;
 
 /// The key our entry lives under in every client's config file. Both
 /// supported clients happen to key servers by a bare name, so one
-/// constant covers both.
-const SERVER_KEY: &str = "lantern";
+/// name covers both. A test build that is an app of its own has its own
+/// entry, so turning it on or off leaves the released app's alone.
+fn server_key() -> &'static str {
+    server_key_for(crate::platform::paths::is_separate_app())
+}
+
+fn server_key_for(separate_app: bool) -> &'static str {
+    if separate_app {
+        "lantern-test"
+    } else {
+        "lantern"
+    }
+}
 
 /// Snapshot returned to the settings UI. `binary_path` is the absolute
 /// path of *this* Lantern binary — `current_exe()` at runtime — so the
@@ -102,7 +113,7 @@ pub(crate) fn claude_code_is_enabled_at(path: &Path) -> AppResult<bool> {
         .map_err(|e| AppError::Other(format!("parse {}: {e}", path.display())))?;
     Ok(val
         .get("mcpServers")
-        .and_then(|m| m.get(SERVER_KEY))
+        .and_then(|m| m.get(server_key()))
         .is_some())
 }
 
@@ -142,11 +153,11 @@ pub(crate) fn claude_code_write_at(path: &Path, enabled: bool, binary_path: &str
 
     if enabled {
         servers.insert(
-            SERVER_KEY.to_string(),
+            server_key().to_string(),
             json!({ "command": binary_path, "args": ["mcp"] }),
         );
     } else {
-        servers.remove(SERVER_KEY);
+        servers.remove(server_key());
     }
 
     let mut out = serde_json::to_string_pretty(&val)
@@ -175,7 +186,7 @@ pub(crate) fn codex_is_enabled_at(path: &Path) -> AppResult<bool> {
     Ok(doc
         .get("mcp_servers")
         .and_then(|v| v.as_table_like())
-        .and_then(|t| t.get(SERVER_KEY))
+        .and_then(|t| t.get(server_key()))
         .is_some())
 }
 
@@ -208,12 +219,12 @@ pub(crate) fn codex_write_at(path: &Path, enabled: bool, binary_path: &str) -> A
         let mut args = toml_edit::Array::new();
         args.push("mcp");
         entry["args"] = toml_edit::value(args);
-        servers.insert(SERVER_KEY, toml_edit::Item::Table(entry));
+        servers.insert(server_key(), toml_edit::Item::Table(entry));
     } else if let Some(servers) = doc
         .get_mut("mcp_servers")
         .and_then(|v| v.as_table_like_mut())
     {
-        servers.remove(SERVER_KEY);
+        servers.remove(server_key());
         // Leave an empty `[mcp_servers]` table behind rather than
         // deleting it — preserves the user's section ordering if they
         // re-enable later.
@@ -284,15 +295,14 @@ pub(crate) fn mcp_set_write_access_inner(enabled: bool, db: &Db) -> AppResult<()
     Ok(())
 }
 
+fn config_snippet(key: &str, bin: &str) -> serde_json::Value {
+    json!({ "mcpServers": { key: { "command": bin, "args": ["mcp"] } } })
+}
+
 #[tauri::command]
 pub fn mcp_config_snippet() -> AppResult<String> {
     let bin = current_binary_path()?.to_string_lossy().into_owned();
-    let snippet = json!({
-        "mcpServers": {
-            "lantern": { "command": bin, "args": ["mcp"] }
-        }
-    });
-    serde_json::to_string_pretty(&snippet)
+    serde_json::to_string_pretty(&config_snippet(server_key(), &bin))
         .map_err(|e| AppError::Other(format!("serialize snippet: {e}")))
 }
 
@@ -327,6 +337,16 @@ mod tests {
     use tempfile::TempDir;
 
     // --- Claude Code -----------------------------------------------
+
+    /// Pasted beside the released app's entry, a test build's must not replace it.
+    #[test]
+    fn a_test_build_names_its_own_entry() {
+        assert_eq!(server_key(), "lantern");
+        let snippet = config_snippet(server_key_for(true), "/bin/x");
+        assert!(snippet["mcpServers"].get("lantern").is_none());
+        assert_eq!(snippet["mcpServers"]["lantern-test"]["command"], "/bin/x");
+        assert!(config_snippet(server_key(), "/bin/x")["mcpServers"]["lantern"].is_object());
+    }
 
     #[test]
     fn claude_code_status_false_when_file_missing() {

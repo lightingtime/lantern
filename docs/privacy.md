@@ -4,13 +4,13 @@
 
 ## 中文
 
-最后更新：2026 年 12 月 10 日。适用于 Lantern 的 Mac、Windows、iPhone 和安卓版本。
+最后更新：2026 年 12 月 28 日。适用于 Lantern 的 Mac、Windows、iPhone 和安卓版本。
 
 ### 简单说
 
 - Lantern 没有自己的服务器，不收集使用数据，没有广告、统计或跟踪代码。
 - 你的书、笔记和学习记录存在你的设备上；打开同步后，存进你自己的 iCloud 或网盘。
-- 只有用到下面这些功能时，相关内容才会离开设备：查词（有道）、朗读（有道、微软）、AI（你自己接入的服务）、同步（你的 iCloud 或网盘）、检查更新和下载（GitHub）。每一项都写了怎么关。
+- 只有用到下面这些功能时，相关内容才会离开设备：查词（有道）、朗读（有道、微软或你选择的服务）、AI（你自己接入的服务）、同步（你的 iCloud 或网盘）、检查更新和下载（GitHub）。每一项都写了怎么关。
 - 联网时，对方都会看到你的网络地址（IP），这是联网本身决定的。
 
 ### 存在设备上的
@@ -31,6 +31,7 @@ API 密钥和登录令牌单独存在本机的另一个文件里，不和书库�
 「发音来源」默认是「自动」：单词和词组先用有道词典的真人录音（把这个词发给有道），有道没有录音时，用微软 Edge 的神经语音；整句整段用 Edge 语音（把要读的文字发给微软）。Edge 语音不是微软正式开放的接口。都失败时，用本机的系统语音。
 
 - 选「自定义 TTS 服务」，要读的文字发给你填的那个服务。
+- 小米 MiMo 默认关闭。你同意并选择后，朗读的文字和可选风格指令会直接发给小米。连续朗读可能逐句发送整章。MiMo 密钥和同意记录不同步，也不进入书库备份。书库备份会包含协议、音色和风格。音频只在内存中播放，重播可能再次计费。
 - 选「系统语音」，完全在本机，什么都不发。
 - 在「设置 › AI › 语音」的「发音来源」里改。
 
@@ -48,8 +49,8 @@ Lantern 自己不提供 AI。你在「设置 › AI」里接入的服务（例�
 
 - 打开一章时，这一章的文字，用来做难词预注、难句译文、中文书换英文词。在「设置 › 阅读 › 阅读辅助」关。
 - 为讨论做的准备：「正文代词定位」「人名别名定位」和书的概览，会发书的段落。前两项在「设置 › 高级 › 自动分析」关；书的概览在「设置 › AI › 对话模型」的「自动写书的概览」关。
-- 学习方面的整理：「用户画像更新」和「追问倾向梳理」会发你查过的词、问过的问题和相关句子；「整本书回顾」只发阅读时长、进度这类统计，不发书的内容、划线和批注；「单词回顾整理」默认关着，打开后只发词和它们的出处。都在「设置 › 高级 › 自动分析」关。
-- 在「设置 › 高级 › 搜索模型」里接了服务的话，书分段后的文字会发给它，用来在讨论时找相关段落。
+- 学习方面的整理：「用户画像更新」和「追问倾向梳理」会发你查过的词、问过的问题和相关句子；「整本书回顾」只发阅读时长、进度这类统计，不发书的内容、划线和批注。都在「设置 › 高级 › 自动分析」关。
+- 打开「设置 › 高级 › 问整本书」里的开关后，最近读的那本书会马上开始准备，之后你打开哪本就准备哪本：书分段后的文字会发给你接的 AI 服务，或你另设的搜索模型，用来在讨论时找相关段落。在同一处关。开关关着时，整理书和建立索引仍会发。
 - 每天一次（测试连接通过后也会），问服务现在有哪些模型，不带任何内容，用来在你用的模型下线前提醒你。停用这个服务就不再问。
 
 用 OpenAI 账户登录（OAuth）时，登录在 OpenAI 的网页上完成，Lantern 只保存它给的登录令牌。
@@ -61,7 +62,9 @@ Lantern 自己不提供 AI。你在「设置 › AI」里接入的服务（例�
 - iCloud（Mac、iPhone）：存在你 iCloud 云盘里的 Lantern 文件夹，由 Apple 按你的 Apple 账户保管。
 - 网盘（Mac、Windows、iPhone、安卓）：任何支持 WebDAV 的网盘，例如坚果云，存在你网盘账户的 Lantern 文件夹里。网盘的账号和密码只存在这台设备上。
 
-同步的内容：书和封面、阅读进度、划线和批注、书签、生词本和复习记录、正文里「查过」的标记、讨论、书的概览和译文、书架分组、你添加的字体，以及一部分设置。查词历史本身、检索用的索引和日志只留在本机。
+同步的内容：书和封面、阅读进度、划线和批注、书签、生词本和复习记录、正文里「查过」的标记、讨论、书的概览和章节摘要、难词预注和难句译文（只在 4.4.1 之后的版本）、书架分组、你添加的字体，以及一部分设置。查词历史本身、检索用的索引和日志只留在本机。
+
+从 4.4.1 之后的版本起，难词预注和难句译文也会同步。它们是 AI 给一章准备好的结果，同步后你的其他设备不用再问一次 AI。文件里有书里的原词和原句、它们的释义和译文、难度和类型标记、在书中的位置和生成时间。从文件里还看得出你选的释义语言；英语水平设在 B1 以下时，也看得出具体水平。文件名里有书的编号和一个随机的设备编号。文件里没有 AI 服务的名字、密钥或账户。MOBI、AZW3 书的这些结果和「中文书换英文词」的结果不同步。
 
 Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网盘的运营方能看到你网盘里的文件。密钥是例外，见下一节。
 
@@ -69,16 +72,16 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 
 ### AI 服务和密钥的同步
 
-默认开着：你的 AI 服务设置连同 API 密钥，在你自己的设备之间端到端加密同步，只有你的设备能解开。自定义朗读服务和搜索模型的设置和密钥也一样。
+默认开着：你的 AI 服务设置连同 API 密钥，在你自己的设备之间端到端加密同步，只有你的设备能解开。兼容 OpenAI 的自定义朗读服务和搜索模型的设置和密钥也一样。
 
 - 苹果设备之间经过 iCloud 钥匙串，由 Apple 加密和传送，要打开 iCloud 钥匙串。
 - Windows、安卓，以及同时打开了网盘同步的苹果设备之间经过你的网盘：上传前，先用只存在你设备上的同步密钥加密（AES-256-GCM）。这把同步密钥从不上传，靠你自己抄写配对码带到另一台设备；网盘里只有加密后的数据。
 - OpenAI 账户的登录令牌从不同步。
-- 关掉：「设置 › AI › 对话模型」里的「在我的设备间同步 AI 服务」。
+- 关掉：「设置 › 书库与同步」里的「AI 服务也一起同步」。
 
 ### 检查更新和下载
 
-- Mac 和 Windows 版启动时会去 GitHub 看有没有新版本，只取一个说明最新版本的小文件，不带你的书和学习数据；你点了更新，安装包才从 GitHub 下载。安卓版同样会检查，有新版本时给出下载链接。在「设置 › 通用」关掉「自动检查更新」。iPhone 版通过 TestFlight 或 App Store 更新，Lantern 自己不检查。
+- Mac 和 Windows 版启动时、以及一直开着时大约每天一次，会去 GitHub 看有没有新版本，只取一个说明最新版本的小文件，不带你的书和学习数据；你点了更新，安装包才从 GitHub 下载。安卓版同样会检查，有新版本时给出下载链接。在「设置 › 通用」关掉「自动检查更新」。iPhone 版通过 TestFlight 或 App Store 更新，Lantern 自己不检查。
 - 离线词典和扫描件 OCR 的组件，都是你点了下载才从 GitHub 下载。
 
 ### 其他
@@ -89,7 +92,7 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 
 ### 删除数据
 
-- 书、划线、批注、书签、生词和讨论都能在应用里删掉。打开同步时，删除也会同步到你的其他设备。
+- 书、划线、批注、书签、生词和讨论都能在应用里删掉。打开同步时，删除也会同步到你的其他设备。删掉一本书，它在 iCloud 或网盘里的难词预注和难句译文文件也会删掉，最晚可能要 30 天，而且要有一台装了 4.4.1 之后版本的设备开着 Lantern 和同步，并连得上那个 iCloud 或网盘；没有这样的设备，文件会留在那里，要你自己删。如果 Lantern 提示网盘上有文件等你确认才删除，这些文件也要等你确认后才删。
 - 「设置 › 通用」里的「重置全部数据」会删掉这台设备上的书、笔记、生词、讨论、设置和密钥。iCloud 和网盘里的文件不受影响，不要了请自己删掉。
 
 ### 联系
@@ -100,13 +103,13 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 
 ## English
 
-Last updated: December 10, 2026. Covers Lantern on Mac, Windows, iPhone and Android.
+Last updated: December 28, 2026. Covers Lantern on Mac, Windows, iPhone and Android.
 
 ### In short
 
 - Lantern has no servers of its own. It collects no usage data and has no ads, analytics or tracking code.
 - Your books, notes and learning records stay on your devices. With sync on, they go to your own iCloud or cloud drive.
-- Something leaves your device only when you use one of the features below: lookup (Youdao), read-aloud (Youdao, Microsoft), AI (a service you connect yourself), sync (your iCloud or cloud drive), and update checks and downloads (GitHub). Each section says how to turn it off.
+- Something leaves your device only when you use one of the features below: lookup (Youdao), read-aloud (Youdao, Microsoft or your chosen service), AI (a service you connect yourself), sync (your iCloud or cloud drive), and update checks and downloads (GitHub). Each section says how to turn it off.
 - Any service you connect to sees your network (IP) address; that is how the internet works.
 
 ### What stays on your device
@@ -127,6 +130,7 @@ When you click or tap a word, Lantern sends that word or phrase (not the sentenc
 Voice source is Automatic by default: words and phrases first use Youdao's human recordings (the word is sent to Youdao), falling back to Microsoft Edge's neural voices when Youdao has none; sentences and passages use Edge voices (the text being read is sent to Microsoft). The Edge voice service is not an official public Microsoft API. If both fail, your system's own voices are used.
 
 - With a custom TTS service, the text is sent to the service you entered.
+- Xiaomi MiMo is off by default. Once you agree and select it, Lantern sends the text and optional style instructions directly to Xiaomi. Continuous reading can send an entire chapter sentence by sentence. The MiMo key and consent never sync or enter library backups. Library backups include the protocol, voice and style. Audio stays in memory for playback, so replay may incur another charge.
 - With system voices, everything stays on the device.
 - Change it under Voice source in Settings › AI › Speech.
 
@@ -144,8 +148,8 @@ In the background (on by default once a service is connected):
 
 - When you open a chapter, its text, for difficult-word glosses, sentence translations and English words woven into Chinese books. Turn these off in Settings › Reading › Reading aids.
 - Preparing a book for discussion — Passage locators, Person aliases and the book overview — sends passages of the book. Turn off the first two in Settings › Advanced › Automatic analysis, and the overview with Prepare book overview automatically in Settings › AI › Chat models.
-- Learning upkeep: User profile updates and Follow-up question patterns send the words you looked up, the questions you asked and the sentences they were about; Whole-book review sends only figures such as reading time and progress, never the book's text, your highlights or notes; Vocabulary review groups is off by default and, when on, sends only words and where they came from. Turn any of them off in Settings › Advanced › Automatic analysis.
-- If you connect a service in Settings › Advanced › Search Model, the book's text, cut into passages, is sent to it so discussions can find the relevant passages.
+- Learning upkeep: User profile updates and Follow-up question patterns send the words you looked up, the questions you asked and the sentences they were about; Whole-book review sends only figures such as reading time and progress, never the book's text, your highlights or notes. Turn any of them off in Settings › Advanced › Automatic analysis.
+- With the switch in Settings › Advanced › Ask the whole book on, the text of the book you read last, and then of each book you open, is cut into passages and sent to your AI service, or to the search model you set up, so discussions can find the relevant passages. Turn it off in the same place. Getting a book ready and building an index still send it while the switch is off.
 - Once a day (and after a connection test passes), a request for the list of models the service offers, carrying no content, so you hear before the model you use is retired. Turn the service off and it is no longer asked.
 
 When you sign in with an OpenAI account (OAuth), the sign-in happens on OpenAI's own page; Lantern keeps only the token it receives.
@@ -157,7 +161,9 @@ Library sync is off by default; turn it on in Settings › Library & Sync. Lante
 - iCloud (Mac, iPhone): a Lantern folder in your iCloud Drive, kept by Apple under your Apple Account.
 - Cloud drive (Mac, Windows, iPhone, Android): any WebDAV drive, such as Nutstore (坚果云), in a Lantern folder in your account. The drive's user name and password are stored on this device only.
 
-What syncs: books and covers, reading progress, highlights and notes, bookmarks, your vocabulary and review history, the "looked up" marks in the text, discussions, book overviews and translations, shelves, fonts you added, and some settings. Lookup history itself, search indexes and logs stay on the device.
+What syncs: books and covers, reading progress, highlights and notes, bookmarks, your vocabulary and review history, the "looked up" marks in the text, discussions, book overviews and chapter summaries, difficult-word glosses and sentence translations (only in versions after 4.4.1), shelves, fonts you added, and some settings. Lookup history itself, search indexes and logs stay on the device.
+
+In versions after 4.4.1, difficult-word glosses and sentence translations sync too. They are what the AI prepared for a chapter; with them synced, your other devices need not ask the AI again. The files hold the words and sentences from the book, their meanings and translations, difficulty and type labels, where they are in the book and when they were made. They also show the language you chose for explanations and, if your English level is set below B1, that level. A file's name holds the book's id and a random device id. The AI service's name, key or account is not in them. These results are not synced for MOBI and AZW3 books, and neither are the English words woven into Chinese books.
 
 Lantern does not add its own encryption to library files: files in iCloud are kept by Apple, and whoever runs your cloud drive can see the files in it. Keys are the exception; see the next section.
 
@@ -165,16 +171,16 @@ When you turn sync off, Lantern first copies your books back to this device. The
 
 ### Syncing AI services and keys
 
-On by default: your AI service settings, with their API keys, sync end to end encrypted between your own devices, and only your devices can open them. The custom read-aloud service and the search model, with their keys, sync the same way.
+On by default: your AI service settings, with their API keys, sync end to end encrypted between your own devices, and only your devices can open them. The OpenAI-compatible read-aloud service and the search model, with their keys, sync the same way.
 
 - Between Apple devices through iCloud Keychain, which Apple encrypts and carries; iCloud Keychain must be on.
 - Between Windows, Android, and Apple devices that also use cloud drive sync, through your cloud drive: everything is encrypted before upload (AES-256-GCM) with a sync key that exists only on your devices. That key is never uploaded; you carry it to another device yourself as a pairing code. The drive holds only encrypted data.
 - OpenAI sign-in tokens never sync.
-- To turn it off: Sync AI services across my devices, in Settings › AI › Chat models.
+- To turn it off: Sync AI services too, in Settings › Library & Sync.
 
 ### Update checks and downloads
 
-- On Mac and Windows, Lantern checks GitHub for a new version at startup, fetching one small file that names the latest version and sending none of your books or learning data; an update downloads from GitHub only when you choose to install it. The Android version checks the same way and offers a download link. Turn off Check for updates automatically in Settings › General. The iPhone version updates through TestFlight or the App Store; Lantern itself does not check.
+- On Mac and Windows, Lantern checks GitHub for a new version at startup and about once a day while it stays open, fetching one small file that names the latest version and sending none of your books or learning data; an update downloads from GitHub only when you choose to install it. The Android version checks the same way and offers a download link. Turn off Check for updates automatically in Settings › General. The iPhone version updates through TestFlight or the App Store; Lantern itself does not check.
 - The offline dictionary and the scanned-PDF OCR component download from GitHub only when you choose to download them.
 
 ### Other
@@ -185,7 +191,7 @@ On by default: your AI service settings, with their API keys, sync end to end en
 
 ### Deleting your data
 
-- Books, highlights, notes, bookmarks, saved words and discussions can each be deleted in the app. With sync on, deletions reach your other devices too.
+- Books, highlights, notes, bookmarks, saved words and discussions can each be deleted in the app. With sync on, deletions reach your other devices too. Deleting a book also deletes its gloss and sentence translation files from iCloud or your cloud drive. That can take up to 30 days, and needs one device on a version after 4.4.1 that runs Lantern with sync on and can reach that iCloud or drive; without one the files stay there until you delete them yourself. If Lantern says that files on the drive wait for you to confirm their deletion, these files wait for that too.
 - Reset all data, in Settings › General, deletes this device's books, notes, saved words, discussions, settings and keys. Files in iCloud or on your cloud drive are not touched; delete them there if you no longer want them.
 
 ### Contact

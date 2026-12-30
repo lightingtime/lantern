@@ -128,3 +128,55 @@ test("dialogs are mounted inside <Presence>, so they leave with the exit before 
     }
   }
 });
+
+test("a layer whose parent renders again stays under the menu opened over it", async () => {
+  // Hooks that behave as React's do across renders: an effect with unchanged
+  // deps is left alone. Both layers get a new `onEscape` every time.
+  const bundled = await build({
+    stdin: { contents: 'export { useKeyLayer } from "./src/components/use-key-layer.ts"; export { host } from "react";', resolveDir: process.cwd() },
+    bundle: true, write: false, format: "cjs", platform: "node",
+    plugins: [{
+      name: "hooks",
+      setup(builder) {
+        builder.onResolve({ filter: /^react$/ }, () => ({ path: "react", namespace: "mock" }));
+        builder.onLoad({ filter: /.*/, namespace: "mock" }, () => ({ contents: `
+          export const host = { slots: null, at: 0 };
+          const slot = () => host.slots[host.at++] ??= {};
+          export const useRef = (value) => slot().ref ??= { current: value };
+          export const useEffect = (run, deps) => {
+            const s = slot();
+            if (deps && s.deps && deps.every((d, i) => d === s.deps[i])) return;
+            s.cleanup?.(); s.deps = deps; s.cleanup = run();
+          };` }));
+      },
+    }],
+  });
+  const listeners = new Set<(event: unknown) => void>();
+  const module = { exports: {} as any };
+  runInNewContext(bundled.outputFiles[0].text, {
+    module, exports: module.exports,
+    document: { addEventListener: (_: string, fn: any) => listeners.add(fn), removeEventListener: (_: string, fn: any) => listeners.delete(fn) },
+  });
+  const { useKeyLayer, host } = module.exports;
+  const closed: string[] = [];
+  const surface = (name: string) => {
+    const slots: unknown[] = [];
+    return (open: boolean) => {
+      host.slots = slots;
+      host.at = 0;
+      useKeyLayer(open, { onEscape: () => closed.push(name) });
+    };
+  };
+  const menu = surface("menu");
+  const popover = surface("popover");
+  popover(true);
+  // One commit: the menu, earlier in the tree, opens and the popover re-renders.
+  menu(true);
+  popover(true);
+  const escape = () => { for (const fn of [...listeners]) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} }); };
+  escape();
+  assert.deepEqual(closed, ["menu"]);
+  menu(false);
+  escape();
+  assert.deepEqual(closed, ["menu", "popover"]);
+});

@@ -21,9 +21,9 @@ stayed broken in the others.
   carry the reader profile (`profile::injection_block`); `pregloss` and `sentence_gloss` key
   their local cache by variant so Chinese/English glosses and sub-B1 supersets stay cached apart.
 - `context/retrieval.rs` — shared reading-protection cutoff and excerpt retrieval used by
-  `chat.rs` and `xray.rs`.
+  `chat.rs` and `person_card.rs`.
 - Each entry keeps its own `assemble_<entry>` next to its command (`learning_card.rs`,
-  `explain.rs`, `custom_action.rs`, `translation.rs`, `xray.rs`); the command validates,
+  `explain.rs`, `custom_action.rs`, `translation.rs`, `person_card.rs`); the command validates,
   assembles and streams.
 - `context/eval.rs` — the AI eval's bridge (test-only): imports a scenario's fixture book into
   a fresh library and dispatches by `entry` across `chat` (`assemble_chat` with an offline

@@ -30,6 +30,7 @@ import {
   type ReaderTheme,
 } from "../../components/reader-settings";
 import { getReaderCjkFontOptions } from "../../components/reader-cjk-font-options";
+import { useCustomFonts } from "../../components/custom-fonts";
 import {
   AUTO_LINE_SPACING_THUMB,
   isAutoLineSpacing,
@@ -298,6 +299,7 @@ export const NativeReaderTypographyBridge = memo(function NativeReaderTypography
   onOpenPassiveVocabSettings,
 }: NativeReaderTypographyBridgeProps) {
   const { t } = useTranslation();
+  const customFonts = useCustomFonts(open && capabilities.supportsReflowSettings);
   const [onlyThisBook, setOnlyThisBook] = useState(false);
   const [scopeBusy, setScopeBusy] = useState(false);
   const [pendingUndo, setPendingUndo] = useState<PendingReaderSettingsUndo | null>(null);
@@ -639,12 +641,7 @@ export const NativeReaderTypographyBridge = memo(function NativeReaderTypography
         : [],
       cjkFontLabel: t("readerSettings.fontCjk"),
       cjkFont: settings.cjkFont,
-      cjkFontOptions: open
-        ? getReaderCjkFontOptions(t).map((opt) => ({
-          value: opt.value,
-          label: opt.label,
-        }))
-        : [],
+      cjkFontOptions: open ? getReaderCjkFontOptions(t, settings.cjkFont, customFonts) : [],
       layoutSectionLabel: t("readerSettings.layout"),
       lineSpacingLabel: t("readerSettings.lineSpacing"),
       lineSpacingAuto: isAutoLineSpacing(settings.lineSpacing),
@@ -716,6 +713,7 @@ export const NativeReaderTypographyBridge = memo(function NativeReaderTypography
   }, [
     bookId,
     capabilities,
+    customFonts,
     onClearLookupMarks,
     onOpenPassiveVocabSettings,
     onPromoteBookOverrides,

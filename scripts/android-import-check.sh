@@ -25,6 +25,9 @@ ACT=$PKG/.MainActivity
 PICKED=Pride_and_Prejudice.epub
 OPENED=The_Great_Gatsby.epub
 
+# home.importError in src/i18n (uiautomator may escape the apostrophe).
+IMPORT_ERROR="Couldn('|&apos;|&#39;|’)t add this book|这本书没能添进来"
+
 say() { echo "android-import: $*"; }
 dump() {
   rm -f "$OUT/ui.xml"
@@ -49,10 +52,16 @@ tap_label() {
 }
 # Wait for text matching $1 on the shelf; screenshot it as $2.png.
 wait_shelf() {
+  local told=""
   for i in $(seq 1 20); do
     sleep 3
     [ -n "$(adb shell -n pidof "$PKG" | tr -d '\r')" ] || { say "the app is not running"; return 1; }
     dump || continue
+    # The shelf shows why a book was not added for 10 seconds only.
+    if [ -z "$told" ] && grep -qE "text=\"($IMPORT_ERROR)\"" "$OUT/ui.xml"; then
+      told=1
+      say "the shelf reported an import error after $((i * 3)) s: $(grep -oE "text=\"[^\"]*(Couldn.{1,6}t read|无法读取|读不)[^\"]*\"" "$OUT/ui.xml" | head -1)"
+    fi
     if grep -qE "(text|content-desc)=\"[^\"]*($1)" "$OUT/ui.xml"; then
       sleep 2
       adb exec-out screencap -p >"$OUT/$2.png" </dev/null
@@ -126,20 +135,25 @@ say "2/2 open with: ACTION_VIEW on a content:// URI"
 # MediaStore's URI for the pushed file.
 id=$(adb shell -n content query --uri content://media/external/file --projection _id \
   --where "_display_name=\'$OPENED\'" </dev/null | grep -oE '_id=[0-9]+' | head -1 | cut -d= -f2)
-uris=()
-[ -n "$id" ] && uris+=("content://media/external/file/$id")
-uris+=("content://com.android.externalstorage.documents/document/primary%3ADownload%2F$OPENED")
+# Only MediaStore's address: a documents-provider one cannot be handed over from
+# here, because the shell may not grant it (am start throws SecurityException).
 opened=""
-for uri in "${uris[@]}"; do
+if [ -z "$id" ]; then
+  say "FAIL: MediaStore does not list $OPENED"
+else
+  uri="content://media/external/file/$id"
   say "am start VIEW $uri"
   # -p (not -n): the system resolves the intent through the manifest's
   # intent filters, as a file manager's "Open with" does.
   adb shell -n am start -W -a android.intent.action.VIEW -d "$uri" -t application/epub+zip \
-    --grant-read-uri-permission -p "$PKG" </dev/null 2>&1 | grep -E '^(Status|Error|Activity)' | tr -d '\r'
-  if wait_shelf "Great Gatsby" import-open; then opened=1; break; fi
-done
+    --grant-read-uri-permission -p "$PKG" </dev/null 2>&1 | grep -E '^(Status|Error|Activity)|Exception' | tr -d '\r'
+  wait_shelf "Great Gatsby" import-open && opened=1
+fi
 if [ -z "$opened" ]; then
   say "FAIL: the opened book did not import"
+  # Which step it stopped at: no "arrived" line means the request was lost
+  # before Lantern saw it; "could not read" means the file was refused.
+  adb logcat -d -s book-intake </dev/null | grep -F book-intake || say "no book-intake line: the request never reached the plugin"
   fail=1
 else
   # Opened, not only added: a book never read opens on its open card.

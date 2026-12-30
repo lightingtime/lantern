@@ -1,8 +1,9 @@
 import { useCallback, useContext, useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
 import { ChevronRight, Trash2 } from "../icons.ts";
 import { useTranslation } from "react-i18next";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import Dialog from "../ui/Dialog";
 import Button from "../ui/Button";
 import ComboField from "../ui/ComboField";
 import Input from "../ui/Input";
@@ -10,55 +11,48 @@ import Select from "../ui/Select";
 import Slider from "../ui/Slider";
 import Toggle from "../ui/Toggle";
 import Segmented from "../ui/Segmented";
+import SettingsLoadFailed from "./SettingsLoadFailed";
 import Row, { SettingsGroup, SettingsNotice, SettingsSubPageHeader } from "./SettingsRow";
 import { SettingsStackContext } from "./settings-stack";
 import { keepNamesWhole } from "./keep-names-whole";
 import { useKeyCommit } from "../../hooks/useKeyCommit";
 import { retirementDateLabel, speechModelNotice } from "../../utils/modelCheck";
 import {
+  changeMimoCredential,
   ensureSpeechSettings,
   speechSettings,
+  speechSettingsLoad,
   subscribeToSpeechSettings,
+  subscribeToSpeechSettingsLoad,
   updateSpeechSettings,
 } from "../speech/settings-store";
 import { accentAvailability, subscribeToVoices } from "../speech/system-voices";
 import {
+  MIMO_VOICES,
   SPEECH_ACCENT_SETTING_KEY,
   SPEECH_CUSTOM_BASE_URL_KEY,
   SPEECH_CUSTOM_CACHE_PASSAGES_KEY,
-  SPEECH_CUSTOM_MIMO_STYLE_KEY,
-  SPEECH_CUSTOM_MIMO_VOICE_KEY,
   SPEECH_CUSTOM_MODEL_KEY,
-  SPEECH_CUSTOM_PROTOCOL_KEY,
   SPEECH_CUSTOM_VOICE_UK_KEY,
   SPEECH_CUSTOM_SPEED_KEY,
   SPEECH_CUSTOM_SPEED_RANGE,
   SPEECH_CUSTOM_VOICE_US_KEY,
-  SPEECH_MIMO_CLONE_DEFAULTS,
-  SPEECH_MIMO_DEFAULT_VOICE,
-  SPEECH_MIMO_DEFAULTS,
-  SPEECH_MIMO_VOICES,
   SPEECH_RATE_PRESETS,
   SPEECH_RATE_RANGE,
   SPEECH_RATE_SETTING_KEY,
   SPEECH_SOURCE_SETTING_KEY,
   type SpeechAccent,
-  type SpeechCustomProtocol,
   type SpeechSourceId,
 } from "../speech/types";
 import { ROW_CONTROL_WIDTH, SETTINGS_ROW } from "./types";
 import Spinner from "../ui/Spinner";
 
+const MIMO_ENDPOINT = "https://api.xiaomimimo.com/v1/chat/completions";
+
 interface SpeechCacheStats {
   bytes: number;
   entries: number;
   limitBytes: number;
-}
-
-/** The reference clip the voice-cloning protocol speaks from, if imported. */
-interface CloneSampleInfo {
-  name: string;
-  bytes: number;
 }
 
 /** Voice names this endpoint reported when it rejected one, and when. */
@@ -105,7 +99,13 @@ export default function SpeechSettings({
   /** Reports the way out of 自定义 TTS, so Escape leaves it before the modal. */
   onSubPageChange?: (back: (() => void) | null) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const zh = i18n.language.startsWith("zh");
+  const links = [
+    ["privacy", "https://privacy.mi.com/XiaomiMiMoPlatform/zh_CN/"],
+    ["overseas", `https://privacy.mi.com/XiaomiMiMoPlatformos/${zh ? "zh_CN" : "en_GB"}/`],
+    ["pricing", `https://mimo.mi.com/docs/${zh ? "zh-CN" : "en-US"}/price/pay-as-you-go.md`],
+  ] as const;
   const stack = useContext(SettingsStackContext);
   const [localCustomOpen, setLocalCustomOpen] = useState(false);
   const customOpen = stack ? stack.subPageRoute?.kind === "speechCustom" : localCustomOpen;
@@ -121,8 +121,19 @@ export default function SpeechSettings({
     if (!stack || stack.isActive) onSubPageChange?.(null);
   }, [onSubPageChange, stack]);
   const [settings, setSettings] = useState(speechSettings);
+  const [load, setLoad] = useState(speechSettingsLoad);
+  const [retrying, setRetrying] = useState(false);
+  const retry = () => {
+    setRetrying(true);
+    void ensureSpeechSettings({ mimoState: true }).finally(() => setRetrying(false));
+  };
   const [rate, setRate] = useState(() => speechSettings().rate);
   const [custom, setCustom] = useState(() => speechSettings().custom);
+  const isMimo = settings.protocol === "mimo";
+  const [confirmMimo, setConfirmMimo] = useState(false);
+  const [mimoDraft, setMimoDraft] = useState("");
+  const mimoConfigured = settings.mimo?.configured === true;
+  const [savingMimo, setSavingMimo] = useState(false);
   const [keyDraft, setKeyDraft] = useState("");
   const [keyConfigured, setKeyConfigured] = useState(false);
   const [voicesRevision, setVoicesRevision] = useState(0);
@@ -133,10 +144,11 @@ export default function SpeechSettings({
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const [voiceHints, setVoiceHints] = useState<SpeechVoiceHints>(NO_VOICE_HINTS);
-  const [cloneSample, setCloneSample] = useState<CloneSampleInfo | null>(null);
+
+  useEffect(() => subscribeToSpeechSettingsLoad(setLoad), []);
 
   useEffect(() => {
-    ensureSpeechSettings();
+    ensureSpeechSettings({ mimoState: true });
     return subscribeToSpeechSettings((value) => {
       setSettings(value);
       setRate(value.rate);
@@ -175,17 +187,38 @@ export default function SpeechSettings({
     invoke<SpeechCacheStats>("speech_cache_stats")
       .then(setCache)
       .catch((error) => console.error("Failed to read speech cache stats:", error));
-  }, []);
+  }, [setCache]);
 
   useEffect(refreshCache, [refreshCache]);
 
   const persist = (values: Record<string, string>) => {
+    // Before stored values land a control only knows the default; saving it
+    // would overwrite what is stored.
+    if (speechSettingsLoad() !== "loaded") return;
     updateSpeechSettings(values)
       .then(() => showSavedToast())
       .catch((error) => {
         console.error("Failed to save speech settings:", error);
         showSavedToast(t("readerSettings.scope.actionFailed"));
       });
+  };
+
+  const saveMimoKey = async (value: string | null) => {
+    setSavingMimo(true);
+    try {
+      await changeMimoCredential(value);
+      if (value === null) {
+        setConfirmMimo(false);
+        persist({ tts_protocol: "mimo" });
+        return;
+      }
+      setMimoDraft("");
+      showSavedToast(t(value ? "settings.speech.custom.apiKeySaved" : "settings.speech.custom.apiKeyCleared"));
+    } catch {
+      showSavedToast(t("readerSettings.scope.actionFailed"));
+    } finally {
+      setSavingMimo(false);
+    }
   };
 
   const fetchModels = async () => {
@@ -227,41 +260,6 @@ export default function SpeechSettings({
     }
   };
 
-  const refreshCloneSample = useCallback(() => {
-    invoke<CloneSampleInfo | null>("speech_clone_sample")
-      .then(setCloneSample)
-      .catch((error) => console.error("Failed to read the clone sample:", error));
-  }, []);
-
-  useEffect(refreshCloneSample, [refreshCloneSample]);
-
-  const pickCloneSample = async () => {
-    try {
-      const picked = await open({
-        multiple: false,
-        filters: [
-          { name: t("settings.speech.custom.cloneSampleFilter"), extensions: ["wav", "mp3"] },
-        ],
-      });
-      if (!picked || Array.isArray(picked)) return;
-      await invoke("speech_import_clone_sample", { sourcePath: picked });
-      refreshCloneSample();
-      showSavedToast();
-    } catch (error) {
-      console.error("Failed to import the clone sample:", error);
-      showSavedToast(error instanceof Error ? error.message : String(error));
-    }
-  };
-
-  const clearCloneSample = async () => {
-    try {
-      await invoke("speech_clear_clone_sample");
-      refreshCloneSample();
-    } catch (error) {
-      console.error("Failed to clear the clone sample:", error);
-    }
-  };
-
   // Kept apart from the built-in names rather than merged: which voices this
   // endpoint actually reported is the useful half of the information.
   const voiceGroups = useMemo(
@@ -294,7 +292,9 @@ export default function SpeechSettings({
 
   // Set up enough to be called: an address is the one thing every endpoint
   // needs (a self-hosted one may take no key).
-  const customConfigured = settings.custom.baseUrl.trim().length > 0;
+  const customConfigured = isMimo
+    ? settings.mimo?.consent && mimoConfigured
+    : !settings.protocol && settings.custom.baseUrl.trim().length > 0;
   const customStatus = !customConfigured
     ? t("settings.speech.custom.statusNotSet")
     : settings.source === "custom"
@@ -304,8 +304,8 @@ export default function SpeechSettings({
   // From the saved address and model, not the drafts: it is about what
   // playback uses. The way out is the free sources (自动), since OpenAI has
   // nothing on /audio/speech after the date.
-  const customInUse = settings.source === "custom";
-  const speechNotice = speechModelNotice(settings.custom.baseUrl, settings.custom.model);
+  const customInUse = settings.source === "custom" && (!isMimo || customConfigured);
+  const speechNotice = settings.protocol ? null : speechModelNotice(settings.custom.baseUrl, settings.custom.model);
   const retirementNotice = speechNotice ? (
     <SettingsNotice
       tone={speechNotice.kind === "retired" ? "danger" : "warn"}
@@ -335,88 +335,26 @@ export default function SpeechSettings({
     if (event.key === "Enter") event.currentTarget.blur();
   };
 
+  // After a failed read every control would show only a default. The notice
+  // stays (busy) through a retry until a read lands.
+  if (load === "failed") {
+    return <SettingsLoadFailed busy={retrying} onRetry={retry} />;
+  }
+
   if (customOpen) {
-    return (
-      <div className="w-full">
-        <SettingsSubPageHeader
-          backLabel={t("settings.services.views.speech")}
-          title={t("settings.speech.custom.section")}
-          onBack={() => setCustomOpen(false)}
-        />
-        {/* Always reachable, never gated on the source being active: you have
-            to be able to set a provider up *before* switching to it. A model
-            on its way out says so instead. */}
-        {retirementNotice ?? (
-          <SettingsNotice tone={customInUse ? "ok" : "neutral"} className="mb-3">
-            {customInUse
-              ? t("settings.speech.custom.sectionActive")
-              : t("settings.speech.custom.sectionInactive")}
-          </SettingsNotice>
-        )}
+    const openaiFields = !settings.protocol && (
+      <>
         <SettingsGroup label={t("settings.speech.custom.groupService")}>
-          <Row
-            title={t("settings.speech.custom.protocol")}
-            hint={t(`settings.speech.custom.protocolHint.${custom.protocol}`)}
-            control={(
-              <Segmented
-                label={t("settings.speech.custom.protocol")}
-                value={custom.protocol}
-                onChange={(value) => {
-                  const protocol = value as SpeechCustomProtocol;
-                  if (protocol === custom.protocol) return;
-                  if (protocol === "openai") {
-                    setCustom((current) => ({ ...current, protocol }));
-                    persist({ [SPEECH_CUSTOM_PROTOCOL_KEY]: protocol });
-                    return;
-                  }
-                  // Both MiMo protocols bring their own endpoint shape; prefill
-                  // what they need so switching is one pasted key from working.
-                  const defaults =
-                    protocol === "mimo-clone" ? SPEECH_MIMO_CLONE_DEFAULTS : SPEECH_MIMO_DEFAULTS;
-                  const baseUrl = custom.baseUrl.trim() || defaults.baseUrl;
-                  const model = custom.model.trim() || defaults.model;
-                  const mimoVoice = custom.mimoVoice || SPEECH_MIMO_DEFAULT_VOICE;
-                  setCustom((current) => ({
-                    ...current,
-                    protocol,
-                    baseUrl,
-                    model,
-                    ...(protocol === "mimo" ? { mimoVoice } : {}),
-                  }));
-                  persist({
-                    [SPEECH_CUSTOM_PROTOCOL_KEY]: protocol,
-                    [SPEECH_CUSTOM_BASE_URL_KEY]: baseUrl,
-                    [SPEECH_CUSTOM_MODEL_KEY]: model,
-                    ...(protocol === "mimo" ? { [SPEECH_CUSTOM_MIMO_VOICE_KEY]: mimoVoice } : {}),
-                  });
-                }}
-                options={[
-                  { value: "openai", label: t("settings.speech.custom.protocolOption.openai") },
-                  { value: "mimo", label: t("settings.speech.custom.protocolOption.mimo") },
-                  {
-                    value: "mimo-clone",
-                    label: t("settings.speech.custom.protocolOption.mimoClone"),
-                  },
-                ]}
-              />
-            )}
-          />
           <Row
             stacked
             title={t("settings.speech.custom.baseUrl")}
-            hint={t("settings.speech.custom.baseUrlHint", {
-              endpoint: custom.protocol === "openai" ? "/audio/speech" : "/chat/completions",
-            })}
+            hint={t("settings.speech.custom.baseUrlHint")}
             control={(
               <Input
                 value={custom.baseUrl}
-                placeholder={
-                  custom.protocol === "mimo"
-                    ? SPEECH_MIMO_DEFAULTS.baseUrl
-                    : "https://api.example.com/v1"
-                }
+                placeholder="https://api.example.com/v1"
                 onChange={(event) => setCustom((current) => ({ ...current, baseUrl: event.target.value }))}
-                onBlur={() => persist({ [SPEECH_CUSTOM_BASE_URL_KEY]: custom.baseUrl.trim() })}
+                onBlur={() => { if (custom.baseUrl.trim() !== settings.custom.baseUrl) persist({ [SPEECH_CUSTOM_BASE_URL_KEY]: custom.baseUrl.trim() }); }}
                 onKeyDown={commitOnEnter}
               />
             )}
@@ -430,20 +368,13 @@ export default function SpeechSettings({
                 <ComboField
                   label={t("settings.speech.custom.model")}
                   value={custom.model}
-                  placeholder={
-                    custom.protocol === "openai"
-                      ? "tts-1"
-                      : custom.protocol === "mimo"
-                        ? SPEECH_MIMO_DEFAULTS.model
-                        : SPEECH_MIMO_CLONE_DEFAULTS.model
-                  }
                   groups={
                     models.length > 0
                       ? [{ label: t("settings.speech.custom.modelGroupFetched"), options: models }]
                       : []
                   }
                   onChange={(model) => setCustom((current) => ({ ...current, model }))}
-                  onCommit={(model) => persist({ [SPEECH_CUSTOM_MODEL_KEY]: model.trim() })}
+                  onCommit={(model) => { if (model.trim() !== settings.custom.model) persist({ [SPEECH_CUSTOM_MODEL_KEY]: model.trim() }); }}
                   onRefresh={() => void fetchModels()}
                   refreshing={loadingModels}
                   refreshLabel={t("settings.speech.custom.fetchModels")}
@@ -482,176 +413,210 @@ export default function SpeechSettings({
             )}
           />
         </SettingsGroup>
-        {custom.protocol === "mimo" ? (
-          <SettingsGroup label={t("settings.speech.custom.groupVoiceMimo")}>
-            <Row
-              title={t("settings.speech.custom.mimoVoice")}
-              hint={t("settings.speech.custom.mimoVoiceHint")}
-              control={(
-                <div className={ROW_CONTROL_WIDTH}>
-                  <ComboField
-                    label={t("settings.speech.custom.mimoVoice")}
-                    value={custom.mimoVoice}
-                    placeholder={SPEECH_MIMO_DEFAULT_VOICE}
-                    groups={[
-                      {
-                        label: t("settings.speech.custom.mimoVoiceGroup"),
-                        options: [...SPEECH_MIMO_VOICES],
-                      },
-                    ]}
-                    onChange={(value) => setCustom((current) => ({ ...current, mimoVoice: value }))}
-                    onCommit={(value) =>
-                      persist({
-                        [SPEECH_CUSTOM_MIMO_VOICE_KEY]: value.trim() || SPEECH_MIMO_DEFAULT_VOICE,
-                      })
-                    }
-                  />
-                </div>
-              )}
-            />
-            <Row
-              stacked
-              title={t("settings.speech.custom.mimoStyle")}
-              hint={t("settings.speech.custom.mimoStyleHint")}
-              control={(
+        <SettingsGroup
+          label={t("settings.speech.custom.groupVoice")}
+          footnote={voiceHints.options.length > 0 ? (
+            <>
+              {t("settings.speech.custom.voiceSource", {
+                count: voiceHints.options.length,
+                model: custom.model,
+                date: new Date(voiceHints.updated_at ?? 0).toLocaleDateString(),
+              })}
+              {" "}
+              <button type="button" className="tap-44 cursor-pointer hover:underline" onClick={() => void forgetVoiceOptions()}>
+                {t("settings.speech.custom.voiceForget")}
+              </button>
+            </>
+          ) : undefined}
+        >
+          <Row
+            title={t("settings.speech.custom.voiceUs")}
+            control={(
+              <div className={ROW_CONTROL_WIDTH}>
+                <ComboField
+                  label={t("settings.speech.custom.voiceUs")}
+                  value={custom.voiceUs}
+                  placeholder="nova"
+                  groups={voiceGroups}
+                  onChange={(value) => setCustom((current) => ({ ...current, voiceUs: value }))}
+                  onCommit={(value) => { if (value.trim() !== settings.custom.voiceUs) persist({ [SPEECH_CUSTOM_VOICE_US_KEY]: value.trim() }); }}
+                />
+              </div>
+            )}
+          />
+          <Row
+            title={t("settings.speech.custom.voiceUk")}
+            hint={t("settings.speech.custom.voiceUkHint")}
+            control={(
+              <div className={ROW_CONTROL_WIDTH}>
+                <ComboField
+                  label={t("settings.speech.custom.voiceUk")}
+                  value={custom.voiceUk}
+                  placeholder={custom.voiceUs || "alloy"}
+                  groups={voiceGroups}
+                  onChange={(value) => setCustom((current) => ({ ...current, voiceUk: value }))}
+                  onCommit={(value) => { if (value.trim() !== settings.custom.voiceUk) persist({ [SPEECH_CUSTOM_VOICE_UK_KEY]: value.trim() }); }}
+                />
+              </div>
+            )}
+          />
+          <Row
+            title={t("settings.speech.custom.speed")}
+            hint={t("settings.speech.custom.speedHint")}
+            control={(
+              <div className={ROW_CONTROL_WIDTH}>
                 <Input
-                  value={custom.mimoStyle}
-                  placeholder={t("settings.speech.custom.mimoStylePlaceholder")}
-                  onChange={(event) =>
-                    setCustom((current) => ({ ...current, mimoStyle: event.target.value }))
-                  }
-                  onBlur={() => persist({ [SPEECH_CUSTOM_MIMO_STYLE_KEY]: custom.mimoStyle.trim() })}
+                  value={speedDraft}
+                  inputMode="decimal"
+                  placeholder="1.0"
+                  aria-label={t("settings.speech.custom.speed")}
+                  onChange={(event) => setSpeedDraft(event.target.value)}
+                  onBlur={() => {
+                    const parsed = Number.parseFloat(speedDraft);
+                    const next = Number.isFinite(parsed)
+                      ? Math.min(
+                          SPEECH_CUSTOM_SPEED_RANGE.max,
+                          Math.max(SPEECH_CUSTOM_SPEED_RANGE.min, parsed),
+                        )
+                      : custom.speed;
+                    setSpeedDraft(String(next));
+                    if (next !== custom.speed) persist({ [SPEECH_CUSTOM_SPEED_KEY]: String(next) });
+                  }}
                   onKeyDown={commitOnEnter}
                 />
-              )}
-            />
-          </SettingsGroup>
-        ) : custom.protocol === "mimo-clone" ? (
-          <SettingsGroup label={t("settings.speech.custom.groupVoiceClone")}>
-            <Row
-              title={t("settings.speech.custom.cloneSample")}
-              hint={
-                cloneSample
-                  ? t("settings.speech.custom.cloneSampleHint", {
-                      name: cloneSample.name,
-                      size: formatBytes(cloneSample.bytes),
-                    })
-                  : t("settings.speech.custom.cloneSampleMissing")
-              }
-              control={(
-                <div className="flex items-center gap-2">
-                  <Button variant="secondary" size="sm" onClick={() => void pickCloneSample()}>
-                    {t("settings.speech.custom.cloneSamplePick")}
-                  </Button>
-                  {cloneSample && (
-                    <Button variant="ghost" size="sm" onClick={() => void clearCloneSample()}>
-                      {t("settings.speech.custom.cloneSampleClear")}
-                    </Button>
-                  )}
-                </div>
-              )}
-            />
-            <Row
-              stacked
-              title={t("settings.speech.custom.mimoStyle")}
-              hint={t("settings.speech.custom.mimoCloneStyleHint")}
-              control={(
-                <Input
-                  value={custom.mimoStyle}
-                  placeholder={t("settings.speech.custom.mimoStylePlaceholder")}
-                  onChange={(event) =>
-                    setCustom((current) => ({ ...current, mimoStyle: event.target.value }))
-                  }
-                  onBlur={() => persist({ [SPEECH_CUSTOM_MIMO_STYLE_KEY]: custom.mimoStyle.trim() })}
-                  onKeyDown={commitOnEnter}
-                />
-              )}
-            />
-          </SettingsGroup>
-        ) : (
-          <SettingsGroup
-            label={t("settings.speech.custom.groupVoice")}
-            footnote={voiceHints.options.length > 0 ? (
-              <>
-                {t("settings.speech.custom.voiceSource", {
-                  count: voiceHints.options.length,
-                  model: custom.model,
-                  date: new Date(voiceHints.updated_at ?? 0).toLocaleDateString(),
-                })}
-                {" "}
-                <button type="button" className="tap-44 cursor-pointer hover:underline" onClick={() => void forgetVoiceOptions()}>
-                  {t("settings.speech.custom.voiceForget")}
-                </button>
-              </>
-            ) : undefined}
-          >
-            <Row
-              title={t("settings.speech.custom.voiceUs")}
-              control={(
-                <div className={ROW_CONTROL_WIDTH}>
-                  <ComboField
-                    label={t("settings.speech.custom.voiceUs")}
-                    value={custom.voiceUs}
-                    placeholder="nova"
-                    groups={voiceGroups}
-                    onChange={(value) => setCustom((current) => ({ ...current, voiceUs: value }))}
-                    onCommit={(value) => persist({ [SPEECH_CUSTOM_VOICE_US_KEY]: value.trim() })}
-                  />
-                </div>
-              )}
-            />
-            <Row
-              title={t("settings.speech.custom.voiceUk")}
-              hint={t("settings.speech.custom.voiceUkHint")}
-              control={(
-                <div className={ROW_CONTROL_WIDTH}>
-                  <ComboField
-                    label={t("settings.speech.custom.voiceUk")}
-                    value={custom.voiceUk}
-                    placeholder={custom.voiceUs || "alloy"}
-                    groups={voiceGroups}
-                    onChange={(value) => setCustom((current) => ({ ...current, voiceUk: value }))}
-                    onCommit={(value) => persist({ [SPEECH_CUSTOM_VOICE_UK_KEY]: value.trim() })}
-                  />
-                </div>
-              )}
-            />
-            <Row
-              title={t("settings.speech.custom.speed")}
-              hint={t("settings.speech.custom.speedHint")}
-              control={(
-                <div className={ROW_CONTROL_WIDTH}>
-                  <Input
-                    value={speedDraft}
-                    inputMode="decimal"
-                    placeholder="1.0"
-                    aria-label={t("settings.speech.custom.speed")}
-                    onChange={(event) => setSpeedDraft(event.target.value)}
-                    onBlur={() => {
-                      const parsed = Number.parseFloat(speedDraft);
-                      const next = Number.isFinite(parsed)
-                        ? Math.min(
-                            SPEECH_CUSTOM_SPEED_RANGE.max,
-                            Math.max(SPEECH_CUSTOM_SPEED_RANGE.min, parsed),
-                          )
-                        : custom.speed;
-                      setSpeedDraft(String(next));
-                      if (next !== custom.speed) persist({ [SPEECH_CUSTOM_SPEED_KEY]: String(next) });
-                    }}
-                    onKeyDown={commitOnEnter}
-                  />
-                </div>
-              )}
-            />
-          </SettingsGroup>
+              </div>
+            )}
+          />
+        </SettingsGroup>
+        <p className="settings-footnote">{t("settings.speech.custom.meteredNote")}</p>
+      </>
+    );
+    return (
+      <div className="w-full">
+        <SettingsSubPageHeader
+          backLabel={t("settings.services.views.speech")}
+          title={t("settings.speech.custom.section")}
+          onBack={() => setCustomOpen(false)}
+        />
+        {/* Always reachable, never gated on the source being active: you have
+            to be able to set a provider up *before* switching to it. A model
+            on its way out says so instead. */}
+        {retirementNotice ?? (
+          <SettingsNotice tone={customInUse ? "ok" : "neutral"} className="mb-3">
+            {customInUse
+              ? t("settings.speech.custom.sectionActive")
+              : t("settings.speech.custom.sectionInactive")}
+          </SettingsNotice>
         )}
-        <p className="settings-footnote">
-          {custom.protocol === "mimo"
-            ? t("settings.speech.custom.mimoNote")
-            : custom.protocol === "mimo-clone"
-              ? t("settings.speech.custom.mimoCloneNote")
-              : t("settings.speech.custom.meteredNote")}
-        </p>
+        <SettingsGroup>
+          <Row
+            title={t("settings.speech.mimo.protocol")}
+            control={(
+              <Segmented
+                label={t("settings.speech.mimo.protocol")}
+                value={settings.protocol ?? "openai"}
+                options={[
+                  { value: "openai", label: t("settings.speech.mimo.openai") },
+                  { value: "mimo", label: t("settings.speech.mimo.name") },
+                ]}
+                onChange={(protocol) => {
+                  setMimoDraft("");
+                  if (protocol === "mimo" && !settings.mimo?.consent) setConfirmMimo(true);
+                  else persist({ tts_protocol: protocol });
+                }}
+              />
+            )}
+          />
+        </SettingsGroup>
+        <Dialog
+          size="md"
+          open={confirmMimo}
+          dismissible={!savingMimo}
+          title={t("settings.speech.mimo.title")}
+          onClose={() => setConfirmMimo(false)}
+          footer={(
+            <>
+              <Button variant="secondary" size="sm" disabled={savingMimo} onClick={() => setConfirmMimo(false)}>
+                {t("settings.speech.mimo.decline")}
+              </Button>
+              <Button variant="primary" size="sm" disabled={savingMimo} onClick={() => void saveMimoKey(null)}>
+                {t("settings.speech.mimo.agree")}
+              </Button>
+            </>
+          )}
+        >
+          <p className="whitespace-pre-line text-body">{t("settings.speech.mimo.consent")}</p>
+          <p className="mt-3 break-all text-caption text-text-muted">{MIMO_ENDPOINT}</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {links.map(([label, url]) => (
+              <Button key={label} variant="ghost" size="sm" onClick={() => {
+                void openUrl(url).catch(() => showSavedToast(t("readerSettings.scope.actionFailed")));
+              }}>{t(`settings.speech.mimo.${label}`)}</Button>
+            ))}
+          </div>
+        </Dialog>
+        {isMimo ? (
+          <SettingsGroup label={t("settings.speech.mimo.name")} footnote={t("settings.speech.mimo.local")}>
+            {!settings.mimo?.consent ? (
+              <Row title={t("settings.speech.mimo.disabled")} control={(
+                <Button variant="secondary" size="sm" onClick={() => setConfirmMimo(true)}>
+                  {t("settings.speech.mimo.enable")}
+                </Button>
+              )} />
+            ) : (
+              <>
+                <Row
+                  stacked
+                  title={t("settings.speech.custom.apiKey")}
+                  hint={t("settings.speech.mimo.keyHint")}
+                  control={(
+                    <div className="flex items-center gap-2">
+                      <Input
+                        type="password"
+                        value={mimoDraft}
+                        autoComplete="off"
+                        aria-label={t("settings.speech.custom.apiKey")}
+                        placeholder={mimoConfigured ? "••••••••••••" : ""}
+                        disabled={savingMimo}
+                        onChange={(event) => setMimoDraft(event.target.value)}
+                      />
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={savingMimo || (!mimoDraft.trim() && (!mimoConfigured || mimoDraft !== ""))}
+                        onClick={() => void saveMimoKey(mimoDraft)}
+                      >
+                        {mimoDraft.trim() || !mimoConfigured ? t("common.save") : t("settings.speech.custom.apiKeyClear")}
+                      </Button>
+                    </div>
+                  )}
+                />
+                <Row title={t("settings.speech.mimo.voice")} control={(
+                  <Select
+                    className={ROW_CONTROL_WIDTH}
+                    value={settings.mimo.voice}
+                    options={MIMO_VOICES.map((value) => ({
+                      value, label: value === "mimo_default" ? t("settings.speech.mimo.default") : value,
+                    }))}
+                    onChange={(voice) => persist({ tts_mimo_voice: voice })}
+                  />
+                )} />
+                <Row stacked title={t("settings.speech.mimo.style")} control={(
+                  <Input
+                    key={settings.mimo.style}
+                    defaultValue={settings.mimo.style}
+                    maxLength={200}
+                    aria-label={t("settings.speech.mimo.style")}
+                    onKeyDown={commitOnEnter}
+                    onBlur={(event) => persist({ tts_mimo_style: event.target.value.trim() })}
+                  />
+                )} />
+              </>
+            )}
+          </SettingsGroup>
+        ) : settings.protocol === "unknown" ? (
+          <SettingsNotice tone="warn">{t("settings.speech.mimo.unknown")}</SettingsNotice>
+        ) : openaiFields}
       </div>
     );
   }
@@ -699,7 +664,8 @@ export default function SpeechSettings({
             step={SPEECH_RATE_RANGE.step}
             value={rate}
             onChange={setRate}
-            onChangeEnd={(value) => persist({ [SPEECH_RATE_SETTING_KEY]: String(value) })}
+            // Tabbing onto the slider ends a "change" too: only a new value is saved.
+            onChangeEnd={(value) => { if (value !== settings.rate) persist({ [SPEECH_RATE_SETTING_KEY]: String(value) }); }}
             label={t("settings.speech.rate")}
             displayValue={`${formatRate(rate)}x`}
           />
@@ -751,7 +717,7 @@ export default function SpeechSettings({
       </SettingsGroup>
 
       <SettingsGroup label={t("settings.speech.groupCache")} footnote={t("settings.speech.privacyNote")}>
-        <Row
+        {!isMimo && <Row
           title={t("settings.speech.custom.cachePassages")}
           hint={t("settings.speech.custom.cachePassagesShort")}
           control={(
@@ -764,7 +730,7 @@ export default function SpeechSettings({
               }}
             />
           )}
-        />
+        />}
         <Row
           title={t("settings.speech.cache")}
           hint={cache

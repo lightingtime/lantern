@@ -3,6 +3,7 @@ import { Presence } from "../components/presence";
 import { useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { AlertCircle, ArrowLeft, BookMarked, BookOpen, MoreHorizontal, Pencil, Trash2 } from "../components/icons.ts";
 
 import {
@@ -62,13 +63,13 @@ import { bookCoverSrc, withCoverThumbs } from "../utils/book-cover";
 import { useCoverThumbsReady } from "../hooks/useCoverThumbsReady";
 import ProgressBar from "../components/ui/ProgressBar";
 import Toast from "../components/ui/Toast";
+import { useChapterChoice, usePrepareBook } from "../hooks/usePrepareBook";
+import PrepareBookButton from "../components/PrepareBookButton";
+import PrepareRangeSheet from "../components/PrepareRangeSheet";
+import { choosePrepareRow, prepareRows, type PrepareMenu } from "../utils/prepareRows";
 import ShelfAutoStatusLine from "../components/ShelfAutoStatusLine";
 import {
-  prepareWholeBookLabel,
   useShelfAutoStatus,
-  wholeBookMissingFileNotice,
-  wholeBookNoModelNotice,
-  wholeBookUnavailableNotice,
 } from "../hooks/useShelfAutoStatus";
 
 
@@ -117,6 +118,13 @@ export default function BookDetails() {
 
   const [book, setBook] = useState<Book | null>(null);
   useCoverThumbsReady((ready) => setBook((current) => (current ? withCoverThumbs([current], ready)[0] : current)));
+  // The book's own text settled its language after this page loaded.
+  useEffect(() => {
+    const unlisten = listen<{ id: string; language: string }>("book-language-known", ({ payload }) => {
+      setBook((current) => (current?.id === payload.id ? { ...current, language: payload.language } : current));
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, []);
   const [missing, setMissing] = useState(false);
   const [facts, setFacts] = useState<BookSideFacts | null>(null);
   const [baseline, setBaseline] = useState<{ value: number | null; books: number }>({ value: null, books: 0 });
@@ -150,6 +158,9 @@ export default function BookDetails() {
     edgeBackBridgeRef.current?.onFrame(fraction, dragging);
   }, []);
 
+  const autoStatus = useShelfAutoStatus();
+  const { prepare, notice, chooser } = usePrepareBook(autoStatus.actions);
+
   // A right-swipe from the left edge is the touch spelling of the back button
   // just below — same destination, same `navigate("/")`, only reachable
   // without a thumb stretching to the header. Reader is deliberately left out
@@ -160,7 +171,7 @@ export default function BookDetails() {
   // into the handlers below — an edge-ish touch inside the edit form must not
   // drag the page out from under it.
   const { ref: swipeBackRef, pointerHandlers: rawSwipeBackHandlers } = useEdgeSwipeBack<HTMLElement>({
-    enabled: isNarrow && !editing && !deleting && !moreOpen,
+    enabled: isNarrow && !editing && !deleting && !moreOpen && !chooser.open,
     onBack: () => navigate("/"),
     onFrame: nativeChrome ? handleEdgeBackFrame : undefined,
   });
@@ -194,38 +205,22 @@ export default function BookDetails() {
   );
 
   const { difficulty, loading, callError, compute, setOverride } = useBookDifficulty(id);
-  const autoStatus = useShelfAutoStatus();
-  const [notice, setNotice] = useState<string | null>(null);
-  const noticeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-
-  useEffect(() => {
-    return () => {
-      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-    };
-  }, []);
-
-  const showNotice = useCallback((message: string) => {
-    setNotice(message);
-    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-    noticeTimerRef.current = setTimeout(() => setNotice(null), 3200);
-  }, []);
-
-  const prepareLabel = prepareWholeBookLabel(t, i18n.language);
-  const handlePrepareWholeBook = useCallback(() => {
-    if (!book) return;
-    if (book.available === false) {
-      showNotice(wholeBookUnavailableNotice(t, i18n.language));
-      return;
-    }
-    if (book.file_missing) {
-      showNotice(wholeBookMissingFileNotice(t, i18n.language));
-      return;
-    }
-    const outcome = autoStatus.prepareWholeBook(book.id);
-    if (outcome === "no_background_model") {
-      showNotice(wholeBookNoModelNotice(t, i18n.language));
-    }
-  }, [autoStatus, book, i18n.language, showNotice, t]);
+  const prepareView = id ? autoStatus.statusOf(id) : null;
+  // What is left to offer moves on with each finished chapter.
+  const choice = useChapterChoice(id ?? null);
+  const rows = prepareRows(prepareView, choice, t, i18n.language);
+  // A new native menu closes the open one, so it leaves out the chapter in
+  // work, which moves on by itself.
+  const rowsKey = JSON.stringify(rows.map((group) => group.map((row) => (row.id === "prepare:pause" ? { ...row, hint: undefined } : row))));
+  const prepareMenu: PrepareMenu = {
+    view: prepareView,
+    actions: autoStatus.actions,
+    onPrepare: (chapters) => { if (book) prepare(book, chapters); },
+    onChoose: (found) => { if (book) chooser.ask(book, found); },
+  };
+  const handlePrepareRow = (rowId: string) => {
+    if (book) choosePrepareRow(rowId, book.id, prepareMenu, choice, () => {});
+  };
 
   useEffect(() => {
     if (!nativeChrome || !titleHeadingEl || typeof IntersectionObserver === "undefined") {
@@ -261,6 +256,7 @@ export default function BookDetails() {
 
   const backLabel = t("bookDetails.backToLibrary");
   const moreActionsLabel = t("bookDetails.moreActions");
+  const prepareBookLabel = t("bookMenu.prepareBook");
   const editInfoLabel = t("bookMenu.editInfo");
   const deleteBookLabel = t("bookMenu.deleteBook");
 
@@ -281,10 +277,10 @@ export default function BookDetails() {
               sfSymbol: "ellipsis",
               accessibilityLabel: moreActionsLabel,
               menu: buildBookDetailsMoreMenu({
-                prepareWholeBook: prepareLabel,
+                prepareBook: prepareBookLabel,
                 editInfo: editInfoLabel,
                 deleteBook: deleteBookLabel,
-              }),
+              }, JSON.parse(rowsKey)),
             },
           ]
         : [];
@@ -302,7 +298,8 @@ export default function BookDetails() {
     titleCollapsed,
     backLabel,
     moreActionsLabel,
-    prepareLabel,
+    prepareBookLabel,
+    rowsKey,
     editInfoLabel,
     deleteBookLabel,
   ]);
@@ -316,18 +313,18 @@ export default function BookDetails() {
 
   const navHandlersRef = useRef({
     onBack: () => navigate("/"),
-    onPrepareWholeBook: handlePrepareWholeBook,
+    onPrepareRow: handlePrepareRow,
     onEditInfo: () => setEditing(true),
     onDelete: () => setDeleting(true),
   });
   useEffect(() => {
     navHandlersRef.current = {
       onBack: () => navigate("/"),
-      onPrepareWholeBook: handlePrepareWholeBook,
+      onPrepareRow: handlePrepareRow,
       onEditInfo: () => setEditing(true),
       onDelete: () => setDeleting(true),
     };
-  }, [navigate, handlePrepareWholeBook]);
+  });
 
   useEffect(() => {
     if (!nativeChrome) return;
@@ -533,9 +530,7 @@ export default function BookDetails() {
                 </span>
               </Button>
               <div className="toolbar-group">
-                <Button variant="ghost" size="toolbar" className="text-text-secondary" onClick={handlePrepareWholeBook}>
-                  {prepareLabel}
-                </Button>
+                <PrepareBookButton bookId={book.id} menu={prepareMenu} choice={choice} />
                 <Button variant="ghost" size="toolbar" className="text-text-secondary" onClick={() => setEditing(true)}>
                   {t("bookMenu.editInfo")}
                 </Button>
@@ -553,14 +548,20 @@ export default function BookDetails() {
           title={t("bookDetails.moreActions")}
         >
           <div className="px-2 pb-1">
+            {rows.flat().map((row, index) => (
             <button
+              key={row.id}
               type="button"
-              onClick={() => { setMoreOpen(false); handlePrepareWholeBook(); }}
+              onClick={() => { setMoreOpen(false); handlePrepareRow(row.id); }}
               className="flex h-12 w-full cursor-pointer items-center gap-3 rounded-[var(--radius-item)] px-3 text-left text-text-primary"
             >
-              <BookMarked size={20} className="text-text-muted" aria-hidden="true" />
-              <span className="text-subhead">{prepareLabel}</span>
+              {index === 0
+                ? <BookMarked size={20} className="text-text-muted" aria-hidden="true" />
+                : <span className="w-5" />}
+              <span className="flex-1 text-subhead">{row.label}</span>
+              {row.hint && <span className="text-body tabular-nums text-text-muted">{row.hint}</span>}
             </button>
+            ))}
             <button
               type="button"
               onClick={() => { setMoreOpen(false); setEditing(true); }}
@@ -629,7 +630,8 @@ export default function BookDetails() {
                 <ShelfAutoStatusLine
                   view={wholeBookView}
                   title={book.title}
-                  onRetry={() => autoStatus.retry(book.id)}
+                  actions={autoStatus.actions}
+                  onPrepare={(chapters) => prepare(book, chapters)}
                   className="mt-2"
                 />
               )}
@@ -726,6 +728,7 @@ export default function BookDetails() {
           />
         ) : null}</Presence>
 
+        <PrepareRangeSheet chooser={chooser} />
         <Presence>{notice && (
           <Toast icon={<AlertCircle size={14} className="shrink-0 text-text-muted" />}>
             {notice}

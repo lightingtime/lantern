@@ -200,6 +200,37 @@ export function countHits(groups: readonly SearchChapterGroup[]): number {
   return groups.reduce((total, group) => total + group.hits.length, 0);
 }
 
+/**
+ * The hit 「下一个」 (`step` 1) or 「上一个」 (`step` -1) lands on, in reading
+ * order across chapters, wrapping at either end. With no current hit — or one
+ * the scope filter has since hidden — 下一个 starts at the first and 上一个 at
+ * the last. `null` when there is nothing to step through.
+ */
+export function stepSearchHit(
+  groups: readonly SearchChapterGroup[],
+  current: string | null,
+  step: 1 | -1,
+): string | null {
+  const cfis = groups.flatMap((group) => group.hits.map((hit) => hit.cfi));
+  if (cfis.length === 0) return null;
+  const at = current === null ? -1 : cfis.indexOf(current);
+  if (at < 0) return step === 1 ? cfis[0] : cfis[cfis.length - 1];
+  return cfis[(at + step + cfis.length) % cfis.length];
+}
+
+/** 1-based position of `current` among the shown hits, or 0 when it is not one of them. */
+export function searchHitPosition(groups: readonly SearchChapterGroup[], current: string | null): number {
+  if (current === null) return 0;
+  let seen = 0;
+  for (const group of groups) {
+    for (const hit of group.hits) {
+      seen += 1;
+      if (hit.cfi === current) return seen;
+    }
+  }
+  return 0;
+}
+
 export interface SearchExcerptParts {
   pre: string;
   match: string;

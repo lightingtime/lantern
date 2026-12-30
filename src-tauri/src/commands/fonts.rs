@@ -405,30 +405,7 @@ pub fn delete_custom_font(
         None
     };
 
-    let device = sync.self_device().to_string();
-    let db_result = sync.with_tx_now(&db, |tx, now, events| {
-        tx.execute("DELETE FROM custom_fonts WHERE id = ?1", params![id])?;
-        tx.execute(
-            "UPDATE settings SET value = 'system', updated_at = ?2, updated_by_device = ?3
-             WHERE key = 'font_family' AND value = ?1",
-            params![id, now, device],
-        )?;
-        tx.execute(
-            "UPDATE book_settings SET value = 'system', updated_at = ?2, updated_by_device = ?3
-             WHERE key = 'font' AND value = ?1",
-            params![id, now, device],
-        )?;
-        clear_marker_style_font(tx, &id)?;
-        crate::sync::merge::insert_tombstone(
-            tx,
-            crate::sync::merge::entity::CUSTOM_FONT,
-            &id,
-            now,
-        )?;
-        events.push(EventBody::CustomFontDelete { id: id.clone() });
-        Ok(())
-    });
-    if let Err(error) = db_result {
+    if let Err(error) = delete_font_rows(&db, &sync, &id) {
         if let Some(staged) = staged_path.as_ref() {
             if let Err(restore_error) = fs::rename(staged, &path) {
                 return Err(AppError::Other(format!(
@@ -446,6 +423,43 @@ pub fn delete_custom_font(
     let fonts = read_custom_fonts(&db)?;
     let _ = app.emit("custom-fonts-changed", fonts);
     Ok(())
+}
+
+/// The database half of [`delete_custom_font`]: drop the catalog row and
+/// un-select the font everywhere this device can pick it.
+fn delete_font_rows(db: &Db, sync: &SyncWriter, id: &str) -> AppResult<()> {
+    let device = sync.self_device().to_string();
+    sync.with_tx_now(db, |tx, now, events| {
+        tx.execute("DELETE FROM custom_fonts WHERE id = ?1", params![id])?;
+        tx.execute(
+            "UPDATE settings SET value = 'system', updated_at = ?2, updated_by_device = ?3
+             WHERE key = 'font_family' AND value = ?1",
+            params![id, now, device],
+        )?;
+        // The Chinese font can name an imported font too (#664). It is a
+        // local-only setting, so no event; left alone it kept pointing at the
+        // deleted font and the menu showed "font unavailable" instead of
+        // falling back to the system face the way the Latin font does.
+        tx.execute(
+            "UPDATE settings SET value = 'system', updated_at = ?2, updated_by_device = ?3
+             WHERE key = 'cjk_font_family' AND value = ?1",
+            params![id, now, device],
+        )?;
+        tx.execute(
+            "UPDATE book_settings SET value = 'system', updated_at = ?2, updated_by_device = ?3
+             WHERE key = 'font' AND value = ?1",
+            params![id, now, device],
+        )?;
+        clear_marker_style_font(tx, id)?;
+        crate::sync::merge::insert_tombstone(
+            tx,
+            crate::sync::merge::entity::CUSTOM_FONT,
+            id,
+            now,
+        )?;
+        events.push(EventBody::CustomFontDelete { id: id.to_string() });
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -509,6 +523,57 @@ mod tests {
             parsed["layoutAffectingMarkers"], true,
             "deleting a font must not reset the marker layout opt-in: {value}"
         );
+    }
+
+    #[test]
+    fn deleting_a_font_un_selects_it_as_the_latin_and_the_chinese_font() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let sync = SyncWriter::new("dev-A".to_string());
+        let id = format!("custom-{}", "a".repeat(64));
+        let other = format!("custom-{}", "b".repeat(64));
+        {
+            let conn = db.conn.lock().unwrap();
+            for font in [&id, &other] {
+                conn.execute(
+                    "INSERT INTO custom_fonts (id, family_name, file_name, format, file_size, created_at)
+                     VALUES (?1, 'Font', ?1 || '.ttf', 'ttf', 1, 0)",
+                    params![font],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('font_family', ?1), ('cjk_font_family', ?1)",
+                params![id],
+            )
+            .unwrap();
+        }
+
+        delete_font_rows(&db, &sync, &id).unwrap();
+
+        let setting = |key: &str| -> String {
+            db.reader()
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(setting("font_family"), "system");
+        assert_eq!(setting("cjk_font_family"), "system");
+
+        // A Chinese font that is still installed keeps its selection.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'cjk_font_family'",
+                params![other],
+            )
+            .unwrap();
+        delete_font_rows(&db, &sync, &format!("custom-{}", "c".repeat(64))).unwrap();
+        assert_eq!(setting("cjk_font_family"), other);
     }
 
     #[test]

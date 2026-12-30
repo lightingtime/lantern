@@ -992,7 +992,7 @@ pub fn dismiss_level_observation_inner(db: &Db, outcome: &str, now: i64) -> AppR
 /// `"kept"`, or `"stopped"`; see [`dismiss_level_observation_inner`] for
 /// what each one means. Nothing here writes `cefr_level` — the frontend
 /// does that itself, before calling with `"applied"`.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn dismiss_level_observation(outcome: String, db: State<'_, Db>) -> AppResult<()> {
     dismiss_level_observation_inner(&db, &outcome, crate::time::now_ms())
 }

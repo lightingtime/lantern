@@ -1464,3 +1464,76 @@ fn a_credential_entry_has_exactly_its_fixed_fields() {
     }
     assert_eq!(seen, 1);
 }
+
+#[test]
+fn mimo_key_and_consent_never_enter_credential_records() {
+    let device = Device::new();
+    device.secrets.set(TTS_SECRET, "openai-fixture").unwrap();
+    let before = read_local(&device.db, &device.secrets).unwrap().records;
+    assert_eq!(before[TTS_ID]["key"], "openai-fixture");
+    device.secrets.set("tts_mimo_api_key", "mimo-fixture").unwrap();
+    device.secrets.set("tts_mimo_consent", "local-grant").unwrap();
+    let after = read_local(&device.db, &device.secrets).unwrap().records;
+    assert_eq!(serde_json::to_vec(&before).unwrap(), serde_json::to_vec(&after).unwrap());
+}
+
+#[test]
+fn the_switch_returns_while_a_pass_holds_the_run_lock() {
+    let store = FakeStore::default();
+    let mac = Device::new();
+    mac.add_profile("Gateway", "sk-test-1111");
+    mac.sync(&store);
+    let synced = |device: &Device| synced_view(&device.secrets, "fake").unwrap().len();
+    assert!(synced(&mac) > 0, "the pass left bookkeeping to forget");
+
+    // A pass in progress: Keychain and drive rounds hold this for as long as
+    // they take, a drive request up to minutes.
+    let pass = RUN_LOCK.lock().unwrap();
+    let started = std::time::Instant::now();
+    let forget = set_enabled(&mac.db, mac.secrets.clone(), false).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "the main-thread command waited for the pass"
+    );
+    assert!(!is_enabled(&mac.db), "the switch itself is written at once");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(synced(&mac) > 0, "nothing is forgotten under a running pass");
+
+    drop(pass);
+    forget.join().unwrap();
+    assert_eq!(synced(&mac), 0, "forgotten once the pass let go");
+}
+
+#[test]
+fn a_pass_that_finds_the_switch_off_sends_nothing() {
+    let store = FakeStore::default();
+    let mac = Device::new();
+    let phone = Device::new();
+    let (_, credential) = mac.add_profile("Gateway", "sk-test-1111");
+    mac.sync(&store);
+    phone.sync(&store);
+    assert_eq!(phone.key_of(&credential).as_deref(), Some("sk-test-1111"));
+
+    // Switched off while a pass was still waiting on the Keychain or the
+    // drive, then the key deleted "only on this device". The forget that
+    // follows the switch has not run yet: the pass still holds the lock.
+    mac.db
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO settings (key, value) VALUES (?1, 'false')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![ENABLED_SETTING],
+        )
+        .unwrap();
+    router::delete_credential(&mac.db, &mac.secrets, &credential).unwrap();
+    assert_eq!(mac.sync(&store), Outcome::default());
+
+    phone.sync(&store);
+    assert_eq!(
+        phone.key_of(&credential).as_deref(),
+        Some("sk-test-1111"),
+        "the other device keeps its key"
+    );
+}

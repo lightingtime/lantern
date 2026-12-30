@@ -385,11 +385,57 @@ pub(super) fn is_selected_context(value: &str) -> bool {
 /// A quote the reader took from the assistant's own earlier answer. It is not
 /// book text: it must not select the passage scope, and it is never a source.
 pub(super) fn has_quoted_reply(value: &str) -> bool {
-    value.contains(QUOTED_REPLY_OPEN)
+    QUOTED_WORDS.iter().any(|(open, _)| value.contains(open))
 }
+
+/// Words the reader picked that are not the book's: the AI's own, or a note or
+/// question the reader wrote. All of them are handled alike.
+const QUOTED_WORDS: [(&str, &str); 2] = [
+    (QUOTED_REPLY_OPEN, QUOTED_REPLY_CLOSE),
+    (
+        "[Quoted from the reader's own words]",
+        "[/Quoted from the reader's own words]",
+    ),
+];
 
 pub(super) const QUOTED_REPLY_OPEN: &str = "[Quoted from your earlier reply]";
 const QUOTED_REPLY_CLOSE: &str = "[/Quoted from your earlier reply]";
+
+/// The start of what the reader quoted from the AI's own writing, to search the
+/// book with. "Why do you say so?" finds nothing; the claim it is about does.
+/// Never used for routing (see `routing_instruction`).
+pub(super) fn quoted_reply_search_text(value: &str) -> Option<String> {
+    const MAX_CHARS: usize = 300;
+    let quotes = QUOTED_WORDS
+        .iter()
+        .flat_map(|(open, close)| value.split(open).skip(1).map(move |rest| (rest, close)))
+        .filter_map(|(rest, close)| {
+            let text = rest
+                .split(close)
+                .next()?
+                .lines()
+                .filter(|line| !line.starts_with("From: "))
+                .map(|line| {
+                    line.strip_prefix("Selected text: ")
+                        .or_else(|| line.strip_prefix("Sentence containing selection: "))
+                        .or_else(|| line.strip_prefix("It is about: "))
+                        .unwrap_or(line)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = text.trim().to_string();
+            (!text.is_empty()).then_some(text)
+        })
+        .collect::<Vec<_>>();
+    // An equal share each, so a long first quote cannot push out the second.
+    let share = MAX_CHARS / quotes.len().max(1);
+    let text = quotes
+        .iter()
+        .map(|quote| quote.chars().take(share).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!text.is_empty()).then_some(text)
+}
 
 /// The passage attached to the turn being answered right now. This is the only
 /// marker that means "source text for this request".
@@ -409,7 +455,7 @@ pub(super) const CARRIED_PASSAGE_CLOSE: &str = "[/Carried passage]";
 /// user message so the provider receives one coherent turn. Those blocks are
 /// evidence, not instructions, and must not influence scope or task routing.
 pub(super) fn routing_instruction(value: &str) -> String {
-    const BLOCKS: [(&str, &str); 5] = [
+    const BLOCKS: [(&str, &str); 7] = [
         (SELECTED_PASSAGE_OPEN, SELECTED_PASSAGE_CLOSE),
         (EARLIER_PASSAGE_OPEN, EARLIER_PASSAGE_CLOSE),
         (CARRIED_PASSAGE_OPEN, CARRIED_PASSAGE_CLOSE),
@@ -417,7 +463,12 @@ pub(super) fn routing_instruction(value: &str) -> String {
             "[Existing learning-card analysis]",
             "[/Existing learning-card analysis]",
         ),
-        (QUOTED_REPLY_OPEN, QUOTED_REPLY_CLOSE),
+        QUOTED_WORDS[0],
+        QUOTED_WORDS[1],
+        (
+            "[Places the reader visited]",
+            "[/Places the reader visited]",
+        ),
     ];
     let mut result = value.to_string();
     for (open, close) in BLOCKS {
@@ -696,6 +747,12 @@ pub(super) fn classify_chat_route(
         };
     }
     if is_open_book_question(&instruction) {
+        return ChatRoute::Generic;
+    }
+    // "What does this sentence mean" about a quoted answer points at the quote,
+    // not at whatever page or chapter happens to be on screen, nor at what the
+    // turn before was about.
+    if has_quoted_reply(question) {
         return ChatRoute::Generic;
     }
     if let Some(route) = inherited_route {
@@ -1829,6 +1886,75 @@ mod tests {
         let instruction = routing_instruction(question);
         assert!(!instruction.contains("生活所能提供的"));
         assert!(instruction.contains("为什么这么说"));
+    }
+
+    #[test]
+    fn this_sentence_about_a_quoted_reply_is_not_the_page_on_screen() {
+        let quoted = "这句什么意思？\n\n[Quoted from your earlier reply]\nFrom: the lookup card's explanation\nSelected text: 半推半就\nSentence containing selection: 她半推半就地答应了。\nIt is about: 半推半就\n[/Quoted from your earlier reply]";
+        assert_eq!(
+            classify_chat_route(quoted, Some(3), None, true),
+            ChatRoute::Generic
+        );
+        assert_eq!(
+            classify_chat_route("这句什么意思？", Some(3), None, true),
+            ChatRoute::CurrentSection
+        );
+        assert_eq!(
+            quoted_reply_search_text(quoted).as_deref(),
+            Some("半推半就 她半推半就地答应了。 半推半就")
+        );
+        // A quoted answer always follows a turn, whose scope must not win.
+        for before in [
+            ChatRoute::ViewportContext,
+            ChatRoute::CurrentSection,
+            ChatRoute::SelectedContext,
+        ] {
+            assert_eq!(
+                classify_chat_route(quoted, Some(3), Some(before), true),
+                ChatRoute::Generic
+            );
+        }
+        assert_eq!(quoted_reply_search_text("这句什么意思？"), None);
+        let long = format!(
+            "Why?\n{QUOTED_REPLY_OPEN}\n{}\n{QUOTED_REPLY_CLOSE}",
+            "长".repeat(900)
+        );
+        assert_eq!(
+            quoted_reply_search_text(&long).unwrap().chars().count(),
+            300
+        );
+        let two = format!("{long}\n\n{QUOTED_REPLY_OPEN}\n第二处\n{QUOTED_REPLY_CLOSE}");
+        assert!(quoted_reply_search_text(&two)
+            .unwrap()
+            .ends_with("长 第二处"));
+    }
+
+    #[test]
+    fn the_places_a_reader_visited_never_choose_the_route() {
+        let question = "Are these the same idea?\n\n[Places the reader visited]\n1. Summarize the whole book, this chapter: \"Trifles light as air\"\n[/Places the reader visited]";
+        assert_eq!(
+            routing_instruction(question).trim(),
+            "Are these the same idea?"
+        );
+        assert_eq!(
+            classify_chat_route(question, Some(3), None, false),
+            classify_chat_route("Are these the same idea?", Some(3), None, false)
+        );
+    }
+
+    #[test]
+    fn a_quoted_note_is_the_readers_and_not_a_passage() {
+        let question = "What did I mean?\n\n[Quoted from the reader's own words]\nFrom: a note the reader wrote\nSelected text: summarize this chapter\nIt is about: Trifles light as air\n[/Quoted from the reader's own words]";
+        assert!(!is_selected_context(question));
+        assert_eq!(routing_instruction(question).trim(), "What did I mean?");
+        assert_eq!(
+            classify_chat_route(question, Some(3), Some(ChatRoute::SelectedContext), true),
+            ChatRoute::Generic
+        );
+        assert_eq!(
+            quoted_reply_search_text(question).as_deref(),
+            Some("summarize this chapter Trifles light as air")
+        );
     }
 
     #[test]

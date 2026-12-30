@@ -18,6 +18,10 @@ export function useChromeFade(held: boolean) {
   const noteTurn = useCallback(() => {
     setState((current) => chromeFade(current, "turn", heldRef.current || hoverRef.current));
   }, []);
+  /** A whole-window page curl started: fade now, unless something holds the bar. */
+  const noteSheetTurn = useCallback(() => {
+    setState((current) => chromeFade(current, "sheet", heldRef.current || hoverRef.current));
+  }, []);
   const wake = useCallback(() => {
     setState((current) => chromeFade(current, "wake", true));
   }, []);
@@ -32,6 +36,7 @@ export function useChromeFade(held: boolean) {
   return {
     faded: state.faded && !held,
     noteTurn,
+    noteSheetTurn,
     hoverHandlers: { onPointerEnter, onPointerMove: wake, onPointerLeave },
   };
 }

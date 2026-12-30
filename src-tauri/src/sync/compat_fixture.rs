@@ -654,17 +654,26 @@ fn the_sample_is_deterministic_and_covers_everything() {
     for event in &reserved {
         crate::sync::validation::validate_event_mode(event, FIXTURE_DEVICE, true)
             .unwrap_or_else(|e| panic!("reserved {} is invalid: {e:?}", event.id));
-        assert!(crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_err());
+        assert_eq!(
+            crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_ok(),
+            crate::sync::SYNC_REPAIR_ENABLED
+        );
     }
     for event in &reserved_source_events() {
         crate::sync::validation::validate_event_mode(event, FIXTURE_DEVICE, true)
             .unwrap_or_else(|e| panic!("reserved {} is invalid: {e:?}", event.id));
-        assert!(crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_err());
+        assert_eq!(
+            crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_ok(),
+            crate::sync::SYNC_REPAIR_ENABLED
+        );
     }
     for event in &reserved_vocab_events() {
         crate::sync::validation::validate_event_mode(event, FIXTURE_DEVICE, true)
             .unwrap_or_else(|e| panic!("reserved {} is invalid: {e:?}", event.id));
-        assert!(crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_err());
+        assert_eq!(
+            crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_ok(),
+            crate::sync::SYNC_REPAIR_ENABLED
+        );
     }
     let types: std::collections::BTreeSet<String> = fixture_events()
         .iter()

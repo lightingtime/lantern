@@ -15,12 +15,12 @@ pub enum SpoilerCutoff {
     Section(i64),
     /// Sections before `section` are fully visible; within `section`, only
     /// chunks with `chunk_index <= chunk_index` are visible. Built from the
-    /// reader's live viewport text by `ai_xray` (`commands/ai/xray.rs`), which
+    /// reader's live viewport text by the character card (`commands/ai/person_card.rs`), which
     /// uses it to admit the read-so-far prefix of the current EPUB section
     /// instead of excluding it wholesale, and by chat
     /// (`spoiler::resolve_chat_cutoff`), which uses it to stop admitting the
     /// unread tail of the current chapter. The two differ only in where they
-    /// land when the viewport text can't be located: xray tightens, chat keeps
+    /// land when the viewport text can't be located: the card tightens, chat keeps
     /// the wider `Section`.
     SectionPrefix {
         section: i64,
@@ -621,6 +621,26 @@ pub fn retrieve_section_range_with_budget(
     budget_tokens: usize,
     cutoff: Option<SpoilerCutoff>,
 ) -> AppResult<SectionRetrieval> {
+    retrieve_section_evidence(
+        conn,
+        book_id,
+        section_start,
+        section_end,
+        budget_tokens,
+        cutoff,
+        None,
+    )
+}
+
+pub(crate) fn retrieve_section_evidence(
+    conn: &Connection,
+    book_id: &str,
+    section_start: i64,
+    section_end: Option<i64>,
+    budget_tokens: usize,
+    cutoff: Option<SpoilerCutoff>,
+    prefix: Option<&super::spoiler::EvidencePrefix>,
+) -> AppResult<SectionRetrieval> {
     let section_end = match section_end {
         Some(value) if value >= section_start => Some(value),
         Some(_) => Some(section_start),
@@ -643,6 +663,7 @@ pub fn retrieve_section_range_with_budget(
     let total_tokens = all_chunks.iter().fold(0usize, |total, chunk| {
         total.saturating_add(chunk.token_estimate)
     });
+    let mut clipped = false;
     let chunks = all_chunks
         .into_iter()
         // Character cutoffs require a complete chunk. Passing a chunk that
@@ -660,6 +681,12 @@ pub fn retrieve_section_range_with_budget(
                     chunk.char_end,
                 )
             })
+        })
+        .filter_map(|mut chunk| {
+            let length = chunk.text.len();
+            let keep = prefix.is_none_or(|p| p.clip(&mut chunk));
+            clipped |= length != chunk.text.len();
+            keep.then_some(chunk)
         })
         .collect::<Vec<_>>();
 
@@ -696,7 +723,7 @@ pub fn retrieve_section_range_with_budget(
         selected_chunks,
         selected_tokens,
         truncated: selected_chunks < visible_chunks || selected_tokens < visible_tokens,
-        spoiler_limited: visible_chunks < total_chunks || visible_tokens < total_tokens,
+        spoiler_limited: clipped || visible_chunks < total_chunks || visible_tokens < total_tokens,
     })
 }
 

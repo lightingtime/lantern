@@ -274,3 +274,22 @@ test("N2 wiring contracts across TabBar, PhoneDrawer, NativeTabBarModule, and iO
   assert.match(smokeSrc, /NativeTabBarModule/);
   assert.match(smokeSrc, /readerZeroGlassEnforced/);
 });
+
+test("the edge-back reset leaves the Home bar faded while the settings drawer is open", () => {
+  const dir = "src-tauri/plugins/tauri-plugin-lantern-ios/ios/Sources";
+  const coordinator = readFileSync(`${dir}/NativeChromeCoordinator.swift`, "utf8");
+  const bridge = readFileSync(`${dir}/DrawerGestureBridge.swift`, "utf8");
+  // Same view on both tracks, so the last one to write would win.
+  assert.match(coordinator, /registerDrawerFadeView\(navBarContainer\)/);
+  assert.match(coordinator, /registerEdgeBackFadeView\(navBarContainer\)/);
+  const direct = bridge.slice(bridge.indexOf("func applyDirectProgress"), bridge.indexOf("func applySettingsSwipeFrame"));
+  const edgeBack = direct.slice(direct.indexOf("case .edgeBack:"), direct.indexOf("case .settingsSwipe:"));
+  assert.match(edgeBack, /guard let view = box\.view, !isHeldByOpenDrawer\(view\) else \{ continue \}/);
+  assert.match(bridge, /isDrawerOpen && drawerFadeViews\.contains/);
+});
+
+test("the Home bar redraws its buttons when the theme changes", () => {
+  const nav = readFileSync("src-tauri/plugins/tauri-plugin-lantern-ios/ios/Sources/NativeNavBarModule.swift", "utf8");
+  const theme = nav.slice(nav.indexOf("func themeDidChange("), nav.indexOf("func overlaySuppressionDidChange("));
+  assert.match(theme, /refreshAppearance\(\)[\s\S]*rebuildAllItems\(\)/);
+});

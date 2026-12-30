@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { Presence } from "../presence";
 import Button from "../ui/Button";
-import Toggle from "../ui/Toggle";
+import ConfirmDialog from "./ConfirmDialog";
 import TransferImportDialog from "./TransferImportDialog";
 import {
   countsParams,
@@ -16,9 +16,10 @@ import {
 import { SETTINGS_ROW } from "./types";
 
 /**
- * 导出到其他设备 / 从其他设备导入 — the manual bridge between devices that
+ * 导出成文件 / 从文件导入 — the manual bridge between devices that
  * do not share a sync (iCloud on one side, a cloud drive on the other) or
  * have none. Unlike 从备份恢复 it merges: nothing on this device is replaced.
+ * Bare rows, so they join 备份's block.
  */
 export default function TransferSection() {
   const { t, i18n } = useTranslation();
@@ -29,7 +30,8 @@ export default function TransferSection() {
       .then((status) => setSyncOn(status.sync_enabled))
       .catch(() => {});
   }, []);
-  const [includeBooks, setIncludeBooks] = useState(true);
+  // 导出… asks whether the book files go along before anything is written.
+  const [askingBooks, setAskingBooks] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportLine, setExportLine] = useState<string | null>(null);
   const [exportMissing, setExportMissing] = useState(0);
@@ -40,7 +42,8 @@ export default function TransferSection() {
   const [importLine, setImportLine] = useState<string | null>(null);
   const [importRowError, setImportRowError] = useState<string | null>(null);
 
-  const runExport = async () => {
+  const runExport = async (includeBooks: boolean) => {
+    setAskingBooks(false);
     setExportError(null);
     setExportLine(null);
     setExporting(true);
@@ -96,7 +99,7 @@ export default function TransferSection() {
   };
 
   return (
-    <div>
+    <>
       <div className={SETTINGS_ROW}>
         <div className="min-w-0 flex-1">
           <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
@@ -118,25 +121,11 @@ export default function TransferSection() {
           variant="secondary"
           size="md"
           className="shrink-0 touch:h-11"
-          onClick={() => void runExport()}
+          onClick={() => setAskingBooks(true)}
           disabled={exporting}
         >
           {t("settings.transfer.exportButton")}
         </Button>
-      </div>
-      <div className={SETTINGS_ROW}>
-        <div className="min-w-0 flex-1">
-          <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
-            {t("settings.transfer.includeBooks")}
-          </p>
-          <p className="text-caption text-text-muted mt-0.5 leading-[1.45]">{t("settings.transfer.includeBooksHint")}</p>
-        </div>
-        <Toggle
-          label={t("settings.transfer.includeBooks")}
-          checked={includeBooks}
-          onChange={setIncludeBooks}
-          disabled={exporting}
-        />
       </div>
       <div className={SETTINGS_ROW}>
         <div className="min-w-0 flex-1">
@@ -160,6 +149,18 @@ export default function TransferSection() {
           {t("settings.transfer.importButton")}
         </Button>
       </div>
+      <Presence>{askingBooks && (
+        <ConfirmDialog
+          title={t("settings.transfer.askBooks.title")}
+          description={t("settings.transfer.askBooks.body")}
+          primaryLabel={t("settings.transfer.askBooks.with")}
+          onPrimary={() => void runExport(true)}
+          secondaryLabel={t("settings.transfer.askBooks.without")}
+          onSecondary={() => void runExport(false)}
+          tertiaryLabel={t("common.cancel")}
+          onTertiary={() => setAskingBooks(false)}
+        />
+      )}</Presence>
       <Presence>{chosen && (
         <TransferImportDialog
           chosen={chosen}
@@ -170,6 +171,6 @@ export default function TransferSection() {
           onConfirm={() => void confirmImport()}
         />
       )}</Presence>
-    </div>
+    </>
   );
 }

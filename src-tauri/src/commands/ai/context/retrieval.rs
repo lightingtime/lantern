@@ -46,6 +46,9 @@ pub(in crate::commands::ai) struct RetrievalPlan {
     /// original question first and invokes a standalone book-blind rewrite
     /// only if Round-1 proves weak (`is_first_pass_retrieval_weak`).
     pub adaptive_rewrite: Option<AdaptiveRewriteConfig>,
+    /// AI-written words the question is about. They widen the search only:
+    /// names in them are never disclosed as the reader's own.
+    pub quoted_reply: Option<String>,
 }
 
 /// Find the excerpts that answer `question`, and who its names were taken to
@@ -67,7 +70,12 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
         full_text,
         rewrite,
         adaptive_rewrite,
+        quoted_reply,
     } = plan;
+    let with_quote = |query: String| match quoted_reply.as_deref() {
+        Some(quoted) => format!("{query} {quoted}"),
+        None => query,
+    };
     let active_rewrite = rewrite.filter(|rw| !rw.is_empty());
     // Zero-model-call, so it runs whatever strategy this turn uses: the reader
     // gets the same "who did you mean" disclosure either way (only the lexical
@@ -77,7 +85,9 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
         grounding::aliases::resolve_with_cutoff(&conn, book_id, question, cutoff)?
     };
     on_aliases(&alias_resolution);
-    let (vector_query, mut lexical_query) = retrieval_queries(question, &alias_resolution);
+    let (vector_query, lexical_query) = retrieval_queries(question, &alias_resolution);
+    let vector_query = with_quote(vector_query);
+    let mut lexical_query = with_quote(lexical_query);
     let (query_vector, weighted_vectors) = if vector_enabled && !full_text {
         let batch_inputs = active_rewrite
             .as_ref()
@@ -110,7 +120,9 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
             .map(|first| first.vector.as_slice())
     });
     let matched_descriptions = match primary_vector {
-        Some(vector) => {
+        // The vector holds the AI's quoted words too: a description only the
+        // answer used must not be disclosed as someone the reader named.
+        Some(vector) if quoted_reply.is_none() => {
             let conn = db.reader();
             grounding::aliases::resolve_descriptions_with_cutoff(
                 &conn,
@@ -124,13 +136,13 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
                 false
             })
         }
-        None => false,
+        _ => false,
     };
     if matched_descriptions {
         // Pass two only adds canonicals, so the lexical query is recomputed by
         // the same rule. `vector_query` is not: the embedding is already made,
         // and by `retrieval_queries`' contract it was never the expansion.
-        lexical_query = retrieval_queries(question, &alias_resolution).1;
+        lexical_query = with_quote(retrieval_queries(question, &alias_resolution).1);
         on_aliases(&alias_resolution);
     }
     let (effective_lexical_query, lexical_weight) = match active_rewrite.as_ref() {
@@ -302,7 +314,9 @@ mod tests {
     use crate::commands::ai::chat::AliasDisclosurePayload;
     use crate::commands::ai::intent::TurnPreparation;
 
-    struct Offline;
+    /// No network; `0` is what the embedding model answers, when it does.
+    #[derive(Default)]
+    struct Offline(Option<Vec<f32>>);
 
     impl ChatEnv for Offline {
         fn prepare_turn(
@@ -318,7 +332,7 @@ mod tests {
             _: &str,
             _: String,
         ) -> impl Future<Output = Option<Vec<f32>>> + Send {
-            std::future::ready(None)
+            std::future::ready(self.0.clone())
         }
         fn alias_disclosed(&self, _: &AliasDisclosurePayload) {}
         fn grounding_status(&self, _: &str) {}
@@ -382,6 +396,7 @@ mod tests {
             full_text: false,
             rewrite: None,
             adaptive_rewrite: None,
+            quoted_reply: None,
         }
     }
 
@@ -391,7 +406,7 @@ mod tests {
         let mut heard = 0;
         let (excerpts, resolution) = tauri::async_runtime::block_on(retrieve_for_question(
             &db,
-            &Offline,
+            &Offline::default(),
             "b1",
             "达西",
             plan(Some(SpoilerCutoff::Section(0))),
@@ -409,11 +424,77 @@ mod tests {
     }
 
     #[test]
+    fn quoted_words_widen_the_search_but_not_the_names_or_the_cutoff() {
+        let (_dir, db) = library();
+        let search = |quoted_reply: Option<&str>| {
+            tauri::async_runtime::block_on(retrieve_for_question(
+                &db,
+                &Offline::default(),
+                "b1",
+                "为什么这么说？",
+                RetrievalPlan {
+                    quoted_reply: quoted_reply.map(str::to_string),
+                    ..plan(Some(SpoilerCutoff::Section(0)))
+                },
+                &mut |_| {},
+            ))
+            .unwrap()
+        };
+        assert!(search(None).0.is_empty());
+        let (excerpts, resolution) = search(Some("Darcy walked in, then wrote a letter. 达西"));
+        let texts: Vec<&str> = excerpts.iter().map(|chunk| chunk.text.as_str()).collect();
+        assert!(texts.contains(&"Mr. Darcy walked into the room and said nothing."));
+        assert!(!texts.contains(&"Mr. Darcy wrote a long letter."));
+        assert!(resolution.matched.is_empty());
+    }
+
+    #[test]
+    fn a_description_only_the_quoted_answer_used_is_not_disclosed() {
+        let (_dir, db) = library();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO book_person_aliases
+                     (id, book_id, canonical, alias, source, mentions, created_at, kind)
+                 VALUES ('d1', 'b1', 'Mr. Collins', '那个总在拍马屁的牧师', 'user', 2, 0, 'description')",
+                [],
+            )
+            .unwrap();
+            grounding::vector::ensure_alias_vector_table(&conn, 4).unwrap();
+            conn.execute(
+                "INSERT INTO book_alias_vectors (alias_id, book_id, embedding)
+                 VALUES ('d1', 'b1', '[1.0, 0.0, 0.0, 0.0]')",
+                [],
+            )
+            .unwrap();
+        }
+        let matched = |quoted_reply: Option<&str>| {
+            tauri::async_runtime::block_on(retrieve_for_question(
+                &db,
+                &Offline(Some(vec![1.0, 0.0, 0.0, 0.0])),
+                "b1",
+                "为什么这么说？",
+                RetrievalPlan {
+                    quoted_reply: quoted_reply.map(str::to_string),
+                    ..plan(None)
+                },
+                &mut |_| {},
+            ))
+            .unwrap()
+            .1
+            .matched
+            .len()
+        };
+        assert_eq!(matched(None), 1);
+        assert_eq!(matched(Some("那个总在拍马屁的牧师")), 0);
+    }
+
+    #[test]
     fn full_text_takes_the_whole_book_up_to_the_cutoff() {
         let (_dir, db) = library();
         let (excerpts, _) = tauri::async_runtime::block_on(retrieve_for_question(
             &db,
-            &Offline,
+            &Offline::default(),
             "b1",
             "anything",
             RetrievalPlan {
@@ -467,7 +548,7 @@ mod tests {
         // the background job).
         let (excerpts, _) = tauri::async_runtime::block_on(retrieve_for_question(
             &db,
-            &Offline,
+            &Offline::default(),
             "b1",
             "Darcy’s Pemberley",
             plan(None),

@@ -58,7 +58,7 @@ export default function LearningCardNotes({
 
       {notes.slice(0, 2).map((note) => (
         <article key={note.id} className="group border-t border-border-light py-2 first:border-t-0 first:pt-0">
-          <p className="whitespace-pre-wrap break-words text-caption leading-[1.55] text-text-secondary">
+          <p data-ai-surface="reader_note" className="whitespace-pre-wrap break-words text-caption leading-[1.55] text-text-secondary">
             {note.content}
           </p>
           <div className="mt-1.5 flex min-h-6 items-center gap-2 text-caption text-text-muted">

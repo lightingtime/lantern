@@ -28,6 +28,7 @@ import AiServiceDetail from "./AiServiceDetail";
 import AiRoleRows, { AI_ROLES_MANUAL_KEY, autoAssignRoleUpdates } from "./AiRoleRows";
 import AddModelDialog, { type AddModelStart } from "./AddModelDialog";
 import type { AddModelTarget, NewServiceKind } from "./ai-add-target";
+import { takeConnectRequest } from "../settings-open";
 import ConnectServiceFlow, { type ConnectStep } from "./ConnectServiceFlow";
 import { useServiceDraft } from "./useServiceDraft";
 import { type AiConnectionTestResult, type AiCredential, type AiEffortHints, type AiProfile, type OAuthStatus } from "./ai-profile";
@@ -43,15 +44,21 @@ import ModelCheckNotice from "./ModelCheckNotice";
 import { missingKeyState, wantsMissingKeyNotice, type MissingKeyPeer } from "./missing-key";
 import type { SettingsProps } from "./types";
 import { platform } from "../../services/platform";
-import { useSettings } from "../../hooks/useSettings";
+import { getAllSettings, useSettings } from "../../hooks/useSettings";
 import { useModelChecks } from "../../hooks/useModelChecks";
 import { modelNoticeFor } from "../../utils/modelCheck";
 import { rechargePageKey, rechargeUrlFor } from "../../utils/aiFailure";
 import { useRetryOnReturn } from "../../hooks/useRetryOnReturn";
 import { cleanText } from "../../utils/cleanInput";
+import { announceAiConfigChange } from "../onboarding/ai-configured";
 import AutoAnalysisIntro from "../onboarding/AutoAnalysisIntro";
 import BackgroundStartCard from "./BackgroundStartCard";
-import { AUTO_ANALYSIS_INTRO_KEY, shouldIntroduceAutoAnalysis } from "../onboarding/onboarding-state";
+import {
+  AUTO_ANALYSIS_INTRO_KEY,
+  AUTO_ANALYSIS_INTRO_PENDING,
+  isAutoAnalysisIntroPending,
+  shouldIntroduceAutoAnalysis,
+} from "../onboarding/onboarding-state";
 
 interface AiSettingsProps extends SettingsProps {
   onSaveRef?: (save: (() => void) | null) => void;
@@ -265,7 +272,10 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   // 「重新检测」 on a service a request found a problem with (E2b), by its key.
   const [retestingKey, setRetestingKey] = useState<string | null>(null);
   const [graceNow, setGraceNow] = useState(() => Date.now());
-  const [introduceAuto, setIntroduceAuto] = useState(false);
+  // Up here at once; stored too, so it is still up after another tab.
+  const [introduceHere, setIntroduceHere] = useState(false);
+  const introAnsweredRef = useRef(false);
+  const introduceAuto = introduceHere || isAutoAnalysisIntroPending(settings);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const profilesRef = useRef<AiProfile[]>([]);
   const savedProfilesRef = useRef<AiProfile[]>([]);
@@ -386,6 +396,13 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     onDirtyChange?.(dirtyIds.size > 0);
   }, [dirtyIds, onDirtyChange]);
 
+  // The library banner and the reading rows ask again on this. Not while a
+  // save is running: a toggle shows its new state before the write is done.
+  useEffect(() => {
+    if (loading || busyId !== null) return;
+    announceAiConfigChange();
+  }, [busyId, credentials, loading, savedProfiles]);
+
   // A request that hit an unsupported level clears it server-side and may have
   // just learned the real ones, so pull both back in.
   useEffect(() => {
@@ -493,6 +510,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       reasoningEffortAllFeatures: profile.reasoning_effort_all_features,
       keepAlive: profile.keep_alive?.trim() || null,
     });
+    announceAiConfigChange();
     const nextSavedProfiles = updateOne(savedProfilesRef.current, saved.id, saved);
     savedProfilesRef.current = nextSavedProfiles;
     // A debounced save may resolve after the user has resumed typing. Only
@@ -607,10 +625,14 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   const autoAssignRoles = useCallback(
     async (nextProfiles: readonly AiProfile[], nextCredentials: Record<string, AiCredential[]>) => {
       const nextUsable = computeUsable(nextProfiles, nextCredentials);
+      // Read here, not from `settingsRef`: an unread or failed read looks like
+      // "no role chosen" and would overwrite the stored choices.
+      const stored = await getAllSettings().catch(() => null);
+      if (!stored) return;
       const updates = autoAssignRoleUpdates({
         profiles: nextProfiles,
         usable: nextUsable,
-        settings: settingsRef.current,
+        settings: stored,
       });
       if (Object.keys(updates).length > 0) {
         await saveSettings(updates);
@@ -713,6 +735,13 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setLocalConnectStep(step);
   }, [discardDraft]);
 
+  // Settings opened to connect a service already picked elsewhere (引导第三步).
+  useEffect(() => {
+    if (stackRef.current && !stackRef.current.isActive) return;
+    const kind = takeConnectRequest();
+    if (kind) startConnect(kind);
+  }, [startConnect]);
+
   const addModels = useCallback(async (target: AddModelTarget, models: string[]) => {
     if (models.length === 0) return;
     setError(null);
@@ -759,6 +788,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setError(null);
     try {
       await invoke("ai_set_service_key", { profileIds: ids, value });
+      announceAiConfigChange();
       const refreshed = await Promise.all(ids.map((id) => refreshCredentials(id)));
       const [first] = refreshed;
       const nextCredentials = { ...credentialsRef.current };
@@ -818,6 +848,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     try {
       // Also clears every job that was pointed at one of its models.
       await invoke("ai_delete_service", { profileIds: ids });
+      announceAiConfigChange();
       forgetProfiles(ids);
       closeServicePage();
       await refreshSettings();
@@ -836,6 +867,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setError(null);
     try {
       await invoke("ai_delete_profile", { id });
+      announceAiConfigChange();
       forgetProfiles([id]);
       // A choice left pointing at a deleted model goes back to its default.
       for (const key of PROFILE_CHOICE_KEYS) {
@@ -873,6 +905,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       );
       if (Object.keys(moved).length > 0) await saveSettings(moved);
       await invoke("ai_delete_profile", { id: profile.id });
+      announceAiConfigChange();
       forgetProfiles([profile.id]);
       showSavedToast(t("settings.ai.modelCheck.switched", { model: twin.model }));
     } catch (nextError) {
@@ -892,6 +925,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       await enqueueByKey(`ai-profile:${id}`, () =>
         invoke("ai_set_profile_enabled", { id, enabled }),
       );
+      announceAiConfigChange();
       if (enabled) await autoAssignRoles(profilesRef.current, credentialsRef.current);
     } catch (nextError) {
       replaceProfiles(updateOne(profilesRef.current, id, { enabled: previous }));
@@ -927,8 +961,19 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   }, [replaceProfiles, replaceSavedProfiles]);
 
   const dismissAutoIntro = useCallback(() => {
-    setIntroduceAuto(false);
-    void saveSetting(AUTO_ANALYSIS_INTRO_KEY, "true");
+    introAnsweredRef.current = true;
+    setIntroduceHere(false);
+    void saveSetting(AUTO_ANALYSIS_INTRO_KEY, "true").catch(() => {});
+  }, [saveSetting]);
+
+  // Asks the store, not this pane's copy: a copy that failed to load, or is a
+  // moment old, must not bring back a disclosure already answered.
+  const introduceAutoAnalysis = useCallback(async () => {
+    const stored = await getAllSettings().catch(() => null);
+    if (!stored || introAnsweredRef.current || !shouldIntroduceAutoAnalysis(stored)) return;
+    setIntroduceHere(true);
+    if (isAutoAnalysisIntroPending(stored)) return;
+    await saveSetting(AUTO_ANALYSIS_INTRO_KEY, AUTO_ANALYSIS_INTRO_PENDING).catch(() => {});
   }, [saveSetting]);
 
   const testProfile = async (profile: AiProfile) => {
@@ -989,7 +1034,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       // one read answers for every model the service serves.
       if (result.success) void recheckModel(tested.id);
       // A working service is the first moment there is anything to disclose.
-      if (result.success && shouldIntroduceAutoAnalysis(settings)) setIntroduceAuto(true);
+      if (result.success) void introduceAutoAnalysis();
     } catch (nextError) {
       setError(errorText(nextError));
     } finally {
@@ -1067,7 +1112,9 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setOauthLoading(true);
     setError(null);
     try {
-      setOauthStatus(await invoke<OAuthStatus>("openai_oauth_login"));
+      const status = await invoke<OAuthStatus>("openai_oauth_login");
+      announceAiConfigChange();
+      setOauthStatus(status);
       markHealthStale(profilesRef.current.filter((profile) => profile.auth_mode === "oauth").map((profile) => profile.id));
       showSavedToast(t("settings.ai.oauthSuccess"));
     } catch (nextError) {
@@ -1082,6 +1129,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setError(null);
     try {
       await invoke("openai_oauth_logout");
+      announceAiConfigChange();
       setOauthStatus({ connected: false, account_id: null });
       markHealthStale(profilesRef.current.filter((profile) => profile.auth_mode === "oauth").map((profile) => profile.id));
     } catch (nextError) {
@@ -1354,9 +1402,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   return (
     <div className="pb-6 pt-2" data-ai-page="services">
       {introduceAuto ? (
-        <div className="mb-5 rounded-field border border-accent-bg bg-accent-bg px-4 py-4">
-          <AutoAnalysisIntro onDone={dismissAutoIntro} />
-        </div>
+        <AutoAnalysisIntro onDone={dismissAutoIntro} />
       ) : null}
       <SettingsGroup
         label={t("settings.models.groupServices")}

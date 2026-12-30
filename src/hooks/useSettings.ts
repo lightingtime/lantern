@@ -14,6 +14,14 @@ import {
 export function useSettings() {
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  // True once a read has succeeded, and stays true through a later `refresh`:
+  // what is on screen is still a read value. After a failed read it stays false
+  // — the empty `settings` then means "unknown", not "nothing stored", so
+  // nothing may write or show defaults from it.
+  const [loaded, setLoaded] = useState(false);
+  // The last read failed. Kept while a retry is on its way, so what offers the
+  // retry stays on screen.
+  const [failed, setFailed] = useState(false);
   const enqueue = useCallback(
     (write: () => Promise<void>) => enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, write),
     [],
@@ -24,8 +32,11 @@ export function useSettings() {
     try {
       const result = await getAllSettings();
       setSettings(result);
+      setLoaded(true);
+      setFailed(false);
     } catch (err) {
       console.error("Failed to load settings:", err);
+      setFailed(true);
     } finally {
       setLoading(false);
     }
@@ -64,7 +75,7 @@ export function useSettings() {
     await notifySettingsChanged({ [key]: value }).catch(() => {});
   }), [enqueue]);
 
-  return { settings, loading, refresh, saveBulk, save };
+  return { settings, loading, loaded, failed, refresh, saveBulk, save };
 }
 
 let sharedRead: Promise<Record<string, string>> | null = null;

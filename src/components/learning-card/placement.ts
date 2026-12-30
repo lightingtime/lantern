@@ -1,11 +1,13 @@
-import type { SerializableRect } from "../reader-interaction";
+import { MIN_TWO_COLUMN_SLOT } from "../reader-settings.ts";
+import type { FoliateView } from "../../pages/reader/foliate-types";
+import { serializableRect, viewportRectForRange, type ReaderInteraction, type SerializableRect } from "../reader-interaction.ts";
 import { NO_INSETS, clampInto, safeBounds, type Insets } from "../anchored-placement.ts";
 
 /**
  * Where a learning card opens, as data.
  *
  * Split out of `LearningCardController` so the geometry can be tested without a
- * React tree or a DOM: it is arithmetic on four rectangles and nothing else.
+ * React tree. Only measureCardPage reads the live paginator and chapter DOM.
  */
 
 export interface CardPoint {
@@ -87,6 +89,51 @@ export function marginDock(
   return null;
 }
 
+export type CardPage = SerializableRect & { spreadLineHeight?: number; anchorOnLeft?: boolean };
+
+export function measureCardPage(
+  view: FoliateView | null,
+  interaction: Pick<ReaderInteraction, "anchorRect" | "location">,
+  previous?: CardPage | null,
+): CardPage | null {
+  const renderer = view?.renderer;
+  const rect = renderer?.pageRect;
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  const page = { ...serializableRect(rect), anchorOnLeft: previous?.anchorOnLeft };
+  if (renderer.scrolled || renderer.heads?.length !== 2) return page;
+  const content = renderer.getContents()[0];
+  const doc: Document | undefined = content?.doc;
+  const style = doc?.body && doc.defaultView?.getComputedStyle(doc.body);
+  if (!style || style.writingMode !== "horizontal-tb") return page;
+  const gutter = (page.left + page.right) / 2;
+  const opening = interaction.anchorRect;
+  let anchorOnLeft = previous?.anchorOnLeft ?? (opening.left + opening.width / 2 < gutter);
+  // After reflow the same word can move to the other column. An offscreen
+  // word has no useful viewport coordinate, so keep its last visible side.
+  if (previous && view && doc && interaction.location) {
+    try {
+      const target = view.resolveCFI(interaction.location);
+      if (target.index === content.index) {
+        const anchor = viewportRectForRange(target.anchor(doc));
+        const x = anchor.left + anchor.width / 2;
+        if (anchor.width > 0 && x >= page.left && x < page.right) anchorOnLeft = x < gutter;
+      }
+    } catch {
+      // The section may have been replaced during a page turn.
+    }
+  }
+  return { ...page, spreadLineHeight: parseFloat(style.lineHeight), anchorOnLeft };
+}
+
+/** The paginator may show one column even when the reader requested two. */
+export function spreadSlot(
+  page: CardPage | null | undefined,
+  readerWidth: number,
+): number | null {
+  if (!page?.spreadLineHeight || readerWidth < MIN_TWO_COLUMN_SLOT * 2) return null;
+  return Math.min(page.width, readerWidth) / 2;
+}
+
 /**
  * Where a card opens for one interaction.
  *
@@ -99,13 +146,31 @@ export function cardPosition(
   readerRect: SerializableRect | DOMRect | null | undefined,
   width: number,
   stackIndex = 0,
-  textRect?: SerializableRect | DOMRect | null,
+  textRect?: CardPage | null,
   insets: Insets = NO_INSETS,
 ): CardPlacement {
   const reader = boundsOrWindow(readerRect, insets);
   const margin = CARD_MARGIN;
   const availableHeight = Math.max(0, reader.height - margin * 2);
   const maxHeight = Math.min(window.innerHeight * 0.75, availableHeight);
+
+  const cascade = Math.min(stackIndex, STACK_STEP_LIMIT) * STACK_STEP;
+  const slot = spreadSlot(textRect, reader.width);
+  if (slot && textRect?.spreadLineHeight) {
+    const gutter = (textRect.left + textRect.right) / 2;
+    const onRight = textRect.anchorOnLeft
+      ?? (interaction.anchorRect.left + interaction.anchorRect.width / 2 < gutter);
+    // Reading continues at the top of the right page while the answer arrives.
+    const offset = onRight ? 4 * textRect.spreadLineHeight : 0;
+    // Very short windows still need room for the header and scrollable answer.
+    const bottom = reader.bottom - margin;
+    const top = Math.max(reader.top + margin, Math.min(textRect.top + offset + cascade, bottom - 200));
+    return {
+      left: gutter + (onRight ? slot : -slot) / 2 - width / 2,
+      top,
+      maxHeight: Math.max(0, Math.min(maxHeight, bottom - top)),
+    };
+  }
 
   const docked = marginDock(reader, textRect, width, margin);
   const preferredRight = interaction.anchorRect.right + 8;
@@ -127,7 +192,6 @@ export function cardPosition(
     ? Math.min(interaction.anchorRect.bottom + 8, reader.bottom - maxHeight - margin)
     : Math.max(reader.top + margin, interaction.anchorRect.top - maxHeight - 8);
 
-  const cascade = Math.min(stackIndex, STACK_STEP_LIMIT) * STACK_STEP;
   return {
     // A docked card cascades downward only. Stepping it sideways too would walk
     // the stack straight back onto the text the dock exists to keep clear.

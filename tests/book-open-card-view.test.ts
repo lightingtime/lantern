@@ -8,10 +8,14 @@ import {
   bandShares,
   classifyOpenCardBody,
   classifyRidge,
+  splitChapterTitle,
   disclosureRows,
   estimateRemainingWords,
+  fitRidgeBars,
   formatApproxHours,
+  isChineseBook,
   isScannedPdf,
+  MAX_RIDGE_BARS,
   openSurface,
   referenceBookComparison,
   roundPercent,
@@ -42,8 +46,8 @@ function difficulty(overrides: Partial<BookDifficulty> = {}): BookDifficulty {
   };
 }
 
-function book(overrides: Partial<{ format: string; status: string }> = {}) {
-  return { format: "epub", status: "unread", ...overrides } as { format: string; status: "reading" | "finished" | "unread" };
+function book(overrides: Partial<{ format: string; status: string; title: string; language: string | null }> = {}) {
+  return { format: "epub", status: "unread", title: "The Last Boat", language: "en", ...overrides } as { format: string; status: "reading" | "finished" | "unread"; title: string; language: string | null };
 }
 
 // --- isScannedPdf ---------------------------------------------------------
@@ -73,6 +77,22 @@ test("only a never-opened book gets the card", () => {
   // first-open greeting, not a "here are this book's numbers again" panel.
   // Those numbers live on the book's own Details page from then on.
   assert.equal(openSurface(book({ status: "finished" }), options), "none");
+});
+
+test("a Chinese book opens without the card", () => {
+  const options = { enabled: true, sessionDismissed: false };
+  assert.equal(isChineseBook({ title: "三体", language: "und" }), true);
+  assert.equal(isChineseBook({ title: "Lantern", language: "und" }), false);
+  for (const language of ["zh", "zh-CN", "zh_Hant", "ZH", "chi", "cmn"]) {
+    assert.equal(openSurface(book({ language }), options), "none", language);
+  }
+  // Until the language is known, the title has to do.
+  for (const language of [null, "", undefined]) {
+    assert.equal(openSurface(book({ language, title: "最后一班船" }), options), "none");
+    assert.equal(openSurface(book({ language }), options), "card");
+  }
+  // An English book the reader renamed in Chinese is still an English book.
+  assert.equal(openSurface(book({ language: "en-GB", title: "最后一班船" }), options), "card");
 });
 
 test("the master toggle and a per-book session dismissal both suppress the card", () => {
@@ -204,6 +224,21 @@ test("a peak well above the median names the hardest titled chapter", () => {
   }
 });
 
+test("a book with hundreds of chapters fits the card and keeps its peak", () => {
+  const bars = Array.from({ length: 370 }, (_, index) => ({
+    sectionOrder: index,
+    heightPercent: index === 251 ? 100 : 24 + (index % 7),
+    tier: index === 251 ? ("hi" as const) : ("none" as const),
+    chapterTitle: null,
+  }));
+  const fitted = fitRidgeBars(bars);
+  assert.equal(fitted.length, MAX_RIDGE_BARS);
+  assert.deepEqual(fitted.filter((bar) => bar.tier === "hi").map((bar) => bar.sectionOrder), [251]);
+  const orders = fitted.map((bar) => bar.sectionOrder);
+  assert.deepEqual(orders, [...new Set(orders)].sort((a, b) => a - b));
+  assert.deepEqual(fitRidgeBars(bars.slice(0, 40)), bars.slice(0, 40));
+});
+
 test("a peak with no chapter title falls back to unavailable rather than a machine index", () => {
   const sections = [
     section({ sectionOrder: 0, chapterTitle: "Chapter One", band4: 20, band5: 5, totalTokens: 1000 }),
@@ -249,6 +284,63 @@ test("a flat distribution reads as flat even when every section is titled", () =
   ];
   const state = classifyRidge(sections, { format: "epub", title: "Some Book" }, "done");
   assert.equal(state.kind, "flat");
+  // No bar is singled out under a sentence saying none stands out.
+  if (state.kind === "flat") {
+    assert.ok(state.bars.every((bar) => bar.tier === "none" && bar.heightPercent >= 34 && bar.heightPercent <= 47));
+  }
+});
+
+test("the edition's own pages and one-word divider pages are never the hardest stretch", () => {
+  const story = [
+    section({ sectionOrder: 2, chapterTitle: "I", band4: 20, band5: 5 }),
+    section({ sectionOrder: 3, chapterTitle: "II", band4: 90, band5: 60 }),
+    section({ sectionOrder: 4, chapterTitle: "III", band4: 22, band5: 6 }),
+  ];
+  // Pride and Prejudice named its imprint; War and Peace the leaf that says only 「Epilogue」.
+  const pages = ["Imprint", "Contents", "Colophon", "Uncopyright", "Copyright © 2019 by Example Press", "THE FULL PROJECT GUTENBERG LICENSE", "Endnotes", "版权信息"]
+    .map((chapterTitle, index) => section({ sectionOrder: 10 + index, chapterTitle, band4: 400, band5: 200 }));
+  const divider = section({ sectionOrder: 30, chapterTitle: "Epilogue", totalTokens: 1, band4: 1, band5: 0 });
+  const state = classifyRidge([...pages, ...story, divider], { format: "epub", title: "Some Book" }, "done");
+  assert.equal(state.kind, "peak");
+  if (state.kind === "peak") {
+    assert.equal(state.peakTitle, "II");
+    assert.deepEqual(state.bars.map((bar) => bar.sectionOrder), [2, 3, 4]);
+  }
+  assert.deepEqual(classifyRidge([...pages, divider], { format: "epub", title: "Some Book" }, "done"), { kind: "unavailable" });
+});
+
+test("an epilogue that is part of the story still counts", () => {
+  const state = classifyRidge([
+    section({ sectionOrder: 0, chapterTitle: "Chapter One", band4: 20, band5: 5 }),
+    section({ sectionOrder: 1, chapterTitle: "Chapter Two", band4: 22, band5: 5 }),
+    section({ sectionOrder: 2, chapterTitle: "Epilogue", band4: 200, band5: 100 }),
+  ], { format: "epub", title: "Some Book" }, "done");
+  assert.equal(state.kind === "peak" && state.peakTitle, "Epilogue");
+});
+
+test("a chapter's number is read from its own title and never made up", () => {
+  const cases: [string, number | null, string | null][] = [
+    ["VIII: Salisbury", 8, "Salisbury"],
+    ["Chapter 8. Salisbury", 8, "Salisbury"],
+    ["CHAPTER XLIII", 43, null],
+    ["XLIII", 43, null],
+    ["12", 12, null],
+    ["第 8 章 索尔兹伯里", 8, "索尔兹伯里"],
+    ["第八章 索尔兹伯里", 8, "索尔兹伯里"],
+    ["第十二章", 12, null],
+    ["第四十三回", 43, null],
+    ["第一百零五章", 105, null],
+    ["Chapter L", 50, null],
+    ["1.2 Installing", null, "1.2 Installing"],
+    ["Chapter 3.5", null, "Chapter 3.5"],
+    ["Salisbury", null, "Salisbury"],
+    ["Chapter Two", null, "Chapter Two"],
+    ["C. Auguste Dupin", null, "C. Auguste Dupin"],
+    ["I Am Born", null, "I Am Born"],
+    ["1805: A Year", null, "1805: A Year"],
+    ["Civil War", null, "Civil War"],
+  ];
+  for (const [title, number, name] of cases) assert.deepEqual(splitChapterTitle(title), { number, name }, title);
 });
 
 // --- estimateRemainingWords / formatApproxHours ---------------------------

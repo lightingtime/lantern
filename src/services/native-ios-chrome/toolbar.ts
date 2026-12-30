@@ -6,6 +6,8 @@
  * Completely inert outside iOS (`isNativeChromeActive() === false`).
  */
 
+import { isPrepareRow, type PrepareRow } from "../../utils/prepareRows.ts";
+import { buildPrepareBookNode } from "./menus.ts";
 import {
   addNativeChromeListener,
   invokeNativeChrome,
@@ -34,7 +36,6 @@ export const BOOK_DETAILS_NAV_ACTION = {
 } as const;
 
 export const BOOK_DETAILS_MENU_ACTION = {
-  PREPARE_WHOLE_BOOK: "prepare-whole-book",
   EDIT_INFO: "edit-info",
   DELETE: "delete",
 } as const;
@@ -91,7 +92,7 @@ export function buildBookDetailsToolbarPayload(
 }
 
 export interface BookDetailsMoreMenuLabels {
-  prepareWholeBook: string;
+  prepareBook: string;
   editInfo: string;
   deleteBook: string;
 }
@@ -99,6 +100,7 @@ export interface BookDetailsMoreMenuLabels {
 /** Builds the native top-right `…` `UIMenu` replacing `BookDetails`'s Web BottomSheet. */
 export function buildBookDetailsMoreMenu(
   labels: BookDetailsMoreMenuLabels,
+  prepareRows: PrepareRow[][],
 ): MenuNodePayload[] {
   return [
     {
@@ -106,11 +108,7 @@ export function buildBookDetailsMoreMenu(
       title: "",
       inline: true,
       children: [
-        {
-          id: BOOK_DETAILS_MENU_ACTION.PREPARE_WHOLE_BOOK,
-          title: labels.prepareWholeBook,
-          sfSymbol: "book.closed",
-        },
+        buildPrepareBookNode(labels.prepareBook, prepareRows),
         {
           id: BOOK_DETAILS_MENU_ACTION.EDIT_INFO,
           title: labels.editInfo,
@@ -136,7 +134,7 @@ export function buildBookDetailsMoreMenu(
 
 export interface BookDetailsNavActionHandlers {
   onBack: () => void;
-  onPrepareWholeBook: () => void;
+  onPrepareRow: (rowId: string) => void;
   onEditInfo: () => void;
   onDelete: () => void;
 }
@@ -153,10 +151,11 @@ export function dispatchBookDetailsNavAction(
   if (event.actionId !== BOOK_DETAILS_NAV_ACTION.MORE) {
     return false;
   }
+  if (event.menuItemId && isPrepareRow(event.menuItemId)) {
+    handlers.onPrepareRow(event.menuItemId);
+    return true;
+  }
   switch (event.menuItemId) {
-    case BOOK_DETAILS_MENU_ACTION.PREPARE_WHOLE_BOOK:
-      handlers.onPrepareWholeBook();
-      return true;
     case BOOK_DETAILS_MENU_ACTION.EDIT_INFO:
       handlers.onEditInfo();
       return true;

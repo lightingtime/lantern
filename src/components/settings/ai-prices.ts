@@ -132,10 +132,10 @@ export const LOOKUP: TokenUse = { input: 1500, output: 400 };
 /**
  * Every automatic job over one novel, all switched on: the sum of
  * `BOOK_JOB_USE` in `auto-analysis-cost.ts`, measured on *Pride and Prejudice*
- * against the fake AI server (12-06, H3; Luna about 2.2 元 a book). A test
+ * against the fake AI server (12-06, H3; Luna about 3.2 元 a book, relationships estimated). A test
  * keeps the two equal.
  */
-export const BOOK_BACKGROUND: TokenUse = { input: 2_916_742, cachedInput: 1_916_032, output: 374_460 };
+export const BOOK_BACKGROUND: TokenUse = { input: 3_368_742, cachedInput: 1_916_032, output: 571_460 };
 
 /** US dollars for `use` on `model`, at the peak price; cached input at the cached price. */
 export function costUsd(model: KnownModel, use: TokenUse): number {

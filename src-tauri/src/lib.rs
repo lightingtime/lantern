@@ -319,114 +319,10 @@ fn boot_sync_engine(
     Ok(())
 }
 
-/// Attach the application menu bar and its event handler.
-///
-/// `Builder::menu` and `Builder::on_menu_event` are `#[cfg(desktop)]` in Tauri,
-/// so calling them unconditionally is a compile error for an ios/android target.
-/// A phone has no menu bar and no Finder/Explorer to reveal logs in, so the
-/// mobile arm is the identity function rather than a reduced menu.
-///
-/// The desktop menu is macOS-only. `Menu::default` gives macOS the app menu a
-/// Mac window is expected to have (About/Quit/Services live nowhere else) and
-/// costs that platform nothing, because the window frame already leaves room
-/// for the strip. On Windows the very same menu renders as a File/Edit/Window/
-/// Help bar stacked above the reader's own header — a second chrome strip
-/// repeating what the toolbar does — so it is not installed there. Nothing is
-/// lost by dropping it: "Show Logs" is a Settings button (`GeneralSettings`)
-/// and a reader diagnostics action, both calling the same `reveal_logs`
-/// command, and update checks run from the Settings UI.
-#[cfg(desktop)]
-fn install_menu(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
-    #[cfg(target_os = "macos")]
-    return install_macos_menu(builder);
-
-    #[cfg(not(target_os = "macos"))]
-    return builder;
-}
-
-/// The macOS menu: the platform default menu plus the two Lantern entries.
-#[cfg(all(desktop, target_os = "macos"))]
-fn install_macos_menu(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
-    builder
-        .menu(|handle| {
-            // Start from the per-platform default menu so the standard
-            // App / Edit / View / Window entries stay intact. Only the
-            // Help submenu is augmented — the default Help on macOS is
-            // effectively empty (the About entry lives in the app menu),
-            // so we append a single "Reveal Logs" item there.
-            //
-            // Label is English at boot. Tauri's `.menu()` callback runs
-            // before `.setup()`, so the user-language setting (in the
-            // SQLite `settings` table) isn't readable yet. The i18n keys
-            // (`menu.help.revealLogs`) exist in en.json/zh.json for the
-            // Settings UI; menu localization would mean deferring menu
-            // construction to setup() via `app.set_menu()`. Tracked as a
-            // follow-up.  [[follow-up-220-menu-i18n]]
-            let menu = tauri::menu::Menu::default(handle)?;
-            let label = if cfg!(target_os = "macos") {
-                "Reveal Logs in Finder"
-            } else {
-                "Show Logs in Explorer"
-            };
-            if let Some(help_kind) = menu.get(tauri::menu::HELP_SUBMENU_ID) {
-                if let Some(help) = help_kind.as_submenu() {
-                    let item = tauri::menu::MenuItem::with_id(
-                        handle,
-                        "reveal_logs",
-                        label,
-                        true,
-                        None::<&str>,
-                    )?;
-                    help.append(&item)?;
-                }
-            }
-
-            // "Check for Updates…" belongs in the app submenu — items[0] on
-            // macOS, the "Lantern" menu — directly under About, which is
-            // where a Mac user looks for it. Index 1 is the slot right after
-            // About. Windows/Linux placement is deliberately out of scope for
-            // this pass; the launch auto-check still runs there.
-            //
-            // English at boot for the same reason as the item above.
-            #[cfg(target_os = "macos")]
-            if let Some(app_kind) = menu.items()?.first() {
-                if let Some(app_submenu) = app_kind.as_submenu() {
-                    let item = tauri::menu::MenuItem::with_id(
-                        handle,
-                        "check_for_updates",
-                        "Check for Updates…",
-                        true,
-                        None::<&str>,
-                    )?;
-                    app_submenu.insert(&item, 1)?;
-                }
-            }
-
-            Ok(menu)
-        })
-        .on_menu_event(|app, event| {
-            if event.id() == "reveal_logs" {
-                if let Err(e) = commands::app::reveal_logs(app.clone()) {
-                    log::warn!("menu: reveal_logs failed: {e}");
-                }
-            }
-            // The update UI lives in the main window, which on macOS may be
-            // hidden (red button hides rather than closes), so surface it
-            // before asking it to check — otherwise the click does nothing
-            // visible.
-            if event.id() == "check_for_updates" {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-                let _ = app.emit("menu:check-for-updates", ());
-            }
-        })
-}
-
-#[cfg(mobile)]
-fn install_menu(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
-    builder
+/// Use the normal ExitRequested path so every reader can save progress.
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -490,7 +386,7 @@ pub fn run() {
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_haptics::init());
 
-    let app = install_menu(builder)
+    let app = platform::menu::install(builder)
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Focused(true) = event {
                 // Another device may have changed an AI service meanwhile.
@@ -724,6 +620,8 @@ pub fn run() {
             app.manage(commands::transfer::PendingImport::default());
             app.manage(commands::books::OpenRequest::default());
             app.manage(commands::remote_sync::RemoteSyncState::default());
+            commands::library_drive::clean_up(&local_dir);
+            app.manage(commands::library_drive::LibraryDriveState::default());
             app.manage(sync::activity::SyncActivity::default());
             // iOS: the cloud-drive runner hears of going to the back and
             // coming back from UIKit itself; the last pass then starts before
@@ -764,6 +662,7 @@ pub fn run() {
             commands::offline_dictionary::resume_pending(app.handle());
             commands::books::resume_interrupted_book_conversions(app.handle().clone());
             commands::book_difficulty::resume_interrupted_book_difficulty(app.handle().clone());
+            commands::coverage::resume_interrupted_book_coverage(app.handle().clone());
             commands::shelf_auto_status::resume(app.handle().clone());
             // A discussion answer the app quit in the middle of keeps what it
             // wrote, marked 上次没写完. Before the webview can ask a new
@@ -792,7 +691,12 @@ pub fn run() {
             }
             // Fill in the file hash of books imported before it was kept
             // (migration 018), so the same file opened again finds them.
-            commands::books::spawn_source_hash_backfill(app.state::<Db>().inner().clone());
+            commands::books::spawn_source_hash_backfill(
+                app.state::<Db>().inner().clone(),
+                app.handle().clone(),
+            );
+            // One-time classification of legacy sync evidence (repair on only).
+            sync::replay::repair::spawn_on_start(app.state::<Db>().inner().clone());
             ai::grounding::index::schedule_fts_rebuild(app.handle().clone());
             credential_sync::spawn(app.handle().clone());
 
@@ -861,9 +765,11 @@ pub fn run() {
             commands::app::read_pool_waits,
             commands::app::log_webview_warning,
             commands::traffic_lights::set_traffic_light_position,
+            commands::traffic_lights::set_traffic_lights_hidden,
             commands::traffic_lights::read_traffic_lights,
             commands::traffic_lights::e2e_window_action,
             startup_failure::startup_failure,
+            quit_app,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             commands::library_backup::startup_restore_choose,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -904,6 +810,8 @@ pub fn run() {
             commands::books::check_book_available,
             commands::books::diagnose_book_file,
             icloud::download::cancel_book_download,
+            commands::book_title::original_book_title,
+            commands::book_title::suggested_book_title,
             commands::books::cover_image_preview,
             commands::books::update_book_cover,
             commands::books::update_book_metadata,
@@ -932,6 +840,9 @@ pub fn run() {
             commands::shelf_auto_status::list_shelf_auto_status,
             commands::shelf_auto_status::mark_shelf_auto_status_seen,
             commands::shelf_auto_status::retry_shelf_auto_status,
+            commands::shelf_auto_status::chapters::prepare_book_chapters,
+            commands::shelf_auto_status::chapters::get_book_chapter_choice,
+            commands::shelf_auto_status::pause_shelf_auto_status,
             commands::coverage::preview_vocab_profile_clear,
             commands::coverage::clear_vocab_profile,
             // Local reading history and optional AI prose (never synced)
@@ -946,6 +857,7 @@ pub fn run() {
             // migration's header comment for the sync note).
             commands::reading_behavior::record_reading_behavior_batch,
             commands::reading_behavior::list_word_exposures,
+            commands::reading_behavior::current_chapter,
             // Optional local scanned-PDF OCR runtime and job pipeline.
             // Desktop-only — see the cfgs in `commands::ocr` for why. Only the
             // pipeline is gated; the asset resolver behind it ships everywhere.
@@ -973,6 +885,8 @@ pub fn run() {
             commands::ai::ai_reindex_book,
             commands::ai::ai_update_book_index,
             commands::ai::ai_stop_book_index,
+            commands::ai::ai_ask_books,
+            commands::ai::ai_prepare_opened_book,
             commands::ai::ai_books_needing_index,
             commands::ai::ai_reindex_converted_books,
             commands::ai::ai_index_all_books,
@@ -985,6 +899,7 @@ pub fn run() {
             commands::ai::update_book_overview,
             commands::ai::update_book_section_summary,
             commands::ai::ai_regenerate_book_summaries,
+            commands::ai::book_people_relations,
             commands::ai::list_person_aliases,
             commands::ai::list_people_so_far,
             commands::ai::build_person_aliases,
@@ -1075,9 +990,6 @@ pub fn run() {
             commands::speech::speech_list_models,
             commands::speech::speech_voice_options,
             commands::speech::speech_forget_voice_options,
-            commands::speech::speech_clone_sample,
-            commands::speech::speech_import_clone_sample,
-            commands::speech::speech_clear_clone_sample,
             // Learner profile and exam-to-CEFR estimates
             commands::language_assessments::estimate_cefr,
             commands::language_assessments::summarize_language_assessments,
@@ -1140,7 +1052,9 @@ pub fn run() {
             commands::ai::ai_optimize_prompt,
             commands::ai::ai_custom_action,
             commands::ai::ai_complete_text,
-            commands::ai::ai_xray,
+            commands::ai::person_card,
+            commands::ai::ai_person_intro,
+            commands::ai::collect_person_relations,
             commands::ai::ai_word_forms,
             commands::ai::word_memory_hint,
             commands::ai::ai_explain,
@@ -1267,6 +1181,12 @@ pub fn run() {
             commands::sync::sync_cancel,
             commands::sync::sync_compact,
             commands::sync::sync_remove_peer,
+            commands::library_drive::library_drive_status,
+            commands::library_drive::library_drive_connect,
+            commands::library_drive::library_drive_disconnect,
+            commands::library_drive::library_drive_list,
+            commands::library_drive::library_drive_download,
+            commands::library_drive::library_drive_cancel,
             commands::remote_sync::remote_sync_status,
             commands::remote_sync::remote_sync_test,
             commands::remote_sync::remote_sync_enable,

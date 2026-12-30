@@ -31,13 +31,14 @@ fn policy(tx: &Transaction, book: &str) -> AppResult<Option<Policy>> {
         .optional()?)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+// Serde only for `_parked_notes`: a snapshot row parks as its edit.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Value {
     Note(NotePayload),
     Blank(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Edit {
     pub value: Value,
     pub retained_from: Option<String>,

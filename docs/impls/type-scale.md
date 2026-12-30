@@ -60,7 +60,7 @@ Tailwind 4 的 `--text-*` 主题变量会生成同名工具类，配对的行高
 2. 全仓替换：按第 2 节的并档表把 `text-[Npx]`、`md:text-[Npx]`、`touch:text-[Npx]` 以及零星的 `text-xs` / `text-sm` / `text-base` / `text-lg` 换成层级类。7–10.8 这一段不能批量替换，按规则 1 逐个判断（约 230 处，集中在 `ReadingStats`、`PersonAliasesSection`、`ReaderSettings`、`book-details/CoverageSection`、`BookDetails`、`DictionaryContent`、`settings/*`）。
 3. 原来靠字号差 0.5px 区分的层次（例如 11 和 11.5、12 和 12.5）并档后会变成同一档，层次改由颜色（`text-text-muted` / `secondary`）和字重表达，不要为了保留差别再造中间档。
 4. 加一条自动检查拦住回潮：ESLint 规则或 `scripts/` 下的检查脚本，禁止 `src/` 里出现 `text-[<数字>px]`，接进 `npm run lint` 和 CI。确有理由的例外（跟随正文字号的卡片、图表里按数据算的字号）用行内注释放行并写明原因。
-5. `CLAUDE.md` 的 Conventions 加一条：字号只用八档层级类。
+5. `.claude/rules/ui.md` 加一条：字号只用八档层级类。
 
 ## 5. 分几个 PR
 

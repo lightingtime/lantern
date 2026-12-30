@@ -16,7 +16,8 @@ name: Release (one click)
 #   gh api -X POST repos/OA-Creation/lantern/actions/workflows/release-tag.yml/dispatches \
 #     -f ref=main -f 'inputs[version]=4.0.1' -f 'inputs[sha]=<full 40-character sha>'
 #
-# Add `-f 'inputs[dry_run]=true'` to run every check and stop before tagging.
+# Add `-f 'inputs[dry_run]=true'` to run every check and stop before tagging,
+# and `-f 'inputs[testflight]=false'` to release without the iPhone.
 #
 # Why a dispatch and not a pushed tag: a tag created with this run's
 # GITHUB_TOKEN does not start other workflows (GitHub's rule against loops),
@@ -56,6 +57,10 @@ on:
         description: "Hand the iPhone build to the public TestFlight group (off = Internal group only, no Beta App Review)"
         type: boolean
         default: true
+      testflight:
+        description: "Release the iPhone too (off = no iPhone build, no TestFlight upload, no iPhone in the release notes)"
+        type: boolean
+        default: true
 
 # The organization's default token is read-only; this run needs exactly these.
 permissions:
@@ -81,6 +86,7 @@ jobs:
       DRY_RUN: ${{ inputs.dry_run }}
       PUBLISH: ${{ inputs.publish }}
       TF_PUBLIC: ${{ inputs.testflight_public }}
+      TESTFLIGHT: ${{ inputs.testflight }}
     steps:
       - name: Check the inputs and the commit
         id: inputs
@@ -175,7 +181,7 @@ jobs:
           gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" >/dev/null
           echo "created $TAG -> $SHA"
           if ! gh api -X POST "repos/$GH_REPO/actions/workflows/release.yml/dispatches" \
-               -f ref="$TAG" -f "inputs[tag]=$TAG" -f "inputs[publish]=$PUBLISH" -f "inputs[testflight_public]=$TF_PUBLIC"; then
+               -f ref="$TAG" -f "inputs[tag]=$TAG" -f "inputs[publish]=$PUBLISH" -f "inputs[testflight_public]=$TF_PUBLIC" -f "inputs[testflight]=$TESTFLIGHT"; then
             echo "::error::could not start release.yml on $TAG; deleting the tag again"
             gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$TAG" || true
             exit 1
@@ -185,12 +191,18 @@ jobs:
             echo
             echo "release.yml is running on the tag: https://github.com/$GH_REPO/actions/workflows/release.yml"
             if [ "$PUBLISH" = "true" ]; then
-              echo "It publishes the release by itself once macOS is notarized and every asset checks out; otherwise the draft waits (release skill, step 8). Check TestFlight either way."
+              echo "It publishes the release by itself once macOS is notarized and every asset checks out; otherwise the draft waits (release skill, step 8)."
             else
               echo "Then follow the \`release\` skill from step 6 (assets, notarization, TestFlight, publish)."
+            fi
+            if [ "$TESTFLIGHT" = "true" ]; then
+              echo "The iPhone build goes to TestFlight as well: check that job either way."
+            else
+              echo "No iPhone build and no TestFlight upload (testflight=false)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Dry run summary
         if: ${{ inputs.dry_run }}
-        run: echo "### Dry run passed — ${{ steps.inputs.outputs.tag }} at \`$SHA\` would be released" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          echo "### Dry run passed — ${{ steps.inputs.outputs.tag }} at \`$SHA\` would be released, iPhone to TestFlight: $TESTFLIGHT" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -8,7 +8,7 @@ dev:
 dev-web:
 	npm run dev
 
-# Build production app
+# Build the app as a test build (docs/guide/verification.md, "Test builds")
 build:
 	npm run tauri build
 

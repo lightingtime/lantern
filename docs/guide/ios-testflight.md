@@ -25,7 +25,9 @@ The App Store is out of scope for now ([D-014](../roadmap/archive/mobile-ios.md#
 
 Nothing to do: pushing a stable `v*` tag runs `release.yml`, which calls this workflow with
 "What to Test" rendered from `docs/releases/v<version>.md` (the standing description plus the
-Chinese all-platform and `[iPhone]` items). A pre-release tag runs the unsigned build only.
+Chinese all-platform and `[iPhone]` items). The one-click release can leave the iPhone out with
+`testflight` off; upload that version later with the button below, run on its tag
+(`v<version>`) rather than on `main`, which may have moved on. A pre-release tag runs the unsigned build only.
 To re-upload without a release (a build about to expire, a failed upload), use Actions →
 **iOS TestFlight** → Run workflow (on `main`). Either way it:
 
@@ -45,6 +47,10 @@ later builds of the same version often go through without a full review. Each bu
 A pull request that touches the iPhone project runs the same release build unsigned
 (`check` job) and checks the privacy manifest, the export-compliance key and the build
 number in the archived app.
+
+Every build here is called `Lantern`, like the App Store one: it is the build that gets released.
+The version and build number are on Lantern's page in the TestFlight app. Local test builds are
+named differently (`verification.md` § Test builds).
 
 ## What App Store Connect checks on upload
 

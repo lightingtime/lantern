@@ -14,6 +14,7 @@ import {
   type ContextLineProfileCandidate,
 } from "./settings/auto-analysis-cost";
 import ProgressBar from "./ui/ProgressBar";
+import { readBookAiState } from "../services/book-ai-state";
 
 interface AiPanelRetrievalStatusProps {
   active: boolean;
@@ -103,7 +104,7 @@ export default function AiPanelRetrievalStatus({
         .catch(() => {});
     };
     const refreshStatus = () => {
-      invoke<BookAiIndexState>("get_book_ai_state", { bookId })
+      readBookAiState<BookAiIndexState>(bookId)
         .then((next) => {
           if (!disposed) setIndexStatus(next.indexStatus);
         })

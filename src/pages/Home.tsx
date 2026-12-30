@@ -1,4 +1,4 @@
-import { Activity, lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, type ReactNode } from "react";
+import { Activity, lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, type MouseEvent, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { routeTransitionRunning, runRouteTransition } from "../components/route-motion";
 import { Presence } from "../components/presence";
@@ -24,6 +24,8 @@ import NavRail from "../components/NavRail";
 import TabBar from "../components/TabBar";
 import PhoneDrawer from "../components/PhoneDrawer";
 import ShelfChips from "../components/ShelfChips";
+import { useDriveImport } from "./home/useDriveImport";
+import type { DriveOutcome } from "../components/library-drive-browser";
 import HomeDashboard from "./home/HomeDashboard";
 import Toast from "../components/ui/Toast";
 import { ACTIVE_FILTER_SESSION_KEY, isShelfFilter, listenForLibraryActions, workspaceOf } from "../components/library-actions";
@@ -175,6 +177,15 @@ let savedShelfScrollTop = 0;
 let cachedUserName = "";
 let cachedBookCounts = { all: 0, reading: 0, finished: 0 };
 let cachedDueForReviewCount = 0;
+
+/**
+ * The web view's own menu (Forward, Reload) means nothing on the shelf. It stays
+ * where it can do something: in a text field, and over selected text.
+ */
+function keepWebMenuAway(event: MouseEvent<HTMLElement>) {
+  const inField = event.target instanceof Element && event.target.closest("input, textarea, [contenteditable]");
+  if (!inField && !window.getSelection()?.toString()) event.preventDefault();
+}
 
 export default function Home() {
   const { t } = useTranslation();
@@ -330,7 +341,7 @@ export default function Home() {
 
   const searchParam = debouncedSearchQuery || undefined;
 
-  const { books, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode, { deferCachedRefresh: deferMountRefresh });
+  const { books, total, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refreshing, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode, { deferCachedRefresh: deferMountRefresh });
   // Warm only the modules after the shelf paints. The screens and their data
   // requests still mount on first use, including if idle hasn't run yet.
   useEffect(() => {
@@ -433,8 +444,8 @@ export default function Home() {
 
   // A book an import found on the shelf: pages in until it is listed (the
   // shelf loads a page at a time), then held in its hover look while it
-  // scrolls into view. A filter or search that leaves it out, or a page that
-  // fails to load, ends the search with the notice alone.
+  // scrolls into view. A filter or search that leaves it out, or a page or
+  // refresh that fails, ends the search with the notice alone.
   useEffect(() => {
     if (!locating) return;
     if (books.some((book) => book.id === locating)) {
@@ -442,14 +453,20 @@ export default function Home() {
       setLocated(locating);
       return;
     }
+    // A refresh drops the page on its way and keeps the same depth: wait it
+    // out, then ask again.
+    if (refreshing) {
+      locateAskedAt.current = null;
+      return;
+    }
     if (loading || loadingMore) return;
-    if (hasMore && locateAskedAt.current !== books.length) {
-      locateAskedAt.current = books.length;
-      void loadMore();
+    if (hasMore && !booksFailed && locateAskedAt.current !== books.length) {
+      // Only a request that went out counts as tried.
+      if (loadMore()) locateAskedAt.current = books.length;
     } else {
       setLocating(null);
     }
-  }, [locating, books, loading, loadingMore, hasMore, loadMore]);
+  }, [locating, books, loading, loadingMore, refreshing, booksFailed, hasMore, loadMore]);
   useEffect(() => {
     if (!located) return;
     document.querySelector("[data-located]")?.scrollIntoView({
@@ -579,6 +596,25 @@ export default function Home() {
     return () => { unlisten.then((fn) => fn()); };
   }, []);
 
+  // 「整理整本书」 may have cleaned a title in the background.
+  useEffect(() => {
+    const unlisten = listen("book-metadata-changed", () => {
+      refreshRef.current();
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, []);
+
+  // A book's own text settled which language it is in, which decides whether
+  // opening it shows the card. Debounced: a bulk import settles many.
+  useEffect(() => {
+    const refreshShelf = debounce(() => refreshRef.current(), SYNC_APPLIED_DEBOUNCE_MS, SYNC_APPLIED_MAX_WAIT_MS);
+    const unlisten = listen("book-language-known", () => refreshShelf());
+    return () => {
+      refreshShelf.cancel();
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
   // Native drag/drop imports are handled by Rust so a webview command never
   // receives an arbitrary absolute path. This listener only owns the visual
   // drop state.
@@ -680,7 +716,7 @@ export default function Home() {
 
   const displayBooks = books;
   const canMoveBooks = activeFilter === "all" && !searchQuery && !debouncedSearchQuery && !loading && !sortSaving;
-  // Touch's way to reorder: the book menu's 整理顺序 shows a grip on every
+  // Touch's way to reorder: the book menu's 调整顺序 shows a grip on every
   // cover until 完成. Leaving the full, unsearched shelf ends it, since there is
   // nothing to arrange anywhere else. (`sortSaving` blinks during every move,
   // so it is not part of the test.)
@@ -740,6 +776,25 @@ export default function Home() {
       setImportError(formatError(err));
     }
   }, [importing, refresh, refreshCounts, showOnShelf, queueReplaceCandidates, t]);
+
+  // What a book taken from the drive came to, told the way the picker's is.
+  // `shown`: its row in the browser already says it.
+  const handleDriveOutcome = useCallback(({ result, errorKey, name }: DriveOutcome, shown: boolean) => {
+    if (result && result.imported.length > 0) {
+      refresh();
+      refreshCounts();
+    }
+    queueReplaceCandidates(result?.replace_candidates);
+    if (shown) {
+      // The card may have been dimmed for want of this file.
+      if (result && result.on_shelf.length > 0) refresh();
+      return;
+    }
+    if (errorKey) setImportError(t(errorKey, { name }));
+    showOnShelf(result?.on_shelf ?? []);
+  }, [refresh, refreshCounts, showOnShelf, queueReplaceCandidates, t]);
+  const driveImport = useDriveImport({ importFiles: handleImport, onOutcome: handleDriveOutcome, isNarrow });
+  const { startImport } = driveImport;
 
   const handleOpenReview = useCallback(() => {
     setVocabInitialView("review");
@@ -880,8 +935,8 @@ export default function Home() {
 
   // The command palette's requests (see `library-actions.ts`). Through a ref so
   // the listener is registered once and still calls this render's import.
-  const handleImportRef = useRef(handleImport);
-  useEffect(() => { handleImportRef.current = handleImport; });
+  const startImportRef = useRef(startImport);
+  useEffect(() => { startImportRef.current = startImport; });
   useEffect(() => listenForLibraryActions((action) => {
     switch (action.type) {
       case "filter": handleFilterChange(action.filter); break;
@@ -895,7 +950,7 @@ export default function Home() {
         setVocabFocusWord(undefined);
         setActiveFilter("vocab");
         break;
-      case "import": void handleImportRef.current(); break;
+      case "import": startImportRef.current(); break;
     }
   }), [handleFilterChange]);
 
@@ -980,7 +1035,7 @@ export default function Home() {
   const shelfShowsNothing = !loading && !booksFailed && displayBooks.length === 0;
   const libraryEmpty = shelfShowsNothing && shelfFilter === "all" && !searchQuery;
 
-  // The drag hints speak to a mouse; a finger reorders through 整理顺序, and
+  // The drag hints speak to a mouse; a finger reorders through 调整顺序, and
   // gets its own line only while that is on.
   const shelfNotes = (
     <>
@@ -996,7 +1051,7 @@ export default function Home() {
     <div className="flex min-w-0 flex-col">
       <button
         type="button"
-        onClick={handleImport}
+        onClick={startImport}
         className="flex aspect-[3/4] w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border-[1.5px] border-dashed border-text-muted/40 px-4 text-center text-caption font-medium text-text-muted transition-colors duration-[var(--motion-instant)] hover:border-accent hover:text-accent-text"
       >
         <Upload size={20} />
@@ -1040,12 +1095,12 @@ export default function Home() {
       {libraryEmpty && (
         <>
           {isNarrow ? (
-            <Button variant="primary" size="md" onClick={handleImport}>
+            <Button variant="primary" size="md" onClick={startImport}>
               <Plus size={16} />
               {t("home.importBook")}
             </Button>
           ) : (
-            <Button variant="secondary" size="md" onClick={handleImport}>
+            <Button variant="secondary" size="md" onClick={startImport}>
               {t("home.chooseFile")}
             </Button>
           )}
@@ -1069,7 +1124,7 @@ export default function Home() {
     // a wide window always gets the auto-fill grid, whichever of
     // grid2/grid3 happens to be stored, because the button that sets it
     // isn't even on screen there.
-    <BookGrid books={displayBooks} hasMore={hasMore} loadMore={loadMore} loadingMore={loadingMore} sortable={canMoveBooks} activeCollectionId={activeCollectionId} onBooksChanged={handleBooksChanged} onArrange={handleStartArrange} columns={isNarrow ? (viewMode === "grid2" ? 2 : 3) : undefined} trailing={isNarrow ? undefined : importTile} locatedBookId={located} />
+    <BookGrid books={displayBooks} total={total} hasMore={hasMore} loadMore={loadMore} loadingMore={loadingMore} sortable={canMoveBooks} activeCollectionId={activeCollectionId} onBooksChanged={handleBooksChanged} onArrange={handleStartArrange} columns={isNarrow ? (viewMode === "grid2" ? 2 : 3) : undefined} trailing={isNarrow ? undefined : importTile} locatedBookId={located} />
     )}
     </BookSortContext>
   );
@@ -1077,7 +1132,7 @@ export default function Home() {
   const importFooter = (
     <div className="shrink-0 mx-page mb-page flex flex-col items-center gap-1.5">
       <button
-        onClick={handleImport}
+        onClick={startImport}
         className="w-full rounded-lg border border-dashed border-text-muted/40 py-4 flex items-center justify-center gap-2 text-callout text-text-secondary hover:border-accent hover:text-accent-text transition-colors cursor-pointer"
       >
         <Upload size={16} />
@@ -1109,6 +1164,8 @@ export default function Home() {
           empty state below takes only the height left under the header. */}
       <div
         ref={shelfScrollRef}
+        data-shelf-scroll
+        style={viewMode === "list" ? undefined : { overflowAnchor: "none" }}
         onScroll={(event) => { savedShelfScrollTop = event.currentTarget.scrollTop; }}
         className={`flex-1 overflow-auto pb-[max(var(--tabbar-clearance),var(--native-toolbar-clearance,0px),var(--spacing-safe-bottom))] ${shelfShowsNothing ? "flex flex-col" : ""}`}
       >
@@ -1121,7 +1178,9 @@ export default function Home() {
               dueForReviewCount={dueForReviewCount}
               refreshKey={dashboardKey}
               deferRefresh={deferMountRefresh}
-              onImport={handleImport}
+              onImport={startImport}
+              importMenu={driveImport.nativeMenu}
+              onImportFrom={driveImport.importFrom}
               onReview={handleOpenReview}
               onOpenFilter={handleFilterChange}
             />
@@ -1197,7 +1256,7 @@ export default function Home() {
   return (
     // `h-dvh`, not `h-screen`: `100vh` on iOS measures the *largest* viewport,
     // which runs the bottom of the layout underneath the home indicator.
-    <div ref={drawerRootRef} className="phone-drawer-root relative flex h-dvh bg-bg-page [--edge-color:var(--color-bg-page)]">
+    <div ref={drawerRootRef} onContextMenu={keepWebMenuAway} className="phone-drawer-root relative flex h-dvh bg-bg-page [--edge-color:var(--color-bg-page)]">
       {isNarrow ? (
         <>
           <PhoneDrawer rootRef={drawerRootRef} stageRef={drawerStageRef} userName={userName} />
@@ -1259,6 +1318,8 @@ export default function Home() {
       <Presence>{onShelfNotice && (
         <Toast>{onShelfNotice}</Toast>
       )}</Presence>
+
+      {driveImport.elements}
 
       <Presence>{replaceQueue[0] && (
         <ReplaceBookDialog

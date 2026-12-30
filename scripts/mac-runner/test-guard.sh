@@ -14,7 +14,7 @@ quiet
 place() { # the scripts as setup.sh installs them, pointed at the throwaway state
   sed -e "s|^STATE=[^ ]*|STATE=$T/state|" -e "s|^LOCK=[^ ]*|LOCK=$T/lock|" -e "s|^CAP_FILE=.*|CAP_FILE=$T/slots|" \
     -e "s|^VM_CAP_FILE=.*|VM_CAP_FILE=$T/vms|" -e "s|^VM_COOLDOWN_FILE=.*|VM_COOLDOWN_FILE=$T/vm-cooldown|" \
-    -e "s|^VM_BOOT_LOCK=.*|VM_BOOT_LOCK=$T/vm-boot.lock|" \
+    -e "s|^VM_BOOT_LOCK=.*|VM_BOOT_LOCK=$T/vm-boot.lock|" -e "s|^PMSET=.*|PMSET=false|" \
     -e "s|^FAKE=[^ ]*|FAKE=$T/fake|" -e "s|^BUSY_WAIT=[0-9]*|BUSY_WAIT=6|" "$@"
 }
 for repo in r1 r2; do
@@ -75,12 +75,22 @@ clean
 echo "4. repositories take turns within a lane"
 worker w0 4 window r1; sleep 1; worker w1 2 window r1; sleep 1; worker w2 2 window r2; wait
 after w2 w0 && after w1 w2 && ok "r2 went before r1's second job: r1 had just been served" || bad "r1 ran twice in a row while r2 waited (w1 $(t w1.start), w2 $(t w2.start))"
-grep -q "another repository's turn" "$T/w1.log" && ok "log says it is another repository's turn" || bad "w1's log does not say whose turn it was"
+clean
+# As in section 13: above, a free place with r2 still waiting lasts only until
+# w2's next poll. A stand-in marker holds it, once r1 has just been served.
+worker w0 1 window r1; wait
+echo test_r2 >"$T/state/want.window.u1"
+worker w1 1 window r1; sleep 4
+[ ! -e "$T/w1.start" ] && grep -q "another repository's turn in the window lane" "$T/w1.log" && ok "log says it is another repository's turn" || bad "w1's log does not say whose turn it was: $(tr '\n' ' ' <"$T/w1.log")"
+rm -f "$T/state/want.window.u1"; wait
+ran w1 && ok "and runs once that job is no longer waiting" || bad "w1 never ran"
 clean
 
 echo "5. a place whose job died is cleared and the next job runs within a minute"
 worker dead 300 window r1; sleep 2
+dead_pid=$(pgrep -f "$T/Runner.Worker dead" | head -1); left=$(pgrep -P "$dead_pid")
 pkill -KILL -f "$T/Runner.Worker dead" # the worker dies; release.sh never runs
+[ -n "$left" ] && kill $left # its sleep lives on otherwise
 s=$(date +%s); worker next 1 window r2; wait
 took=$(($(t next.start) - s))
 ran next && [ "$took" -lt 60 ] && ok "next job started after ${took}s" || bad "next job did not start within 60s"
@@ -160,12 +170,26 @@ worker a 6 window r1; sleep 1
 bash "$T/mac-ci-turn" --window --wait 2 true >"$T/turn.log" 2>&1; rc=$?
 [ "$rc" = 75 ] && [ "$(ls "$T/state" | grep -c 'L[0-9]')" = 0 ] && ok "--wait gives up with 75 and leaves nothing" || bad "--wait: exit $rc, state $(ls "$T/state" | tr '\n' ' ')"
 wait; clean
-turn sleep 300; sleep 2
-pkill -KILL -f "$T/mac-ci-turn sleep 300"; pkill -f "sleep 300"
+turn sleep 300; turn_pid=$!; sleep 2
+# Only the sleep this turn started: a name match would hit every one on the Mac.
+left=$(pgrep -P "$turn_pid"); kill -KILL "$turn_pid"
+[ -n "$left" ] && kill $left
 s=$(date +%s); worker next 1 window r1; wait
 ran next && [ $(($(t next.start) - s)) -lt 30 ] && ok "a killed local run does not hold up the next job" || bad "killed local run blocked the next job"
 clean
 bash "$T/mac-ci-turn" sh -c 'exit 7' >/dev/null 2>&1; [ $? = 7 ] && ok "passes the command's exit status on" || bad "exit status lost"
+clean
+for flag in --help -h; do
+  bash "$T/mac-ci-turn" "$flag" >"$T/turn.log" 2>&1; rc=$?
+  [ "$rc" = 0 ] && grep -q -- "--vm-name NAME" "$T/turn.log" && ! grep -q "set -u\|you have" "$T/turn.log" &&
+    ok "$flag prints the usage and takes no place" || bad "$flag: exit $rc, $(head -3 "$T/turn.log" | tr '\n' ' ')"
+done
+echo 1 >"$T/slots"
+worker a 8 build r1; sleep 2
+turn sh -c "date +%s >$T/l.start"
+sleep 2; [ ! -e "$T/l.start" ] || bad "slots=1: local run did not queue"
+echo 2 >"$T/slots"; wait
+[ "$(t l.start)" -lt "$(t a.end)" ] && ok "a queued local run sees slots raised while it waits" || bad "slots raised while queued: start $(t l.start), a end $(t a.end)"
 clean
 
 echo "11. odds and ends"
@@ -220,7 +244,14 @@ clean
 echo 1 >"$T/slots"
 worker a 4 build r1; sleep 1; worker x 2 window r1; sleep 1; worker y 2 build r2; wait
 after x y && after y a && ok "with one place, r2's build went before r1's window job queued earlier" || bad "r1's window job took the place (x $(t x.start), y $(t y.start))"
-grep -q "of a repository that goes first" "$T/x.log" && ok "log says it waits for a repository that goes first" || bad "x's log does not say why: $(tr '\n' ' ' <"$T/x.log")"
+clean
+# The log line needs a free place with the better job still waiting; above, that
+# lasts only until y's next poll. A stand-in marker holds that state still.
+mkdir -p "$T/state"; echo test_r2 >"$T/state/want.build.u1"
+worker x 1 window r1; sleep 4
+[ ! -e "$T/x.start" ] && grep -q "for a build job of a repository that goes first" "$T/x.log" && ok "log says it waits for a repository that goes first" || bad "x's log does not say why: $(tr '\n' ' ' <"$T/x.log")"
+rm -f "$T/state/want.build.u1"; wait
+ran x && ok "and runs once that job is no longer waiting" || bad "x never ran"
 clean
 echo none >"$T/first"
 worker w0 4 window r2; sleep 1; worker w1 2 window r1; sleep 1; worker w2 2 window r2; wait
@@ -390,7 +421,16 @@ fi
 echo "unexpected log args: \$*" >&2
 exit 2
 LOG
-chmod +x "$T/vm-bin/tart" "$T/vm-bin/nc" "$T/vm-bin/pgrep" "$T/vm-bin/log"
+cat >"$T/vm-bin/lsof" <<LSOF
+#!/bin/bash
+if [ "\$#" = 5 ] && [ "\$1 \$2 \$3 \$5" = "-nPw -a -p -Fn" ]; then
+  cat "$T/fake/lsof.\$4" 2>/dev/null || exit 1
+  exit "\$(cat "$T/fake/lsof.\$4.rc" 2>/dev/null || echo 0)"
+fi
+echo "unexpected lsof args: \$*" >&2
+exit 2
+LSOF
+chmod +x "$T/vm-bin/tart" "$T/vm-bin/nc" "$T/vm-bin/pgrep" "$T/vm-bin/log" "$T/vm-bin/lsof"
 cp "$T/vm-bin/pgrep" "$T/vm-bin-notart/pgrep"
 cp "$T/vm-bin/nc" "$T/vm-bin-notart/nc"
 cp "$T/vm-bin/log" "$T/vm-bin-notart/log"
@@ -398,7 +438,7 @@ set_vm_counts() { echo "$1" >"$T/fake/tart-running"; echo "$2" >"$T/fake/xpc-cou
 set_vm_ssh_ready() { echo "$2" >"$T/fake/vm-ip.$1"; : >"$T/fake/ssh-ready.$2"; }
 clean_vm() {
   clean_turn
-  rm -rf "$T/vm-home" "$T/vm-tmp" "$T/fake/tart-probe.calls" "$T/fake"/vm-ip.* "$T/fake"/ssh-ready.* "$T/fake/log-output" "$T/fake/log-rc" "$T/fake/retry.count"
+  rm -rf "$T/vm-home" "$T/vm-tmp" "$T/fake/tart-probe.calls" "$T/fake"/vm-ip.* "$T/fake"/ssh-ready.* "$T/fake"/lsof.* "$T/fake/log-output" "$T/fake/log-rc" "$T/fake/retry.count"
   mkdir -p "$T/vm-home" "$T/vm-tmp"
 }
 vm_turn_job() { # script name seconds [extra-turn-flags...]
@@ -461,6 +501,37 @@ set_vm_counts 1 1
 wait
 ran vx && ok "--vm starts once lingering XPC exits and cooldown passes" || bad "--vm did not start after XPC dropped"
 clean_vm
+
+# 15c2. A Linux VM of another app takes no place; macOS guests and VMs that cannot be told do.
+vm_files() { local pid=$1; shift; { echo "p$pid"; printf 'n%s\n' "$@"; } >"$T/fake/lsof.$pid"; } # pid file...
+vm_linux() { vm_files "$1" /dev/null "/Users/x/Application Support/Claude/vm_bundles/claudevm.bundle/vmlinuz" /x/rootfs.img; }
+vm_macos() { vm_files "$1" /x/vms/ci/nvram.bin /private/var/folders/T/AVPLocks/f32e.AVPLock /x/vms/ci/disk.img; }
+vm_count_case() { # wanted-rc wanted-log-text description
+  HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-os.log" 2>&1; rc=$?
+  [ "$rc" = "$1" ] && grep -q "$2" "$T/vm-os.log" && ok "$3" || bad "$3: rc=$rc log=$(tr '\n' ' ' <"$T/vm-os.log")"
+  clean_vm
+}
+set_vm_counts 1 2; vm_linux 90001; vm_macos 90002
+vm_count_case 0 "you have a VM place" "--vm starts beside one macOS VM and one Linux VM"
+set_vm_counts 2 3; vm_linux 90001; vm_macos 90002; vm_macos 90003
+vm_count_case 75 "tart=2, xpc=2" "--vm still waits at two macOS VMs beside a Linux VM"
+set_vm_counts 1 2; vm_macos 90001; vm_files 90002 /dev/null /x/rootfs.img
+vm_count_case 75 "tart=1, xpc=2" "a VM of unknown system takes a place"
+set_vm_counts 1 2; vm_macos 90001
+vm_count_case 75 "tart=1, xpc=2" "a VM whose open files cannot be read takes a place"
+set_vm_counts 1 2; vm_macos 90001; vm_files 90002 /x/AVPLocks/a.AVPLock /x/shared/boot/vmlinuz
+vm_count_case 75 "tart=1, xpc=2" "a macOS VM with a Linux kernel open in a shared folder takes a place"
+set_vm_counts 1 2; vm_macos 90001; vm_files 90002 /x/nvram.bin /x/shared/boot/vmlinuz-6.12
+vm_count_case 75 "tart=1, xpc=2" "nvram.bin alone marks a macOS VM"
+set_vm_counts 1 2; vm_macos 90001; vm_linux 90002; echo 1 >"$T/fake/lsof.90002.rc"
+vm_count_case 75 "tart=1, xpc=2" "a file list that lsof could not finish frees no place"
+set_vm_counts 0 2; vm_linux 90001; vm_linux 90002
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin-notart:/usr/bin:/bin" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-nolsof.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "tart=0, xpc=2" "$T/vm-nolsof.log" && ok "without lsof every VM takes a place" ||
+  bad "without lsof: rc=$rc log=$(tr '\n' ' ' <"$T/vm-nolsof.log")"
+clean_vm
+set_vm_counts 1 2; vm_macos 90001; vm_files 90002 /x/vmlinuz.txt /x/vmlinuz/readme
+vm_count_case 75 "tart=1, xpc=2" "a file merely named like a Linux kernel does not free a place"
 
 # 15d. Concurrent --vm runs respect VM_CAP (default 2) once boot lock is released via SSH, plus vms override.
 set_vm_counts 0 0

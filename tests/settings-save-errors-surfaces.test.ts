@@ -33,7 +33,7 @@ function feedback() {
 test("speech settings report rejection, then allow the next save to succeed", async () => {
   const h = feedback(); const first = deferred(); let writes = 0;
   const persist = handler("src/components/settings/SpeechSettings.tsx", "persist", {
-    ...h, updateSpeechSettings: () => ++writes === 1 ? first.promise : Promise.resolve(),
+    ...h, speechSettingsLoad: () => "loaded", updateSpeechSettings: () => ++writes === 1 ? first.promise : Promise.resolve(),
   });
   persist({speech_rate: "1.2"}); assert.deepEqual(h.toasts, []);
   first.reject(new Error("disk full")); await settle();

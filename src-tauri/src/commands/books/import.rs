@@ -175,6 +175,7 @@ fn import_epub(
         conversion_version: 0,
         preparation_state: default_preparation_state(),
         preparation_error: None,
+        language: None,
         genre: None,
         pages: Some(pages),
         status: "unread".to_string(),
@@ -276,6 +277,7 @@ fn import_text(
         conversion_version: TEXT_DOCUMENT_VERSION,
         preparation_state: "pending".to_string(),
         preparation_error: None,
+        language: None,
         genre: None,
         pages: None,
         status: "unread".to_string(),
@@ -381,6 +383,7 @@ fn import_native(
             default_preparation_state()
         },
         preparation_error: None,
+        language: None,
         genre: None,
         pages: None,
         status: "unread".to_string(),
@@ -472,6 +475,7 @@ fn import_pdf(
         conversion_version: 0,
         preparation_state: default_preparation_state(),
         preparation_error: None,
+        language: None,
         genre: None,
         pages: Some(extracted.pages),
         status: "unread".to_string(),
@@ -541,6 +545,7 @@ fn do_insert_book(
         // The row's clock is the timestamp taken under the write lock, like
         // every other synced write; `created_at` stays the import time.
         book.updated_at = now;
+        book.language = local.language.map(str::to_string);
         tx.execute(
             "INSERT INTO books (id, title, author, description, cover_path, file_path, format, source_format, render_format, source_file_path, source_sha256, conversion_version, preparation_state, preparation_error, genre, pages, status, progress, current_cfi, created_at, updated_at, updated_by_device, cover_data, language, original_title, original_author)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
@@ -849,6 +854,18 @@ fn import_received_batch(
     result
 }
 
+/// One book downloaded from a drive (`library_drive`): the picker's contract.
+/// The caller deletes the file. Blocks; not for the main thread.
+pub(crate) fn import_downloaded_book(path: &Path, app: &AppHandle) -> ImportBatchResult {
+    let mut result = ImportBatchResult::default();
+    let outcome = import_user_selected_path(path, &app.state(), &app.state(), app);
+    result.add(display_file_name(path), path, outcome);
+    if !result.imported.is_empty() {
+        let _ = app.emit("book-imported", ());
+    }
+    result
+}
+
 fn received_failures(received: &crate::platform::book_intake::Received) -> Vec<ImportFailure> {
     received
         .failures
@@ -1110,7 +1127,7 @@ fn display_file_name(path: &Path) -> String {
         .to_string()
 }
 
-fn is_importable_book_path(path: &Path) -> bool {
+pub(crate) fn is_importable_book_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
@@ -1591,7 +1608,7 @@ pub(crate) fn find_replace_candidate(
     let matched_ids: Vec<String> = {
         let conn = db.reader();
         let mut stmt = conn.prepare(
-            "SELECT id, title, author FROM books
+            "SELECT id, title, author, COALESCE(original_title, '') FROM books
              WHERE LOWER(COALESCE(source_format, format)) = LOWER(?1)",
         )?;
         let rows = stmt.query_map(params![source_format], |row| {
@@ -1599,12 +1616,18 @@ pub(crate) fn find_replace_candidate(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?;
         let mut ids = Vec::new();
         for row in rows {
-            let (id, existing_title, existing_author) = row?;
-            if normalize_book_title(&existing_title).as_deref() != Some(norm_title.as_str()) {
+            // A file still carries the title the book had before it was cleaned
+            // (`commands::book_title`).
+            let (id, existing_title, existing_author, original_title) = row?;
+            if ![&existing_title, &original_title]
+                .iter()
+                .any(|title| normalize_book_title(title).as_deref() == Some(norm_title.as_str()))
+            {
                 continue;
             }
             let existing_norm_author = normalize_book_author(&existing_author);
@@ -2138,8 +2161,13 @@ pub(crate) fn do_replace_existing_book(
     let subdir = if is_text { "sources" } else { "books" };
     let target_dir = data_dir.join(subdir);
     fs::create_dir_all(&target_dir)?;
-    let new_filename =
+    let repair = sync.repair_enabled();
+    let mut new_filename =
         book_filename_with_hash(&existing.title, &existing.id, &new_source_sha256, &ext);
+    // A rejected stamp must never roll back a previously published file.
+    if repair && target_dir.join(&new_filename).try_exists()? {
+        new_filename = format!("{}.{ext}", uuid::Uuid::new_v4());
+    }
     let new_rel_path = format!("{subdir}/{new_filename}");
     let new_dest = target_dir.join(&new_filename);
     let cleanup = ImportFileCleanup::new([new_dest.clone()]);
@@ -2162,21 +2190,37 @@ pub(crate) fn do_replace_existing_book(
         "ready"
     };
     let device = sync.self_device().to_string();
-
-    sync.with_tx_now(db, |tx, now, events| {
+    let stamp = |tx: &rusqlite::Transaction<'_>, now: i64| {
+        if !repair {
+            return Ok(now);
+        }
+        let seen = merge::book_source::load(tx, &existing.id)?
+            .ok_or_else(|| AppError::Other("SYNC_BOOK_SOURCE_MISSING".into()))?;
+        let next = seen
+            .clock
+            .updated_at
+            .checked_add(1)
+            .ok_or_else(|| AppError::Other("SYNC_EVENT_TIMESTAMP_INVALID".into()))?;
+        let ts = now.max(next);
+        crate::sync::validation::ensure_valid_sync_timestamp(ts, "SYNC_EVENT_TIMESTAMP_INVALID")?;
+        Ok(ts)
+    };
+    sync.with_stamped_tx(db, stamp, |tx, now, events| {
         let changed = tx.execute(
             "UPDATE books
              SET file_path = ?1,
                  source_file_path = ?1,
                  source_sha256 = ?2,
-                 preparation_state = ?3,
+                 source_quality = CASE WHEN ?3 THEN 'complete' ELSE source_quality END,
+                 preparation_state = ?4,
                  preparation_error = NULL,
-                 updated_at = ?4,
-                 updated_by_device = ?5
-             WHERE id = ?6",
+                 updated_at = ?5,
+                 updated_by_device = ?6
+             WHERE id = ?7",
             params![
                 new_rel_path,
                 new_source_sha256,
+                repair,
                 new_preparation_state,
                 now,
                 device,
@@ -2186,7 +2230,7 @@ pub(crate) fn do_replace_existing_book(
         if changed == 0 {
             return Err(AppError::Other("BOOK_NOT_FOUND".to_string()));
         }
-        if crate::sync::SYNC_REPAIR_ENABLED {
+        if repair {
             events.push(EventBody::BookSourceSet(BookSourcePayload {
                 book: existing.id.clone(),
                 file_path: new_rel_path.clone(),
@@ -2565,6 +2609,20 @@ mod replace_tests {
         let found = find_replace_candidate(&db, "  《DUNE》 ", "Herbert, Frank", "epub").unwrap();
         assert_eq!(found.as_ref().map(|b| b.id.as_str()), Some(book1.id.as_str()));
 
+        // A title cleaned since the import still matches the file's own title.
+        let rename = |title: &str| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE books SET title = ?1 WHERE id = ?2", params![title, book1.id])
+                .unwrap();
+        };
+        rename("Cleaned");
+        assert!(find_replace_candidate(&db, "Dune", "Frank Herbert", "epub")
+            .unwrap()
+            .is_some());
+        rename("Dune");
+
         // Different format must not match.
         assert!(find_replace_candidate(&db, "Dune", "Frank Herbert", "pdf")
             .unwrap()
@@ -2771,6 +2829,212 @@ mod replace_tests {
         assert_eq!(vocab_count, 1);
         assert_eq!(chat_count, 1);
         assert_eq!(session_count, 1);
+    }
+
+    #[test]
+    fn replacement_rolls_back_if_source_clock_cannot_be_outranked() {
+        let (dir, db, sync) = setup();
+        let sync = sync.with_repair();
+        let original = dir.path().join("original.epub");
+        write_minimal_epub(&original, "Story", "Author", &[("a.xhtml", "Old")], None);
+        let Imported::New(book) =
+            do_import_from_path(original.to_str().unwrap(), &db, &sync).unwrap()
+        else {
+            panic!("new")
+        };
+        sync.set_should_queue(true);
+        let replacement = dir.path().join("replacement.epub");
+        write_minimal_epub(&replacement, "Story", "Author", &[("a.xhtml", "New")], None);
+        let hash = source_sha256(&replacement).unwrap();
+        let published = dir.path().join("books").join(book_filename_with_hash(
+            &book.title,
+            &book.id,
+            &hash,
+            "epub",
+        ));
+        fs::write(&published, b"previously published").unwrap();
+        for stamp in [
+            crate::time::now_ms() + crate::sync::validation::MAX_FUTURE_CLOCK_SKEW_MS + 60_000,
+            i64::MAX,
+        ] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE book_field_clocks SET updated_at=?1 WHERE field='source'",
+                    [stamp],
+                )
+                .unwrap();
+            let read = || {
+                crate::sync::merge::book_source::load(&db.reader(), &book.id)
+                    .unwrap()
+                    .unwrap()
+            };
+            let before = read();
+            assert!(do_replace_existing_book(
+                &book.id,
+                &replacement,
+                ImportFormat::Epub,
+                source_sha256(&replacement).unwrap(),
+                &db,
+                &sync
+            )
+            .is_err());
+            assert_eq!(fs::read(&published).unwrap(), b"previously published");
+            assert_eq!(read(), before);
+            assert!(db.resolve_path(&before.source.file_path).unwrap().is_file());
+            assert_eq!(
+                db.reader()
+                    .query_row("SELECT COUNT(*) FROM _pending_publish", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn replacement_outranks_peer_source_in_outbox_and_replay() {
+        use crate::sync::{log::EventLog, merge::book_source, replay::ReplayEngine};
+        let (dir, db, sync) = setup();
+        let sync = sync.with_repair();
+        let original = dir.path().join("original.epub");
+        write_minimal_epub(&original, "Story", "Author", &[("a.xhtml", "Old")], None);
+        let Imported::New(book) =
+            do_import_from_path(original.to_str().unwrap(), &db, &sync).unwrap()
+        else {
+            panic!("new")
+        };
+        let ahead = crate::time::now_ms() + 60_000;
+        let log = |root: &Path, device: &str| {
+            EventLog::open(&root.join(format!("logs/{device}.jsonl")), device, false).unwrap()
+        };
+        log(dir.path(), "dev-C")
+            .append(
+                EventBody::BookMetadataSet {
+                    book: book.id.clone(),
+                    field: "file_path".into(),
+                    value: "books/replayed.epub".into(),
+                },
+                ahead,
+            )
+            .unwrap();
+        let replay = |root: &Path, device: &str, db: &Db| {
+            ReplayEngine::new(
+                root.into(),
+                device.into(),
+                std::sync::Arc::new(log(root, device)),
+            )
+            .with_repair()
+            .tick(db)
+            .unwrap();
+        };
+        replay(dir.path(), "dev-A", &db);
+        let read = |db: &Db| book_source::load(&db.reader(), &book.id).unwrap().unwrap();
+        assert_eq!(read(&db).quality, "provisional");
+        let peer = TempDir::new().unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "VACUUM INTO ?1",
+                [peer.path().join(crate::db::DB_FILE_NAME).to_str().unwrap()],
+            )
+            .unwrap();
+        let second = Db::init(peer.path()).unwrap();
+        assert_eq!(read(&second).clock.updated_at, ahead);
+        sync.set_should_queue(true);
+        let replacement = dir.path().join("replacement.epub");
+        write_minimal_epub(&replacement, "Story", "Author", &[("a.xhtml", "New")], None);
+        do_replace_existing_book(
+            &book.id,
+            &replacement,
+            ImportFormat::Epub,
+            source_sha256(&replacement).unwrap(),
+            &db,
+            &sync,
+        )
+        .unwrap();
+        let (ts, json): (i64, String) = db
+            .reader()
+            .query_row(
+                "SELECT ts,body_json FROM _pending_publish ORDER BY rowid LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(ts > ahead);
+        assert_eq!(read(&db).clock.updated_at, ts);
+        let body: EventBody = serde_json::from_str(&json).unwrap();
+        assert!(matches!(body, EventBody::BookSourceSet(_)));
+        // Model the enabled writer envelope while the shipping version remains 18.
+        let mut event = log(peer.path(), "dev-A").append(body, ts).unwrap();
+        event.v = 19;
+        event.extra.insert("writer_v".into(), 19.into());
+        event.extra.insert("min_reader".into(), 19.into());
+        fs::write(
+            peer.path().join("logs/dev-A.jsonl"),
+            format!("{}\n", serde_json::to_string(&event).unwrap()),
+        )
+        .unwrap();
+        replay(peer.path(), "dev-B", &second);
+        assert_eq!(read(&second).quality, "complete");
+        assert_eq!(read(&second), read(&db));
+    }
+
+    #[test]
+    fn path_replay_then_explicit_replacement_restores_keyed_availability() {
+        let (dir, db, sync) = setup();
+        let sync = sync.with_repair();
+        let original = dir.path().join("original.epub");
+        write_minimal_epub(&original, "Story", "Author", &[("a.xhtml", "Old")], None);
+        let Imported::New(book) =
+            do_import_from_path(original.to_str().unwrap(), &db, &sync).unwrap()
+        else {
+            panic!("new")
+        };
+        let data = db.data_dir().unwrap();
+        let peer =
+            crate::sync::log::EventLog::open(&data.join("logs/peer-a.jsonl"), "peer-a", false)
+                .unwrap();
+        let own = crate::sync::log::EventLog::open(
+            &data.join("logs/dev-local.jsonl"),
+            "dev-local",
+            false,
+        )
+        .unwrap();
+        peer.append(
+            EventBody::BookMetadataSet {
+                book: book.id.clone(),
+                field: "file_path".into(),
+                value: "books/replayed.epub".into(),
+            },
+            crate::time::now_ms() + 1000,
+        )
+        .unwrap();
+        crate::sync::replay::ReplayEngine::new(data, "dev-local".into(), std::sync::Arc::new(own))
+            .with_repair()
+            .tick(&db)
+            .unwrap();
+        assert_eq!(
+            crate::sync::merge::book_source::load(&db.reader(), &book.id)
+                .unwrap()
+                .unwrap()
+                .quality,
+            "provisional"
+        );
+        let replacement = dir.path().join("replacement.epub");
+        write_minimal_epub(&replacement, "Story", "Author", &[("a.xhtml", "New")], None);
+        let hash = source_sha256(&replacement).unwrap();
+        do_replace_existing_book(&book.id, &replacement, ImportFormat::Epub, hash, &db, &sync)
+            .unwrap();
+        let repaired = crate::sync::merge::book_source::load(&db.reader(), &book.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired.quality, "complete");
+        let mut opened = super::super::query::query_book(&db, &book.id).unwrap();
+        super::super::query::resolve_paths_with_cache(&mut opened, &db, None, true).unwrap();
+        assert!(opened.available);
     }
 
     #[test]

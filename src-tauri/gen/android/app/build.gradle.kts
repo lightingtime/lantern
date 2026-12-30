@@ -97,6 +97,10 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    // android.util.Log and org.json are stubs in local unit tests.
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 kotlin {

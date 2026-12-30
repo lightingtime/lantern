@@ -502,6 +502,8 @@ pub struct SyncReaderTocSheetPayload {
 pub struct ReaderSelectOptionPayload {
     pub value: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default)]
     pub disabled: bool,
 }
@@ -1007,6 +1009,24 @@ mod tests {
         .unwrap();
         assert!(ai_header.open);
         assert_eq!(ai_header.chats.len(), 1);
+    }
+
+    #[test]
+    fn typography_preserves_imported_font_groups_and_ungrouped_options() {
+        let sheet: SyncReaderTypographySheetPayload = serde_json::from_value(serde_json::json!({
+            "open": true,
+            "cjkFont": "custom-a",
+            "cjkFontOptions": [
+                {"value": "system", "label": "System Serif"},
+                {"value": "custom-a", "label": "WenKai", "group": "Imported fonts"}
+            ]
+        }))
+        .unwrap();
+        let json = serde_json::to_value(sheet).unwrap();
+        let options = &json["cjkFontOptions"];
+        assert!(options[0].get("group").is_none());
+        assert_eq!(options[1]["group"], "Imported fonts");
+        assert_eq!(options[1]["value"], json["cjkFont"]);
     }
 
     #[test]

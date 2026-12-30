@@ -13,7 +13,7 @@
  *
  *   node scripts/release-notes.mjs body <tag> [--version <bundle version>] [--macos-result success|failure|skipped]
  *        [--macos-signed true|false] [--windows-result success|failure|skipped]
- *        [--android-result success|failure|skipped] [--android-key release|ci-key]
+ *        [--android-result success|failure|skipped] [--android-key release|ci-key] [--iphone true|false]
  *   node scripts/release-notes.mjs testflight <version>
  *   node scripts/release-notes.mjs platform <version> <zh|en> <macos|windows|iphone|android>
  *   node scripts/release-notes.mjs check [<version>]
@@ -208,10 +208,11 @@ function renderSections(sections, platform, level) {
  * The block's changes, grouped by platform. With no tagged items at all the
  * sections render flat (`### 新功能`), exactly like the releases before
  * platform tags existed; otherwise the untagged items go under "全部平台" and
- * each platform that has items of its own gets a subsection after it.
+ * each platform that has items of its own gets a subsection after it, except
+ * the iPhone in a release made without it.
  */
-export function renderChanges(block, lang) {
-  const tagged = PLATFORMS.filter((p) => block.sections.some((s) => itemsFor(s, p).length));
+export function renderChanges(block, lang, { iphone = true } = {}) {
+  const tagged = PLATFORMS.filter((p) => (iphone || p !== "iphone") && block.sections.some((s) => itemsFor(s, p).length));
   if (tagged.length === 0) return renderSections(block.sections, null, 3);
   const out = [];
   const general = renderSections(block.sections, null, 4);
@@ -333,9 +334,10 @@ const FALLBACK_PREFACE = {
  * says only that the installers are ready, as every release did before this
  * pipeline existed. `build` is `null` at build time, when the download
  * section cannot be written yet; the `release-notes` job renders again with
- * the real results.
+ * the real results. `iphone` is false for a release made without the iPhone
+ * (release.yml's `testflight` off): the page then doesn't mention one.
  */
-export function renderReleaseBody(source, { tag, repo, build = null, version = tag.replace(/^v/, "") }) {
+export function renderReleaseBody(source, { tag, repo, build = null, version = tag.replace(/^v/, ""), iphone = true }) {
   // `version` is what the bundle file names carry. It equals the tag on a
   // real release (release.yml refuses anything else); a rehearsal passes the
   // version files' number, since its tag name is made up.
@@ -347,9 +349,9 @@ export function renderReleaseBody(source, { tag, repo, build = null, version = t
     out.push(`<a id="${ANCHOR[lang]}"></a>`, `## ${LANGUAGE_TITLE[lang]}`, "");
     if (prerelease) out.push(PRERELEASE_NOTICE[lang], "");
     if (block?.preface.length) out.push(...block.preface, "");
-    if (block) out.push(...renderChanges(block, lang));
+    if (block) out.push(...renderChanges(block, lang, { iphone }));
     else out.push(FALLBACK_PREFACE[lang](tag), "");
-    if (build) out.push(...renderDownload(lang, { version, iphone: !prerelease, ...build }), "");
+    if (build) out.push(...renderDownload(lang, { version, iphone: iphone && !prerelease, ...build }), "");
     if (!block && repo) {
       out.push(
         lang === "zh"
@@ -454,8 +456,9 @@ function main(argv) {
       : null;
     if (!source) console.error(`no ${path.relative(ROOT, notesPath(tag))}; writing the neutral body`);
     const version = flag(rest, "--version", tag.replace(/^v/, ""));
+    const iphone = flag(rest, "--iphone", "true") === "true";
     process.stdout.write(
-      renderReleaseBody(source, { tag, repo: process.env.GH_REPO ?? process.env.GITHUB_REPOSITORY, build, version }),
+      renderReleaseBody(source, { tag, repo: process.env.GH_REPO ?? process.env.GITHUB_REPOSITORY, build, version, iphone }),
     );
     return;
   }

@@ -6,6 +6,7 @@ pub mod model_check;
 pub mod oauth;
 pub mod openai_compat;
 pub mod openai_responses;
+pub(crate) mod pause;
 pub mod provider_words;
 pub(crate) mod rate_limit;
 pub mod reasoning;
@@ -35,6 +36,28 @@ pub(crate) fn http_client() -> &'static reqwest::Client {
 pub(crate) const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 pub(crate) const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// The service answered, and the answer is that its content rules will not
+/// let this text through. Worded as the error-body form of the same refusal,
+/// so the router reads both as `policy`: asking again gets the same.
+pub(crate) fn content_refused() -> crate::error::AppError {
+    crate::error::AppError::Ai("AI_RESPONSE_REFUSED code=content_filter".to_string())
+}
+
+/// The reply was under way and its connection ended. reqwest's own sentence
+/// is the same for every cause ("error decoding response body"), so the log
+/// gets the chain under it: a reset, an HTTP/2 GOAWAY, an early end of file.
+pub(crate) fn stream_interrupted(error: reqwest::Error) -> crate::error::AppError {
+    let error = error.without_url();
+    let mut causes = Vec::new();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        causes.push(cause.to_string());
+        source = cause.source();
+    }
+    log::warn!("ai: reply broke off: {}", causes.join(": "));
+    crate::error::AppError::Ai(format!("AI_STREAM_INTERRUPTED: {error}"))
+}
+
 const MAX_PROVIDER_ERROR_BYTES: usize = 64 * 1024;
 
 /// A Claude model named in a model id, however a gateway spells it:
@@ -106,9 +129,11 @@ pub(crate) enum ClaudeNoThinking {
     /// `thinking: {type: "disabled"}` — every model before the ones below.
     Disabled,
     /// Thinking cannot be turned off; the closest request is the lowest effort
-    /// (Opus 5.5 onwards, Fable / Mythos).
+    /// (Opus 5.5 onwards, Sonnet 5.6 onwards, Fable / Mythos). Sonnet 5.6
+    /// answers both `disabled` and `between_tools` with a 400 at every effort.
+    /// https://platform.claude.com/docs/en/build-with-claude/effort
     LowestEffort,
-    /// Claude Sonnet 5.5 onwards: `thinking: {type: "between_tools"}`.
+    /// Claude Sonnet 5.5 only: `thinking: {type: "between_tools"}`.
     BetweenTools,
 }
 
@@ -119,6 +144,7 @@ pub(crate) fn claude_no_thinking(model: &str) -> ClaudeNoThinking {
     match claude.family.as_str() {
         "fable" | "mythos" => ClaudeNoThinking::LowestEffort,
         "opus" if claude.at_least(5, 5) => ClaudeNoThinking::LowestEffort,
+        "sonnet" if claude.at_least(5, 6) => ClaudeNoThinking::LowestEffort,
         "sonnet" if claude.at_least(5, 5) => ClaudeNoThinking::BetweenTools,
         _ => ClaudeNoThinking::Disabled,
     }

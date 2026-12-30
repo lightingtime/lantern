@@ -77,6 +77,9 @@ export default function McpSettings(_props: SettingsProps) {
     const text = which === "json"
       ? snippet
       : t("settings.mcp.setupPrompt", {
+          // A test build's entry has another name, so that it does not replace
+          // the released app's.
+          name: Object.keys((JSON.parse(snippet) as { mcpServers: object }).mcpServers)[0],
           path: status?.binary_path ?? "",
           json: snippet,
         });

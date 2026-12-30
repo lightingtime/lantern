@@ -18,10 +18,14 @@
 //! does get a new entry: the running job may have read the book before the
 //! change that triggered the new request.
 //!
+//! Reader coverage and cover-thumbnail backfill go through here too, so every
+//! piece of per-book work behind the reader shares the one limit.
+//!
 //! Exit leaves nothing half-done in the database: queued jobs just vanish with
 //! the process. Callers that mark a book before queueing it (difficulty's
 //! `'running'` row, conversion and text preparation's `'pending'` /
-//! `'preparing'` rows) re-queue those books on the next launch.
+//! `'preparing'` rows, coverage's `'running'` row) re-queue those books on
+//! the next launch. A lost thumbnail is retried by the next shelf listing.
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
@@ -56,7 +60,17 @@ pub enum JobKind {
     Conversion,
     /// TXT/Markdown/HTML reader document preparation (`commands::books::text_prepare`).
     TextPrepare,
+    /// Reader word coverage for one book (`commands::coverage`).
+    Coverage,
+    /// One missing cover thumbnail (`commands::books::thumbs`).
+    Thumbnail,
+    /// The scan that finds every missing thumbnail after a transfer; its
+    /// "book" is [`ALL_BOOKS`].
+    ThumbnailScan,
 }
+
+/// Book id of a job that is about the whole library rather than one book.
+pub const ALL_BOOKS: &str = "*";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Priority {

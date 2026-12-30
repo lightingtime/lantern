@@ -1,6 +1,7 @@
 package com.klaragraff.lantern
 
 import android.app.ActivityManager
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import android.view.View
@@ -104,6 +105,12 @@ class MainActivity : TauriActivity() {
         }
       },
     )
+  }
+
+  /** A book opened from another app while this activity runs, or is still starting. */
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    BookIntakeIntents.offer(intent)
   }
 
   override fun onWebViewCreate(webView: WebView) {

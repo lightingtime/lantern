@@ -45,9 +45,19 @@ export interface OpenSurfaceOptions {
   sessionDismissed: boolean;
 }
 
+const CHINESE_CODES = new Set(["zh", "zho", "chi", "cmn", "yue"]);
+
+/** By the book's own language; by its title while that isn't known yet. */
+export function isChineseBook(book: Pick<Book, "title" | "language">): boolean {
+  const code = book.language?.trim().toLowerCase().split(/[-_]/)[0];
+  // "und" is the standard code for "not determined".
+  return code && code !== "und" ? CHINESE_CODES.has(code) : /\p{Script=Han}/u.test(book.title);
+}
+
 /**
  * What clicking this book's cover should do: show the full-screen card, or
- * go straight to the reader. The card is a first-open-only greeting — it
+ * go straight to the reader. A Chinese book never gets the card: it is about
+ * English vocabulary. Otherwise the card is a first-open-only greeting — it
  * shows once, the moment a book stops being `"unread"`, and never again for
  * that book. A book that has already been opened once (`"reading"` or
  * `"finished"`) always goes straight to the reader: whoever wants this same
@@ -57,11 +67,11 @@ export interface OpenSurfaceOptions {
  * `classifyOpenCardBody`), not to whether it opens at all.
  */
 export function openSurface(
-  book: Pick<Book, "status">,
+  book: Pick<Book, "status" | "title" | "language">,
   options: OpenSurfaceOptions,
 ): OpenSurface {
   if (!options.enabled || options.sessionDismissed) return "none";
-  return book.status === "unread" ? "card" : "none";
+  return book.status === "unread" && !isChineseBook(book) ? "card" : "none";
 }
 
 export type OpenCardBodyState =
@@ -206,6 +216,60 @@ function sameTitle(a: string, b: string | null | undefined): boolean {
   return left.length > 0 && left === normalize(b);
 }
 
+/**
+ * Pages that belong to the edition, not the story: they are full of rare
+ * words and nobody is reading them for their difficulty. Whole titles only,
+ * so a chapter called 「The Contents of the Box」 stays. Preface, prologue and
+ * epilogue are read, so they are not here.
+ */
+const EDITION_PAGE =
+  /^(cover|title ?page|half ?title ?page|half title|imprint|colophon|uncopyright|copyright( page| notice)?|copyright (©|\(c\)|\d).*|(table of |list of )?contents|list of illustrations|illustrations|(end|foot)?notes|index|bibliography|(the )?(full )?project gutenberg('s)?( ebook)?( of)?\b.*|(full )?licen[cs]e|transcriber['’]?s? notes?|also by\b.*|about the (author|publisher)|封面|扉页|书名页|版权(页|信息|声明)?|目录|尾注|注释|索引)$/i;
+
+/** Fewer words than this is a divider page (「Epilogue」 alone on a leaf), where one rare word is all of it. */
+const MIN_SECTION_TOKENS = 100;
+
+function isStorySection(section: BookDifficultySection): boolean {
+  return section.totalTokens >= MIN_SECTION_TOKENS
+    && !EDITION_PAGE.test((section.chapterTitle ?? "").trim().replace(/\s+/g, " "));
+}
+
+const ROMAN_DIGITS: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
+const ROMAN_NUMERAL = /^(c{0,3})(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})$/i;
+
+const CHINESE_DIGITS = "零一二三四五六七八九";
+
+/** 「八」「十二」「四十三」「一百零五」. */
+function chineseNumber(text: string): number | null {
+  const match = /^(?:([一二三四五六七八九])百)?零?(?:([一二三四五六七八九])?(十))?零?([一二三四五六七八九])?$/.exec(text.replace(/〇/g, "零").replace(/两/g, "二"));
+  if (!match || !text) return null;
+  const digit = (value: string | undefined) => (value ? CHINESE_DIGITS.indexOf(value) : 0);
+  return digit(match[1]) * 100 + (match[3] ? (digit(match[2]) || 1) * 10 : 0) + digit(match[4]);
+}
+
+function chapterNumber(text: string): number | null {
+  if (/^\d{1,3}$/.test(text)) return Number(text);
+  if (!text || !ROMAN_NUMERAL.test(text)) return null;
+  const digits = [...text.toLowerCase()].map((char) => ROMAN_DIGITS[char]);
+  return digits.reduce((sum, digit, index) => sum + (digit < (digits[index + 1] ?? 0) ? -digit : digit), 0);
+}
+
+/**
+ * The number and name a chapter's own title states: 「VIII: Salisbury」,
+ * 「Chapter 8. Salisbury」, 「XLIII」. Read, never counted: prologues, parts
+ * and front matter make a position in the file a wrong chapter number.
+ */
+export function splitChapterTitle(title: string): { number: number | null; name: string | null } {
+  const text = title.trim().replace(/\s+/g, " ");
+  const chinese = /^第\s*(\d{1,3}|[〇零一二两三四五六七八九十百]+)\s*[章回][\s:：.、]*(.*)$/.exec(text);
+  const labelled = /^chapter\s+([0-9]+|[ivxlc]+)\b(?!\.\d)[\s.:—–-]*(.*)$/i.exec(text);
+  // A lone C or L is more often an initial than a chapter; 「1.2 …」 is a section of one.
+  const bare = /^(?![CL]\b\W)([0-9]+|[IVXLC]+)(?:\s*[.:—–](?!\d)\s*(.*)|)$/.exec(text);
+  const match = chinese ?? labelled ?? bare;
+  const number = match ? chapterNumber(match[1]) ?? (chinese ? chineseNumber(match[1]) : null) : null;
+  if (!match || !number) return { number: null, name: text };
+  return { number, name: match[2]?.trim() || null };
+}
+
 export function classifyRidge(
   sections: readonly BookDifficultySection[],
   book: Pick<Book, "format" | "title">,
@@ -221,8 +285,10 @@ export function classifyRidge(
     if (book.format !== "pdf" && bookStatus === "done") return { kind: "backfilling" };
     return { kind: "unavailable" };
   }
+  const story = usable.filter(isStorySection);
+  if (story.length === 0) return { kind: "unavailable" };
 
-  const withShare = usable.map((section) => ({
+  const withShare = story.map((section) => ({
     ...section,
     hardShare: (section.band4 + section.band5) / section.totalTokens,
   }));
@@ -243,7 +309,12 @@ export function classifyRidge(
   });
 
   if (max - median < VERDICT_MARGIN) {
-    return { kind: "flat", bars };
+    // Level bars in one colour: stretching the small differences to full
+    // height would draw the peak this sentence says is not there.
+    return {
+      kind: "flat",
+      bars: bars.map((bar) => ({ ...bar, tier: "none", heightPercent: 34 + ((bar.heightPercent - 24) / 76) * 13 })),
+    };
   }
 
   const peak = withShare.reduce((best, section) => (section.hardShare > best.hardShare ? section : best));
@@ -267,6 +338,20 @@ export function classifyRidge(
     return { kind: "unavailable" };
   }
   return { kind: "peak", bars, peakSectionOrder: peak.sectionOrder, peakTitle: peak.chapterTitle };
+}
+
+/** Most bars the card has room for: at 2px each plus a 2px gap, more run off its edge. */
+export const MAX_RIDGE_BARS = 72;
+
+/** Merges neighbours so a long book still fits. The hardest section of each
+ *  group stands for it, so the peak never disappears. */
+export function fitRidgeBars(bars: readonly RidgeBar[], max = MAX_RIDGE_BARS): RidgeBar[] {
+  if (bars.length <= max) return [...bars];
+  return Array.from({ length: max }, (_, index) =>
+    bars
+      .slice(Math.floor((index * bars.length) / max), Math.floor(((index + 1) * bars.length) / max))
+      .reduce((best, bar) => (bar.heightPercent > best.heightPercent ? bar : best)),
+  );
 }
 
 export function estimateRemainingWords(totalTokens: number, progress: number): number {

@@ -7,6 +7,7 @@ const scratchRanges = new WeakMap()
 const WEAVE_SELECTOR = '[data-weave]'
 const WEAVE_HIDDEN_SELECTOR = '[data-weave-hidden]'
 const WEAVE_EN_SELECTOR = '[data-weave-en]'
+const TRANSLATION_LINE_SELECTOR = '[data-sentence-gloss]'
 
 const isVisibleRect = rect => Boolean(rect && rect.width > 0 && rect.height > 0)
 
@@ -93,7 +94,8 @@ export const visibleRects = range => {
     }
 
     const hiddens = common?.querySelectorAll?.(WEAVE_HIDDEN_SELECTOR)
-    if (!hiddens || hiddens.length === 0) return range.getClientRects()
+    if (!hiddens || hiddens.length === 0)
+        return textRectsAroundTranslations(range, common) ?? range.getClientRects()
 
     // `epubcfi.partsToNode` uses `sum + length >= offset`, so a CFI starting
     // right after a weave wrapper can land at the very end of
@@ -136,6 +138,31 @@ export const visibleRects = range => {
     }
     if (before.length === 0 && after.length === 0) return base
     return [...before, ...base, ...after]
+}
+
+// LANTERN: a translation line is an empty block set inside the sentence it
+// translates. A range over that place also reports the block's own box, as wide
+// as the column, and a paragraph wholly inside the range reports one box with
+// the translation in it. Where the range covers such a line, measure the book's
+// text instead: that is what the reader marked. Null when it covers none.
+const textRectsAroundTranslations = (range, common) => {
+    const lines = common?.querySelectorAll?.(TRANSLATION_LINE_SELECTOR)
+    if (!lines?.length || !Array.from(lines).some(line => rangeIntersects(range, line)))
+        return null
+    const doc = common.ownerDocument
+    const walker = doc.createTreeWalker(common, 4 /* NodeFilter.SHOW_TEXT */)
+    const part = doc.createRange()
+    const rects = []
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!rangeIntersects(range, node)) continue
+        const start = node === range.startContainer ? range.startOffset : 0
+        const end = node === range.endContainer ? range.endOffset : node.data.length
+        if (start >= end) continue
+        part.setStart(node, start)
+        part.setEnd(node, end)
+        rects.push(...Array.from(part.getClientRects()).filter(isVisibleRect))
+    }
+    return rects
 }
 
 const fontBoxHeight = range => {

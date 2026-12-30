@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useLayoutEffect, useState } from "react";
 import { Presence } from "../presence";
 import { PanelRightOpen } from "../icons.ts";
 import { useTranslation } from "react-i18next";
@@ -285,7 +285,7 @@ export default function ToolsSettings({
     return () => onNavigationGuardChange?.(null);
   }, [onNavigationGuardChange, requestNavigation]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (loading || hydratedRef.current) return;
     setConfig(hydratedCardConfig(settings));
     setAutoHighlightLookupWords(settings.auto_highlight_lookup_words !== "false");

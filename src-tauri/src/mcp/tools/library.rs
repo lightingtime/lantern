@@ -616,6 +616,7 @@ mod tests {
             conversion_version: 3,
             preparation_state: "ready".into(),
             preparation_error: None,
+            language: None,
             genre: None,
             pages: None,
             status: "unread".into(),

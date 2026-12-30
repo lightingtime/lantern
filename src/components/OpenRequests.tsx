@@ -32,8 +32,8 @@ interface PreparationChanged {
  */
 export default function OpenRequests(): null {
   const requestOpen = useBookOpenGate();
-  const { settings, loading } = useSettings();
-  const onboarding = loading || shouldShowOnboarding(settings);
+  const { settings, loading, loaded } = useSettings();
+  const onboarding = loading || (loaded && shouldShowOnboarding(settings));
   const [bookId, setBookId] = useState<string | null>(null);
 
   useEffect(() => {

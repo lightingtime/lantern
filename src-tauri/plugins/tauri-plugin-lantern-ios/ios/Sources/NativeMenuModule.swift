@@ -515,7 +515,9 @@ public final class NativeMenuModule: NSObject, ChromeOverlayModule {
     sheet.overrideUserInterfaceStyle = uiStyle
     for leaf in flattenLeaves(from: args.nodes) {
       let style: UIAlertAction.Style = (leaf.destructive == true) ? .destructive : .default
-      let action = UIAlertAction(title: leaf.title, style: style) { [weak self] _ in
+      // An action sheet has no second line.
+      let title = [leaf.title, leaf.subtitle].compactMap { $0 }.joined(separator: " · ")
+      let action = UIAlertAction(title: title, style: style) { [weak self] _ in
         MainActor.assumeIsolated {
           self?.activeAlertController = nil
           self?.emitResult(requestId: requestId, actionId: leaf.id)

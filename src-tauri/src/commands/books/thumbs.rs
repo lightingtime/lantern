@@ -16,6 +16,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 use super::*;
+use crate::background_jobs::{BackgroundJobs, JobKind, Priority, ALL_BOOKS};
 
 /// Directory under the local data dir. Inside `$APPDATA`, which is the asset
 /// protocol's scope, so the webview can load the files by address.
@@ -111,12 +112,14 @@ pub(crate) fn write_replacing(
     bytes: &[u8],
     previous_cover_path: Option<&str>,
 ) -> AppResult<Option<PathBuf>> {
-    let _fs_lock = THUMB_FS_LOCK
-        .lock()
-        .map_err(|_| AppError::Other("thumbnail filesystem lock poisoned".into()))?;
+    // Decode and scale before taking the lock: only the file swap needs it,
+    // and several queued backfills may render at once.
     let Some((thumb, ext)) = render(bytes) else {
         return Ok(None);
     };
+    let _fs_lock = THUMB_FS_LOCK
+        .lock()
+        .map_err(|_| AppError::Other("thumbnail filesystem lock poisoned".into()))?;
     let dir = thumb_dir(local_dir);
     fs::create_dir_all(&dir)?;
     let stem = stem(book_id, cover_path);
@@ -316,64 +319,98 @@ pub(crate) fn backfill_one(db: &Db, book_id: &str) -> Backfill {
     }
 }
 
-/// Backfill these books' thumbnails on a background thread, one at a time,
-/// and tell the shelf about the ones that were written.
-pub(crate) fn schedule_backfill(app: &AppHandle, ids: Vec<String>) {
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let db = app.state::<Db>();
-        let mut ready = Vec::new();
-        for id in ids {
-            let claimed = TRIED.lock().is_ok_and(|mut tried| tried.insert(id.clone()));
-            if !claimed {
-                continue;
+/// Queue a backfill for each of these books and tell the shelf about each
+/// thumbnail that was written. The books are on screen, so they go in the
+/// waiting tier, ahead of import follow-up work.
+pub(crate) fn schedule_backfill<R: tauri::Runtime>(app: &AppHandle<R>, ids: Vec<String>) {
+    queue_backfill(app, ids, Priority::Waiting);
+}
+
+fn queue_backfill<R: tauri::Runtime>(app: &AppHandle<R>, ids: Vec<String>, priority: Priority) {
+    if ids.is_empty() {
+        return;
+    }
+    let jobs = app.state::<BackgroundJobs>().inner().clone();
+    for id in ids {
+        let app = app.clone();
+        let book_id = id.clone();
+        jobs.submit(JobKind::Thumbnail, &id, priority, move || {
+            if let Some(thumb) = backfill_claimed(&app.state::<Db>(), &book_id) {
+                let _ = app.emit(THUMBS_READY_EVENT, vec![thumb]);
             }
-            match backfill_one(&db, &id) {
-                Backfill::Ready(thumb) => ready.push(thumb),
-                // Let a later listing try again once the bytes are there.
-                Backfill::NoBytes => {
-                    if let Ok(mut tried) = TRIED.lock() {
-                        tried.remove(&id);
-                    }
-                }
-                // Not retried this run: the shelf keeps showing the title.
-                Backfill::Undecodable => {}
+        });
+    }
+}
+
+/// Claim `book_id` for this run and backfill it. `None` when another job
+/// already claimed it or nothing was written.
+fn backfill_claimed(db: &Db, book_id: &str) -> Option<ThumbReady> {
+    let claimed = TRIED
+        .lock()
+        .is_ok_and(|mut tried| tried.insert(book_id.to_string()));
+    if !claimed {
+        return None;
+    }
+    match backfill_one(db, book_id) {
+        Backfill::Ready(thumb) => Some(thumb),
+        // Let a later listing try again once the bytes are there.
+        Backfill::NoBytes => {
+            if let Ok(mut tried) = TRIED.lock() {
+                tried.remove(book_id);
             }
+            None
         }
-        if !ready.is_empty() {
-            let _ = app.emit(THUMBS_READY_EVENT, ready);
-        }
-    });
+        // Not retried this run: the shelf keeps showing the title.
+        Backfill::Undecodable => None,
+    }
+}
+
+/// Books whose cover bytes are stored but whose thumbnail file is missing.
+fn books_missing_thumbnails(db: &Db) -> Vec<String> {
+    let Ok(local_dir) = db.local_data_dir() else {
+        return Vec::new();
+    };
+    let rows: Vec<(String, String)> = {
+        let conn = db.reader();
+        let Ok(mut statement) = conn.prepare(
+            "SELECT id, cover_path FROM books WHERE cover_path IS NOT NULL AND cover_path != 'none'
+                 AND cover_data IS NOT NULL AND LENGTH(cover_data) > 0",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    };
+    rows.into_iter()
+        .filter(|(id, cover_path)| existing(&local_dir, id, cover_path).is_none())
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// Queue every missing thumbnail after transfer has made cover bytes durable.
-/// Claims happen inside `schedule_backfill`, so a visible shelf request wins
-/// even when this pass has already enumerated the book IDs.
-pub(crate) fn schedule_backfill_all(app: &AppHandle) {
+/// The scan is itself a queued job, and the books it finds wait in the batch
+/// tier, so a book the shelf asks for meanwhile still goes first.
+pub(crate) fn schedule_backfill_all<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let jobs = app.state::<BackgroundJobs>().inner().clone();
     let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let ids: Vec<String> = {
-            let db = app.state::<Db>();
-            let conn = db.reader();
-            let Ok(mut statement) = conn.prepare(
-                "SELECT id FROM books WHERE cover_path IS NOT NULL AND cover_path != 'none'\n                 AND cover_data IS NOT NULL AND LENGTH(cover_data) > 0",
-            ) else {
-                return;
-            };
-            let Ok(rows) = statement.query_map([], |row| row.get(0)) else {
-                return;
-            };
-            rows.flatten().collect()
-        };
-        schedule_backfill(&app, ids);
-    });
+    jobs.submit(
+        JobKind::ThumbnailScan,
+        ALL_BOOKS,
+        Priority::Batch,
+        move || {
+            let ids = books_missing_thumbnails(&app.state::<Db>());
+            queue_backfill(&app, ids, Priority::Batch);
+        },
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sync::writer::SyncWriter;
+    use tauri::Listener;
     use tempfile::TempDir;
 
     fn setup() -> (TempDir, Db) {
@@ -609,6 +646,56 @@ mod tests {
             query::list_books_page(&db, None, None, None, None, 20, false, false, None).unwrap();
         let b1 = page.books.iter().find(|b| b.id == "b1").unwrap();
         assert_eq!(b1.cover_thumb.as_deref(), Some(ready.path.as_str()));
+    }
+
+    /// Backfill runs on the shared job queue: a transfer's scan finds every
+    /// missing thumbnail, a book the shelf asks for meanwhile is not done
+    /// twice, and the shelf hears about each one written.
+    #[test]
+    fn backfill_runs_through_the_job_queue() {
+        let (dir, db) = setup();
+        let cover = encode(600, 900, image::ImageFormat::Png);
+        let p1 = insert_with_cover(&db, "queue-b1", &cover, 1);
+        let p2 = insert_with_cover(&db, "queue-b2", &cover, 2);
+        insert_with_cover(&db, "queue-b3", b"not an image", 3);
+
+        let jobs = BackgroundJobs::new(1);
+        let app = tauri::test::mock_app();
+        assert!(app.manage(db.clone()));
+        assert!(app.manage(jobs.clone()));
+        let ready = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = std::sync::Arc::clone(&ready);
+        app.listen(THUMBS_READY_EVENT, move |event| {
+            let thumbs: Vec<serde_json::Value> = serde_json::from_str(event.payload()).unwrap();
+            for thumb in thumbs {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(thumb["id"].as_str().unwrap().to_string());
+            }
+        });
+
+        // Hold the only worker so both requests are queued before any runs.
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        jobs.submit(JobKind::Index, "blocker", Priority::Waiting, move || {
+            let _ = hold.recv();
+        });
+        schedule_backfill_all(app.handle());
+        schedule_backfill(app.handle(), vec!["queue-b1".to_string()]);
+        schedule_backfill(app.handle(), vec!["queue-b1".to_string()]);
+        release.send(()).unwrap();
+        jobs.wait_idle();
+
+        let mut ids = ready.lock().unwrap().clone();
+        ids.retain(|id| id.starts_with("queue-"));
+        ids.sort();
+        assert_eq!(
+            ids,
+            ["queue-b1", "queue-b2"],
+            "each written once, b3 undecodable"
+        );
+        assert!(existing(dir.path(), "queue-b1", &p1).is_some());
+        assert!(existing(dir.path(), "queue-b2", &p2).is_some());
     }
 
     /// Hard gate (perf package 2): a page of the shelf no longer carries cover

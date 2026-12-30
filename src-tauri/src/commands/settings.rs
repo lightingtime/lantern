@@ -210,6 +210,8 @@ pub async fn set_ai_vector_retrieval(
              ON CONFLICT(key) DO UPDATE SET value = 'false'",
             [],
         )?;
+        drop(conn);
+        crate::commands::ai::stop_opened_book_preparations();
         Ok(())
     }
 }

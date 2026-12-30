@@ -127,7 +127,7 @@ pub fn score_book_exposures(
     events: &mut Vec<EventBody>,
     book_id: &str,
     now: i64,
-    device: &str,
+    sync: &crate::sync::writer::SyncWriter,
 ) -> AppResult<usize> {
     let pending = load_pending(tx, book_id)?;
     if pending.is_empty() {
@@ -230,7 +230,7 @@ pub fn score_book_exposures(
                     &detail,
                     srs_update,
                     now,
-                    device,
+                    sync.self_device(),
                 )?;
                 changed += 1;
             } else if let (Some(deferral), Some(update)) = (srs_deferral, srs_update) {
@@ -248,7 +248,7 @@ pub fn score_book_exposures(
                     REASON_READING_SRS_DEFERRAL,
                     &detail,
                     now,
-                    device,
+                    sync,
                 )?;
             }
             save_progress(tx, &target.id, decision.credit, &state, now)?;

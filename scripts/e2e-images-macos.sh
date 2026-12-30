@@ -3,7 +3,7 @@
 #
 #   scripts/e2e-images-macos.sh <lantern-binary> <book.epub> <out-dir>
 #
-# <lantern-binary> is a debug build (`npx tauri build --debug --no-bundle`).
+# <lantern-binary> is a debug build (`npm run tauri build -- --debug --no-bundle`).
 # Between launches the ignored test `e2e_image_phase` seeds the library and
 # picks a reader background through the real cover and background code.
 # Everything runs under a throwaway HOME, so nothing real is touched.

@@ -48,6 +48,8 @@ pub(in crate::commands::ai) struct ChatEnvelope {
     pub scope_override: Option<String>,
     pub current_cfi: Option<String>,
     pub viewport_text: Option<String>,
+    pub viewport_assist: Option<ViewportAssist>,
+    pub viewport_before: Option<String>,
     pub focus_word: Option<String>,
 }
 
@@ -145,6 +147,8 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
         scope_override,
         current_cfi,
         viewport_text,
+        viewport_assist,
+        viewport_before,
         focus_word,
     } = envelope;
     let mut alias_disclosure: Option<AliasDisclosurePayload> = None;
@@ -283,7 +287,11 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
             .prepare_turn(&latest_instruction, book_language.as_deref(), &anti_leakage)
             .await;
         route = match prep.scope {
-            Some(intent::IntentScope::Passage) if has_viewport => ChatRoute::ViewportContext,
+            Some(intent::IntentScope::Passage)
+                if has_viewport && !has_quoted_reply(latest_question) =>
+            {
+                ChatRoute::ViewportContext
+            }
             Some(intent::IntentScope::Section) => {
                 if effective_section_index.is_some() {
                     ChatRoute::CurrentSection
@@ -367,28 +375,36 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
         route = ChatRoute::WholeBookVocabularyUnavailable;
     }
 
-    let (spoiler_guard_active, spoiler_cutoff, reading_progress) =
+    let (spoiler_guard_active, spoiler_cutoff, reading_progress, evidence_prefix) =
         if let Some(book_id) = book_id.as_deref() {
-            // Chunk-precise for EPUB when the reader's live viewport text can
-            // be located in the current section; falls back to the same
-            // whole-section `Section` cutoff `resolve_cutoff` gives every
-            // other caller (MCP tools included) when it can't be. See
-            // `resolve_chat_cutoff`'s doc comment.
-            let resolution = grounding::spoiler::resolve_chat_cutoff_with_cfi(
+            let original = viewport_text.as_deref().map(|display| {
+                viewport_assist
+                    .as_ref()
+                    .map_or(display, |assist| assist.original.as_str())
+            });
+            let (resolution, prefix) = grounding::spoiler::discussion_evidence(
                 db,
                 book_id,
                 current_cfi.as_deref(),
-                viewport_text.as_deref(),
+                current_section_index,
+                original,
+                viewport_before.as_deref(),
+                spoiler_override.unwrap_or(false),
             )?;
-            if spoiler_override.unwrap_or(false) {
-                (false, None, resolution.progress)
-            } else {
-                (resolution.active, resolution.cutoff, resolution.progress)
-            }
+            (
+                resolution.active,
+                resolution.cutoff,
+                resolution.progress,
+                prefix,
+            )
         } else {
-            (false, None, 0)
+            (false, None, 0, None)
         };
 
+    let quote_cutoff = evidence_prefix
+        .as_ref()
+        .map(|prefix| prefix.quote_boundary())
+        .or(spoiler_cutoff);
     let mut excerpts = Vec::new();
     let mut overview = None;
     let mut full_text = false;
@@ -420,13 +436,14 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                             };
                             let retrieval = tauri::async_runtime::spawn_blocking(move || {
                                 let conn = db.reader();
-                                grounding::retrieve::retrieve_section_range_with_budget(
+                                grounding::retrieve::retrieve_section_evidence(
                                     &conn,
                                     &retrieval_book_id,
                                     section_index,
                                     effective_section_end_index,
                                     retrieval_budget,
                                     spoiler_cutoff,
+                                    evidence_prefix.as_ref(),
                                 )
                             })
                             .await
@@ -581,11 +598,15 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                                     full_text: use_full_text,
                                     rewrite: turn_rewrite,
                                     adaptive_rewrite,
+                                    quoted_reply: quoted_reply_search_text(&question.content),
                                 },
                                 &mut disclose,
                             )
                             .await?;
                             excerpts = next_excerpts;
+                            if let Some(prefix) = evidence_prefix {
+                                excerpts.retain_mut(|chunk| prefix.clip(chunk));
+                            }
                             full_text = use_full_text;
                         }
                     }
@@ -747,11 +768,12 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
         .filter(|word| !word.is_empty())
     {
         Some(word) => {
-            let candidates = grounding::quotes::find_quotes(
+            let candidates = grounding::quotes::find_chat_quotes(
                 db,
                 word,
                 book_id.as_deref().unwrap_or_default(),
                 current_cfi.as_deref(),
+                quote_cutoff,
             )
             .unwrap_or_default();
             build_quote_block(&candidates)
@@ -775,6 +797,20 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
         spoiler_guard_active,
         route == ChatRoute::Generic && index_unavailable_for_turn,
     );
+    if let Some(assist) = viewport_assist.filter(|a| has_viewport && !a.replacements.is_empty()) {
+        let mut mapping = String::from("\n\nLantern temporarily displays these English learning replacements on screen. Do not infer the source edition or translator's intent from them.");
+        for item in assist.replacements {
+            let pair = format!(
+                "\nReplacement ({}): {}\nOriginal Chinese: {}",
+                item.kind, item.english, item.original
+            );
+            if mapping.len() + pair.len() > VIEWPORT_MAX_BYTES {
+                break;
+            }
+            mapping.push_str(&pair);
+        }
+        system_content.variable.push_str(&mapping);
+    }
     // Asked about the whole book while its overview is being written: the
     // answer goes without it, says why, and is marked so it can be re-asked.
     let overview_pending = match book_id.as_deref() {
@@ -1452,6 +1488,863 @@ mod tests {
         }
         drop(conn);
         (dir, db)
+    }
+
+    #[tokio::test]
+    async fn other_book_positions_gate_both_chat_examples_and_jump_metadata() {
+        let (_dir, db) = seed_indexed_chat_book();
+        let examples = [
+            "I notice the origin abroad.",
+            "I notice a second secret abroad.",
+            "I notice a third secret abroad.",
+            "I notice the ending abroad.",
+        ];
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id,title,author,file_path,format,render_format,created_at,updated_at)
+                 VALUES ('b2','Elsewhere','','example','epub','epub',0,0)",
+                [],
+            ).unwrap();
+            for (index, text) in examples.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO book_chunks (id,book_id,chunk_index,section_index,char_start,
+                         char_end,text,snippet,token_estimate,created_at)
+                     VALUES (?1,'b2',?2,?2,40*?2,40*(?2+1),?3,?3,20,0)",
+                    params![format!("other-{index}"), index as i64, text],
+                )
+                .unwrap();
+            }
+        }
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        let mut failures = Vec::new();
+        for (format, pages, position, eligible) in [
+            ("epub", Some(4), "epubcfi(/6/4!/4,:0,:2)", false),
+            ("pdf", Some(4), "epubcfi(/6/4!/4,:0,:2)", false),
+            ("pdf", Some(4), "epubcfi(/6/10)", false),
+            ("epub", Some(4), "epubcfi(/6/4!/4/1:0:2)", false),
+            ("epub", Some(4), "epubcfi(/6/4!/4/1:0/2)", false),
+            ("epub", Some(4), "epubcfi(/6/4!/4/2,/1:10,/1:2)", false),
+            ("epub", Some(4), "epubcfi(/6/4!/4/2,/5:1,/3:2)", false),
+            ("epub", Some(4), "epubcfi(/6/4!/4/2[part^]one]/1:0)", true),
+            (
+                "epub",
+                None,
+                "epubcfi(/6/4[part^]one]!/4/2[a^^b^,c],/1:2,/1:10)",
+                true,
+            ),
+            ("epub", None, "epubcfi(/6/4)", true),
+            ("epub", None, "epubcfi(/6/10)", false),
+            ("epub", None, "epubcfi(/6/999998)", false),
+            ("pdf", Some(4), "epubcfi(/6/4)", true),
+            ("pdf", None, "epubcfi(/6/4)", false),
+            ("text", None, "", false),
+            ("text", None, "textloc:v2:+40:120", false),
+            ("text", None, "textloc:v2:40:+120", false),
+            (
+                "text",
+                None,
+                "textloc:v2:9007199254740992:9007199254740992",
+                false,
+            ),
+            ("text", None, "textloc:v2:999999:999999", false),
+            ("text", None, "textloc:v2:40:161", false),
+            ("text", None, "textloc:161", false),
+            ("text", None, "textloc:40", true),
+            ("text", None, "textloc:v2:39:120", false),
+            ("text", None, "textloc:v2:40:160", true),
+        ] {
+            db.conn.lock().unwrap().execute(
+                "UPDATE books SET format=?1, render_format=?1, pages=?2, current_cfi=?3 WHERE id='b2'",
+                params![format, pages, position],
+            ).unwrap();
+            for (guard, override_guard) in [(true, false), (false, false), (true, true)] {
+                db.conn.lock().unwrap().execute(
+                    "INSERT OR REPLACE INTO settings (key,value) VALUES ('ai_spoiler_guard',?1)",
+                    [guard.to_string()],
+                ).unwrap();
+                let assembled = assemble_chat(
+                    &db,
+                    &env,
+                    ChatEnvelope {
+                        messages: vec![ChatMessage {
+                            role: "user".into(),
+                            content:
+                                "Explain this.\n[Selected passage]\nnotice\n[/Selected passage]"
+                                    .into(),
+                        }],
+                        book_id: Some("b1".into()),
+                        current_cfi: Some("epubcfi(/6/4!/4/2:0)".into()),
+                        focus_word: Some("notice".into()),
+                        spoiler_override: Some(override_guard),
+                        ..ChatEnvelope::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let prompt = assembled
+                    .api_messages
+                    .iter()
+                    .filter(|m| m.role.starts_with("system"))
+                    .map(|m| m.content.as_str())
+                    .collect::<String>();
+                let quotes = &assembled.result.quotes;
+                let expected = &examples[..usize::from(eligible)];
+                let listed: Vec<_> = examples
+                    .iter()
+                    .copied()
+                    .filter(|s| prompt.contains(s))
+                    .collect();
+                let linked: Vec<_> = quotes.iter().map(|q| q.text.as_str()).collect();
+                if listed != expected || linked != expected || prompt.contains("[Q1]") != eligible {
+                    failures.push(format!("{format} {position:?} guard={guard} override={override_guard}: {listed:?} {linked:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn foliate_element_start_preserves_evidence_but_not_the_next_paragraph() {
+        let (_dir, db) = seed_indexed_chat_book();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE settings SET value='true' WHERE key='ai_spoiler_guard';
+                 UPDATE settings SET value='false' WHERE key='ai_vector_retrieval';
+                 UPDATE book_chunks SET text='We notice. SECRETTAIL', snippet='We notice. SECRETTAIL' WHERE id='c2';"
+            ).unwrap();
+        }
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        for (position, valid) in [
+            ("epubcfi(/6/4!/4/2[part/one],,/1:10)", true),
+            ("epubcfi(/6/4!/4/2[part/one],/1:0,/1:10)", true),
+            ("epubcfi(/6/4[part/one]!/4/2[part^]/one],,/1:10)", true),
+            ("epubcfi(/6/4!/4/2[part/one,,/1:10)", false),
+            ("epubcfi(/6/4!/4/1[part/one],,/1:10)", false),
+            ("epubcfi(/6/4!/4/2,,/1:10)", true),
+            ("epubcfi(/6/4!/4/2,/1:0,/1:10)", true),
+            ("epubcfi(/6/4!/4/1,,/1:10)", false),
+            ("epubcfi(/6/4!/4/2,,/1:10:2)", false),
+            ("epubcfi(/6/4!/4/2,,/1:9007199254740992)", false),
+            ("epubcfi(/6/6!/4/2,,/1:10)", false),
+        ] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE books SET current_cfi=?1 WHERE id='b1'", [position])
+                .unwrap();
+            for (scope, threshold) in [("section", 10), ("book", 10), ("book", 30000)] {
+                db.conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE settings SET value=?1 WHERE key='ai_full_text_threshold'",
+                        [threshold.to_string()],
+                    )
+                    .unwrap();
+                for live in [true, false] {
+                    let turn = assemble_chat(
+                        &db,
+                        &env,
+                        ChatEnvelope {
+                            messages: vec![ChatMessage {
+                                role: "user".into(),
+                                content: "Explain the dance.".into(),
+                            }],
+                            book_id: Some("b1".into()),
+                            current_section_index: Some(1),
+                            current_cfi: live.then(|| position.into()),
+                            scope_override: Some(scope.into()),
+                            viewport_text: Some("We notice.".into()),
+                            viewport_before: Some(String::new()),
+                            ..ChatEnvelope::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let system = turn
+                        .api_messages
+                        .iter()
+                        .filter(|m| m.role.starts_with("system"))
+                        .map(|m| m.content.as_str())
+                        .collect::<String>();
+                    assert_eq!(
+                        turn.result
+                            .sources
+                            .iter()
+                            .any(|s| s.snippet == "We notice."),
+                        valid,
+                        "{position} {scope} {threshold} {system}"
+                    );
+                    assert!(!system.contains("SECRETTAIL"));
+                    if valid {
+                        assert!(system.contains("We notice."));
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_screen_match_never_authorizes_unverified_quote_chunks() {
+        let (_dir, db) = seed_indexed_chat_book();
+        let filler = "字".repeat(348);
+        let body=format!("<div>We </div><div style='break-after:column'>留意.</div><p>I notice a SECRETPLOT.</p><p>{filler}</p><p>We 留意.</p><p>SECRETTAIL</p>");
+        let (blocks, section_title) = grounding::extract::chapter_blocks(&body);
+        let chunks = grounding::chunk::chunk_sections(vec![grounding::SectionText {
+            section_index: 1,
+            section_href: None,
+            section_title,
+            blocks,
+        }]);
+        assert_eq!(chunks[0].text, "I notice a SECRETPLOT.");
+        assert!(chunks[2].text.starts_with("We 留意."));
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE settings SET value='true' WHERE key='ai_spoiler_guard';
+                 UPDATE settings SET value='false' WHERE key='ai_vector_retrieval';
+                 INSERT INTO books (id,title,author,file_path,format,render_format,created_at,updated_at,current_cfi,pages)
+                 VALUES ('b2','Elsewhere','','example','epub','epub',0,0,'epubcfi(/6/4)',2);
+                 INSERT INTO book_chunks (id,book_id,chunk_index,section_index,text,snippet,token_estimate,created_at)
+                 VALUES ('other','b2',0,0,'I notice a lamp.','I notice a lamp.',5,0);"
+            ).unwrap();
+            for (i, chunk) in chunks.iter().enumerate() {
+                conn.execute("INSERT INTO book_chunks (id,book_id,chunk_index,section_index,text,snippet,token_estimate,created_at)
+                    VALUES (?1,'b1',?2,1,?3,?3,?4,0)",params![format!("review-{i}"),i+3,chunk.text,chunk.token_estimate]).unwrap();
+            }
+        }
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        let verified=format!("The gentleman declined to join the country dance, calling the assembly tedious.I notice a SECRETPLOT.{filler}");
+        for (scope, threshold) in [
+            (Some("section"), 10),
+            (Some("book"), 10),
+            (Some("book"), 30000),
+            (None, 10),
+        ] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE settings SET value=?1 WHERE key='ai_full_text_threshold'",
+                    [threshold.to_string()],
+                )
+                .unwrap();
+            for (before, focus, original, allowed) in [
+                (Some(""), true, "We 留意.", false),
+                (None, true, "We 留意.", false),
+                (Some("unmatched"), true, "We 留意.", false),
+                (Some(verified.as_str()), true, "We 留意.", true),
+                (Some(""), false, "We 留意.", false),
+                (Some(""), true, "unmatched", false),
+            ] {
+                let question = if scope.is_some() {
+                    "Explain notice."
+                } else {
+                    "Explain this.\n[Selected passage]\nnotice\n[/Selected passage]"
+                };
+                let turn = assemble_chat(
+                    &db,
+                    &env,
+                    ChatEnvelope {
+                        messages: vec![ChatMessage {
+                            role: "user".into(),
+                            content: question.into(),
+                        }],
+                        book_id: Some("b1".into()),
+                        current_section_index: Some(1),
+                        current_cfi: Some("epubcfi(/6/4!/4,/2,/4/1:3)".into()),
+                        scope_override: scope.map(str::to_owned),
+                        viewport_text: Some("We notice.".into()),
+                        viewport_before: before.map(str::to_owned),
+                        viewport_assist: Some(ViewportAssist {
+                            original: original.into(),
+                            replacements: vec![ViewportReplacement {
+                                kind: "word".into(),
+                                english: "notice".into(),
+                                original: "留意".into(),
+                            }],
+                        }),
+                        focus_word: focus.then(|| "notice".into()),
+                        ..ChatEnvelope::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let system = turn
+                    .api_messages
+                    .iter()
+                    .filter(|m| m.role.starts_with("system"))
+                    .map(|m| m.content.as_str())
+                    .collect::<String>();
+                assert_eq!(
+                    system.contains("SECRETPLOT"),
+                    allowed,
+                    "{scope:?} {before:?} {system}"
+                );
+                assert_eq!(
+                    turn.result
+                        .quotes
+                        .iter()
+                        .any(|q| q.text.contains("SECRETPLOT")),
+                    allowed
+                );
+                assert_eq!(
+                    turn.result
+                        .quotes
+                        .iter()
+                        .any(|q| q.text == "I notice a lamp."),
+                    focus
+                );
+                assert!(!system.contains("SECRETTAIL"));
+                if scope.is_none() {
+                    assert!(turn.result.sources.is_empty());
+                }
+            }
+        }
+    }
+
+    fn review_epub_chunk(body: &str) -> grounding::chunk::ChunkDraft {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review.epub");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, contents) in [
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            (
+                "book.opf",
+                r#"<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0" unique-identifier="id"><metadata><dc:identifier id="id">review</dc:identifier><dc:title>Test</dc:title></metadata><manifest><item id="c" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#,
+            ),
+            (
+                "chapter.xhtml",
+                &format!("<html><body>{body}</body></html>"),
+            ),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let mut chunks =
+            grounding::chunk::chunk_sections(grounding::extract::extract_epub(&path).unwrap());
+        assert_eq!(chunks.len(), 1);
+        chunks.remove(0)
+    }
+
+    #[tokio::test]
+    async fn discussion_rechecks_index_gaps_headings_and_positions_after_reopen() {
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        let here = "epubcfi(/6/4!/4/2:0)";
+        for (body, before, position, expect_source) in [
+            (
+                "<div>dance</div><p>SECRETBEFORE</p><p>dance</p><p>SECRETEND</p>",
+                Some(""),
+                here,
+                true,
+            ),
+            (
+                "<div>dance</div><p>SECRETBEFORE</p><p>dance</p>",
+                None,
+                here,
+                true,
+            ),
+            (
+                "<p>dance</p><p>SECRETBEFORE</p><p>dance</p><p>SECRETEND</p>",
+                Some(""),
+                here,
+                true,
+            ),
+            (
+                "<p>dance</p><h2>SECRETHEADING</h2><p>SECRETEND</p>",
+                Some(""),
+                here,
+                true,
+            ),
+            (
+                "<p>Earlier</p><p>dance</p><p>SECRETEND</p>",
+                Some("Earlier"),
+                here,
+                true,
+            ),
+            ("<p>dance!!!</p>", Some(""), here, true),
+            ("", None, "epubcfi(/6/98garbage", false),
+            ("", None, "epubcfi(/6/98)", false),
+            ("", None, "epubcfi(/6/6)", false),
+            ("", None, "epubcfi(/6/4!/4/2,/1:10,/1:2)", false),
+            ("", None, "textloc:v2:64:99999:bad", false),
+            ("", None, "textloc:v2:64:91", false),
+            ("", None, "textloc:v2:94:100", false),
+            ("", None, "textloc:v2:90:64", false),
+            ("", None, "textloc:v2:+64:90", false),
+            ("", None, "textloc:v2:64:69", false),
+            ("", None, "textloc:v2:64:90", true),
+        ] {
+            let (dir, db) = seed_indexed_chat_book();
+            let text_book = position.starts_with("textloc:");
+            let format = if text_book { "text" } else { "epub" };
+            let chunk = review_epub_chunk(if body.is_empty() {
+                "<p>dance SECRETEND</p>"
+            } else {
+                body
+            });
+            if body.starts_with("<div>") {
+                assert!(chunk.text.starts_with("SECRETBEFORE"));
+            }
+            if body.contains("<h2>") {
+                assert_eq!(chunk.section_title.as_deref(), Some("SECRETHEADING"));
+            }
+            {
+                let conn = db.conn.lock().unwrap();
+                conn.execute_batch(
+                    "UPDATE settings SET value='true' WHERE key='ai_spoiler_guard';
+                    UPDATE settings SET value='false' WHERE key='ai_vector_retrieval';",
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE books SET render_format=?1,pages=3,current_cfi=?2 WHERE id='b1'",
+                    params![format, position],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE book_chunks SET text=?1,snippet=?2,section_title=?3,token_estimate=?4,
+                    char_start=?5,char_end=?6 WHERE id='c2'",
+                    params![
+                        chunk.text,
+                        chunk.snippet,
+                        chunk.section_title,
+                        chunk.token_estimate,
+                        text_book.then_some(64),
+                        text_book.then_some(90)
+                    ],
+                )
+                .unwrap();
+                if position == "textloc:v2:94:100" {
+                    conn.execute("INSERT INTO book_chunks (id,book_id,chunk_index,section_index,text,snippet,
+                        char_start,char_end,token_estimate,created_at) VALUES ('c3','b1',3,2,'SECRET','SECRET',94,100,2,0)",[]).unwrap();
+                }
+            }
+            drop(db);
+            for (scope, threshold) in [("section", 10), ("book", 10), ("book", 30000)] {
+                let mut request = ChatEnvelope {
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: "Explain the dance.".into(),
+                    }],
+                    current_section_index: Some(1),
+                    book_id: Some("b1".into()),
+                    current_cfi: Some(position.into()),
+                    scope_override: Some(scope.into()),
+                    viewport_text: Some("dance".into()),
+                    viewport_before: before.map(str::to_owned),
+                    ..ChatEnvelope::default()
+                };
+                for reload in [false, true] {
+                    let db = Db::init(dir.path()).unwrap();
+                    db.conn
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE settings SET value=?1 WHERE key='ai_full_text_threshold'",
+                            [threshold.to_string()],
+                        )
+                        .unwrap();
+                    let turn = assemble_chat(&db, &env, request.clone()).await.unwrap();
+                    let system = turn
+                        .api_messages
+                        .iter()
+                        .filter(|m| m.role.starts_with("system"))
+                        .map(|m| m.content.as_str())
+                        .collect::<String>();
+                    let source = turn.result.sources.iter().find(|s| s.section_index == 1);
+                    assert_eq!(
+                        source.is_some(),
+                        expect_source,
+                        "{position} {body} {scope} {threshold} {reload}: {system}"
+                    );
+                    if !(text_book && expect_source) {
+                        assert!(!system.contains("SECRET"), "{position} {body} {system}");
+                        assert!(turn
+                            .result
+                            .sources
+                            .iter()
+                            .all(|s| !s.snippet.contains("SECRET")
+                                && s.section_title.as_deref() != Some("SECRETHEADING")));
+                    }
+                    if expect_source {
+                        assert!(
+                            system.contains("dance") && source.unwrap().snippet.contains("dance")
+                        );
+                    }
+                    if before == Some("Earlier") {
+                        assert!(system.contains("Earlier"));
+                    }
+                    if scope == "section" && body.contains("!!!") {
+                        let coverage = turn.result.section_context.unwrap();
+                        assert_eq!(coverage.total_tokens, coverage.visible_tokens);
+                        assert_eq!(coverage.coverage, "partial_reading_protection");
+                    }
+                    request.current_cfi = None;
+                    request.previous_route = Some(turn.result.route);
+                    request.previous_section_index = turn.result.section_index;
+                    request.previous_source_hash = turn.result.source_hash;
+                    request.messages.extend([
+                        ChatMessage {
+                            role: "assistant".into(),
+                            content: "A dance.".into(),
+                        },
+                        ChatMessage {
+                            role: "user".into(),
+                            content: "Explain the dance again.".into(),
+                        },
+                    ]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lamp_inscription_is_absent_until_the_viewport_reaches_its_paragraph() {
+        let (_dir, db) = seed_indexed_chat_book();
+        let chapter = include_str!("../../../../../tests/fixtures/e2e/weave-lamp.txt")
+            .split_once("第二章 抽屉")
+            .unwrap()
+            .1
+            .trim();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE settings SET value='true' WHERE key='ai_spoiler_guard'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE book_chunks SET text=?1, snippet=?1 WHERE id='c2'",
+                [chapter],
+            )
+            .unwrap();
+        }
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        for paragraphs in [1, 2] {
+            let viewport = chapter
+                .split("\n\n")
+                .take(paragraphs)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let turn = assemble_chat(
+                &db,
+                &env,
+                ChatEnvelope {
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: "这里找到的灯是什么材质？底下刻了什么？".into(),
+                    }],
+                    book_id: Some("b1".into()),
+                    current_section_index: Some(1),
+                    current_cfi: Some("epubcfi(/6/4!/4/2:0)".into()),
+                    scope_override: Some("section".into()),
+                    viewport_text: Some(viewport),
+                    ..ChatEnvelope::default()
+                },
+            )
+            .await
+            .unwrap();
+            let prompt = turn
+                .api_messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<String>();
+            assert!(prompt.contains("[S1]") && prompt.contains("铜灯"));
+            assert_eq!(prompt.contains("刻着一行小字"), paragraphs == 2);
+            assert!(!prompt.contains("记忆一下子回来了"));
+        }
+    }
+
+    #[tokio::test]
+    async fn discussion_evidence_stops_inside_the_last_visible_chunk() {
+        let (_dir, db) = seed_indexed_chat_book();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE books SET current_cfi='epubcfi(/6/4!/4/2:0)' WHERE id='b1';
+                 UPDATE settings SET value='false' WHERE key='ai_vector_retrieval';
+                 UPDATE book_chunks SET text='dance 她注意到通知。我看见了。 UNREAD_BOUNDARY',
+                     snippet='dance 她注意到通知。我看见了。 UNREAD_BOUNDARY' WHERE id='c2';
+                 INSERT INTO book_chunks (id,book_id,chunk_index,section_index,text,snippet,token_estimate,created_at)
+                 VALUES ('c1','b1',1,1,'Earlier paragraph.','Earlier paragraph.',10,0),
+                        ('c3','b1',3,1,'UNREAD_TAIL','UNREAD_TAIL',10,0);"
+            ).unwrap();
+        }
+        // A caller without the chat-only prefix still gets its entire boundary chunk.
+        let ordinary = grounding::retrieve::retrieve_section_range_with_budget(
+            &db.reader(),
+            "b1",
+            1,
+            Some(1),
+            1000,
+            Some(grounding::retrieve::SpoilerCutoff::SectionPrefix {
+                section: 1,
+                chunk_index: 2,
+            }),
+        )
+        .unwrap();
+        assert!(ordinary.chunks[1].text.contains("UNREAD_BOUNDARY"));
+
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        for (scope, threshold) in [("section", 10), ("book", 10), ("book", 30000)] {
+            for (guard, override_guard, display, original, visible) in [
+                (true, false, Some("dance"), None, Some("dance")),
+                (
+                    true,
+                    false,
+                    Some("dance 她notice"),
+                    Some("dance 她注意到"),
+                    Some("她注意到"),
+                ),
+                (
+                    true,
+                    false,
+                    Some("dance 她notice notice。I saw it."),
+                    Some("dance 她注意到通知。我看见了。"),
+                    Some("我看见了。"),
+                ),
+                (
+                    true,
+                    false,
+                    Some("Earlier paragraph.\ndance 她注意到通知。"),
+                    None,
+                    Some("她注意到通知。"),
+                ),
+                (
+                    true,
+                    false,
+                    Some("dance 她注意到通知。我看见了。 unmatched"),
+                    None,
+                    None,
+                ),
+                (true, false, None, None, None),
+                (false, false, None, None, Some("UNREAD_BOUNDARY")),
+                (true, true, Some("unmatched"), None, Some("UNREAD_BOUNDARY")),
+            ] {
+                {
+                    let conn = db.conn.lock().unwrap();
+                    conn.execute(
+                        "UPDATE settings SET value=?1 WHERE key='ai_spoiler_guard'",
+                        [guard.to_string()],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "UPDATE settings SET value=?1 WHERE key='ai_full_text_threshold'",
+                        [threshold.to_string()],
+                    )
+                    .unwrap();
+                }
+                let viewport_assist = original.map(|original| ViewportAssist {
+                    original: original.into(),
+                    replacements: [
+                        ("word", "notice", "注意到"),
+                        ("word", "notice", "通知"),
+                        ("sentence", "I saw it.", "我看见了。"),
+                    ]
+                    .into_iter()
+                    .filter(|(_, _, zh)| original.contains(zh))
+                    .map(|(kind, english, original)| ViewportReplacement {
+                        kind: kind.into(),
+                        english: english.into(),
+                        original: original.into(),
+                    })
+                    .collect(),
+                });
+                let mut request = ChatEnvelope {
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: "Why did he decline the dance?".into(),
+                    }],
+                    book_id: Some("b1".into()),
+                    current_section_index: Some(1),
+                    scope_override: Some(scope.into()),
+                    spoiler_override: Some(override_guard),
+                    viewport_text: display.map(str::to_owned),
+                    viewport_assist,
+                    ..ChatEnvelope::default()
+                };
+                for follow_up in [false, true] {
+                    let turn = assemble_chat(&db, &env, request.clone()).await.unwrap();
+                    let prompt = turn
+                        .api_messages
+                        .iter()
+                        .map(|m| m.content.as_str())
+                        .collect::<String>();
+                    let protected = guard && !override_guard;
+                    assert_eq!(
+                        prompt.contains("UNREAD_BOUNDARY"),
+                        !protected,
+                        "{scope} {threshold} {display:?} {prompt}"
+                    );
+                    if protected {
+                        assert!(!prompt.contains("UNREAD_TAIL"));
+                        assert!(turn
+                            .result
+                            .sources
+                            .iter()
+                            .all(|s| !s.snippet.contains("UNREAD")));
+                    }
+                    if let Some(seen) = visible {
+                        assert!(
+                            prompt.contains(seen)
+                                && turn.result.sources.iter().any(|s| s.section_index == 1),
+                            "{scope} {threshold} {display:?} {prompt}"
+                        );
+                    } else {
+                        assert!(!prompt.contains("Earlier paragraph."));
+                        assert!(turn.result.sources.iter().all(|s| s.section_index < 1));
+                    }
+                    assert_eq!(
+                        prompt.contains("Replacement (word): notice"),
+                        original.is_some() && !follow_up
+                    );
+                    if original == Some("dance 她注意到") {
+                        assert!(!prompt.contains("通知"));
+                    }
+                    if original.is_some_and(|s| s.ends_with("我看见了。")) && !follow_up {
+                        assert!(prompt.contains("Replacement (sentence): I saw it."));
+                    }
+                    // Reload with the persisted position and assist switched off.
+                    request.previous_route = Some(turn.result.route);
+                    request.previous_source_hash = turn.result.source_hash;
+                    request.previous_section_index = turn.result.section_index;
+                    request.viewport_assist = None;
+                    request.viewport_text = original.or(display).map(str::to_owned);
+                    request.messages.extend([
+                        ChatMessage {
+                            role: "assistant".into(),
+                            content: "He declined.".into(),
+                        },
+                        ChatMessage {
+                            role: "user".into(),
+                            content: "Explain the dance again.".into(),
+                        },
+                    ]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn notice_examples_respect_the_live_discussion_and_each_other_books_position() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (book, position) in [
+                ("Here", "epubcfi(/6/8!/4/2:0)"),
+                ("Elsewhere", "epubcfi(/6/4!/4/2:0)"),
+                ("Broken", "bad"),
+            ] {
+                conn.execute(
+                    "INSERT INTO books (id,title,author,file_path,format,render_format,
+                         current_cfi,created_at,updated_at)
+                     VALUES (?1,?1,'','example.epub','epub','epub',?2,0,0)",
+                    params![book, position],
+                )
+                .unwrap();
+            }
+            for (book, index, section, text) in [
+                ("Here", 0, 1, "I notice a candle."),
+                (
+                    "Here",
+                    1,
+                    1,
+                    "The present paragraph. I notice a hidden door.",
+                ),
+                ("Here", 2, 1, "I notice the ending."),
+                ("Elsewhere", 0, 0, "I notice a lamp."),
+                ("Elsewhere", 1, 1, "I notice a secret."),
+                ("Broken", 0, 0, "I notice a mistake."),
+            ] {
+                conn.execute(
+                    "INSERT INTO book_chunks (id,book_id,chunk_index,section_index,text,snippet,
+                         token_estimate,created_at) VALUES (?1,?2,?3,?4,?5,?5,20,0)",
+                    params![format!("{book}-{index}"), book, index, section, text],
+                )
+                .unwrap();
+            }
+        }
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        for (guard, override_guard, viewport, focus) in [
+            (true, false, Some("The present paragraph."), true),
+            (true, false, None, true),
+            (true, false, None, false),
+            (false, false, None, true),
+            (true, true, None, true),
+        ] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO settings (key,value) VALUES ('ai_spoiler_guard',?1)",
+                    [guard.to_string()],
+                )
+                .unwrap();
+            let assembled = assemble_chat(
+                &db,
+                &env,
+                ChatEnvelope {
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: "Explain this.\n[Selected passage]\nnotice\n[/Selected passage]"
+                            .into(),
+                    }],
+                    book_id: Some("Here".into()),
+                    current_cfi: Some("epubcfi(/6/4!/4/2:0)".into()),
+                    viewport_text: viewport.map(str::to_owned),
+                    viewport_before: viewport.map(|_| "I notice a candle.".into()),
+                    focus_word: focus.then(|| "notice".into()),
+                    spoiler_override: Some(override_guard),
+                    ..ChatEnvelope::default()
+                },
+            )
+            .await
+            .unwrap();
+            let prompt = assembled
+                .api_messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<String>();
+            assert_eq!(
+                assembled.result.spoiler_guard.active,
+                guard && !override_guard
+            );
+            assert_eq!(prompt.contains("I notice a lamp."), focus);
+            assert_eq!(
+                prompt.contains("(from: Elsewhere) — Lantern automatic example"),
+                focus
+            );
+            assert!(
+                !prompt.contains("I notice a secret.") && !prompt.contains("I notice a mistake.")
+            );
+            assert!(!prompt.contains("already read") && !prompt.contains("user highlighted"));
+            if guard && !override_guard {
+                assert_eq!(prompt.contains("I notice a candle."), viewport.is_some());
+                assert!(
+                    !prompt.contains("I notice a hidden door.")
+                        && !prompt.contains("I notice the ending.")
+                );
+                assert!(assembled.result.quotes.iter().all(|q| q.section_index == 0
+                    || (q.book_id == "Here" && q.text == "I notice a candle.")));
+            }
+            if focus {
+                assert!(prompt
+                    .contains("Never say the reader supplied, read or marked these examples."));
+                assert!(prompt.contains("only when explicitly identified as such"));
+            } else {
+                assert!(assembled.result.quotes.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

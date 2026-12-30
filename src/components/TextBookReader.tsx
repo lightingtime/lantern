@@ -38,7 +38,7 @@ import {
   serializableRect,
   snapshotSelectionRange,
   viewportRectForRange,
-  weaveQuoteOfRange,
+  weaveContextOfRange,
   wordRangeAtPoint,
   type ReaderInteraction,
   type ReaderSelectionSnapshot,
@@ -114,10 +114,12 @@ import {
   WEAVE_CFI_IGNORE_ATTRIBUTE,
   WEAVE_DATA_ATTRIBUTE,
   WEAVE_DEFAULT_PERCENT,
+  DEFAULT_WEAVE_MODE,
   WEAVE_EN_ATTRIBUTE,
   WEAVE_HIDDEN_ATTRIBUTE,
   DEFAULT_WEAVE_STYLE,
   type WeaveStyle,
+  type WeaveMode,
   clampWeaveGlossShift,
   isMostlyHan,
   planWeaveInBlocks,
@@ -236,6 +238,8 @@ interface TextBookReaderProps {
   weaveEnabled?: boolean;
   /** Weave's ceiling, in percent of a section's words. */
   weavePercent?: number;
+  weavePercentExplicit?: boolean;
+  weaveMode?: WeaveMode;
   /** 「整句换成英文」 and 「新词中文提示」. */
   weaveStyle?: WeaveStyle;
   /** A tap on a swap's English; `data` is the wrapper's `data-weave` JSON and `tap` carries word / sentence context. */
@@ -293,6 +297,8 @@ export interface TextBookPageNavigation {
 export interface TextBookSearchSource {
   search: (opts: { query: string; matchCase?: boolean }) => AsyncGenerator<FoliateSearchYield>;
   clearSearch: () => void;
+  /** Only the active hit is drawn in a text book, so there is nothing else to put back. */
+  restoreSearch?: (locations: string[]) => void;
   setActiveSearch: (location: string | null) => void;
 }
 
@@ -1660,6 +1666,8 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
   onSentenceGlossTap,
   weaveEnabled = false,
   weavePercent = WEAVE_DEFAULT_PERCENT,
+  weavePercentExplicit = true,
+  weaveMode = DEFAULT_WEAVE_MODE,
   weaveStyle = DEFAULT_WEAVE_STYLE,
   onWeaveTap,
 }: TextBookReaderProps, ref) {
@@ -1954,7 +1962,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
           text: block.text,
           heading: block.kind === "heading",
         }));
-      const plan = planWeaveInBlocks(blocks, items, weavePercent, weaveStyle);
+      const plan = planWeaveInBlocks(blocks, items, weavePercent, weaveStyle, weaveMode, weavePercentExplicit);
       for (const entry of plan.placed) {
         const list = byBlock.get(entry.block) ?? [];
         list.push(entry);
@@ -1963,7 +1971,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       if (plan.anchors.length > 0) anchors.push({ section, anchors: plan.anchors });
     }
     return { byBlock, anchors };
-  }, [document, documentBlocks, weaveBySection, weaveEnabled, weavePercent, weaveStyle]);
+  }, [document, documentBlocks, weaveBySection, weaveEnabled, weaveMode, weavePercent, weavePercentExplicit, weaveStyle]);
   const hasWeave = weavePlan.byBlock.size > 0;
 
   // Remember the hints placed for the first time, so they stay where they
@@ -1997,6 +2005,10 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     setContainerWidth((current) => current === container.clientWidth ? current : container.clientWidth);
   }, [settings.fontSize, settings.margins, settings.pageColumns, settings.readingMode]);
 
+  // Scrolled mode reserves the scrollbar gutter (see the container's className). On Windows
+  // WebView2 the scrollbar takes layout width, and without the gutter a book whose height sits
+  // near the viewport kept flipping it on and off: width -> font size/columns -> height ->
+  // scrollbar -> width, about once a frame, each loop logging a ResizeObserver warning.
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -3134,7 +3146,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
         source: "text",
         format: "text",
         locale,
-        weaveQuote: weaveQuoteOfRange(range),
+        ...weaveContextOfRange(range),
       };
   }, [documentBlocksByStart]);
 
@@ -3774,7 +3786,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       data-reader-theme={settings.theme}
       className={`text-book-reader h-full overscroll-contain ${isPaginated
         ? "overflow-x-auto overflow-y-hidden [&::-webkit-scrollbar]:hidden"
-        : "overflow-y-auto overflow-x-hidden"}`}
+        : "overflow-y-auto overflow-x-hidden [scrollbar-gutter:stable]"}`}
       style={typography}
       onClickCapture={handleTextClickCapture}
       onClick={handleTextClick}

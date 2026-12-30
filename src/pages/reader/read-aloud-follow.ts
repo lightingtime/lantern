@@ -81,7 +81,7 @@ export function decideFollow(
  * window or dragging a panel re-lays the section out around the same anchor, and
  * that must not read as the reader walking away from the voice.
  */
-const AUTOMATIC_RELOCATIONS = new Set(["navigation", "selection", "anchor"]);
+const AUTOMATIC_RELOCATIONS = new Set(["navigation", "selection", "anchor", "follow"]);
 
 export function isReaderRelocation(reason: unknown): boolean {
   return typeof reason !== "string" || !AUTOMATIC_RELOCATIONS.has(reason);

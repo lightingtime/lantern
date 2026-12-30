@@ -937,6 +937,9 @@ fn perf_reindex_main_thread_writes() {
             crate::commands::vocab::add_vocab_word,
             crate::commands::notes::save_note,
             crate::commands::word_marks::set_word_mark_rule_enabled,
+            crate::commands::books::update_book_status,
+            crate::commands::collections::create_collection,
+            crate::commands::dictionary_glance::record_dictionary_glance,
         ])
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .unwrap();
@@ -967,9 +970,10 @@ fn perf_reindex_main_thread_writes() {
 
     let mut dispatch_ms = Vec::new();
     let mut e2e_ms = Vec::new();
+    let mut newly_async_ms = Vec::new();
     let mut seq = 0usize;
     while !done.load(Ordering::SeqCst) {
-        let (cmd, payload) = match seq % 5 {
+        let (cmd, payload) = match seq % 8 {
             0 => (
                 "set_setting",
                 serde_json::json!({
@@ -1005,6 +1009,29 @@ fn perf_reindex_main_thread_writes() {
                     "content": format!("probe note {seq}"),
                 }),
             ),
+            5 => (
+                "update_book_status",
+                serde_json::json!({
+                    "id": book_id,
+                    "status": if seq.is_multiple_of(2) { "reading" } else { "unread" },
+                }),
+            ),
+            6 => (
+                "create_collection",
+                serde_json::json!({ "name": format!("probe shelf {seq}") }),
+            ),
+            7 => (
+                "record_dictionary_glance",
+                serde_json::json!({
+                    "input": {
+                        "bookId": book_id,
+                        "word": format!("glance{}", seq % 32),
+                        "definition": "n. probe glance",
+                        "contextSentence": null,
+                        "cfi": null,
+                    },
+                }),
+            ),
             _ => (
                 "set_word_mark_rule_enabled",
                 serde_json::json!({
@@ -1034,7 +1061,14 @@ fn perf_reindex_main_thread_writes() {
                 let _ = tx.send(response);
             }),
         );
-        dispatch_ms.push(ms(started.elapsed()));
+        let blocked = ms(started.elapsed());
+        dispatch_ms.push(blocked);
+        if matches!(
+            cmd,
+            "update_book_status" | "create_collection" | "record_dictionary_glance"
+        ) {
+            newly_async_ms.push(blocked);
+        }
         let response = rx
             .recv_timeout(Duration::from_secs(30))
             .unwrap_or_else(|e| panic!("IPC command {cmd} timed out: {e}"));
@@ -1053,6 +1087,10 @@ fn perf_reindex_main_thread_writes() {
     stats(
         "force_reindex vs IPC writes / main-thread dispatch block",
         &mut dispatch_ms,
+    );
+    stats(
+        "force_reindex vs IPC writes / main-thread dispatch block (status, collection, glance)",
+        &mut newly_async_ms,
     );
     stats(
         "force_reindex vs IPC writes / end-to-end completion",

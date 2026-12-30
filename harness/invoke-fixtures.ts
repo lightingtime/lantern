@@ -11,6 +11,7 @@
  * sweep is not asserting persistence, it is asserting "clicking this does not
  * throw".
  */
+import { emit } from "@tauri-apps/api/event";
 import type { AiCredential, AiProfile } from "../src/components/settings/ai-profile";
 import { inferOfflineEffortHints } from "../src/components/settings/ai-reasoning";
 import {
@@ -63,6 +64,15 @@ import {
   promoVocabWords,
 } from "./promo/content";
 import { JANE_EYRE_DIFFICULTY, MOBY_DICK_DIFFICULTY, MOBY_DICK_SECTIONS } from "./promo/difficulty.generated";
+
+const ASK_BOOK = new URLSearchParams(window.location.search).get("askbook") ?? "";
+const ASK_BOOKS = [
+  ["The Wind in the Willows", "ready", 12, 12],
+  ["Pride and Prejudice", "preparing", 11, 30],
+  ["Emma", "waiting", 0, 55],
+  ["Dracula", "failed", 4, 27],
+  ["Plates of British Birds", "unreadable", 0, 0],
+].map(([title, state, chaptersDone, chaptersTotal]) => ({ bookId: title, title, state, chaptersDone, chaptersTotal }));
 
 type Args = Record<string, unknown>;
 type Fixture = unknown | ((args: Args) => unknown);
@@ -219,7 +229,7 @@ const MCP_STATE = { claude_code: false, codex: false, write_enabled: false };
 
 /**
  * 书库备份（`commands/library_backup.rs` 的 `LibraryBackupStatus`）。默认是已设置、
- * 平时的样子；`?backup=none|running|offline` 换成另外三种状态，方便截图。按钮会改
+ * 平时的样子；`?backup=none|running|offline|kept` 换成别的状态，方便截图。按钮会改
  * 这份状态，所以点下去界面有反应。
  */
 const LIBRARY_BACKUP_SCENE =
@@ -234,7 +244,7 @@ const LIBRARY_BACKUP_STATE = {
   last_at: LIBRARY_BACKUP_SCENE === "none" ? null : Date.now() - 3 * 60 * 60 * 1000,
   books_backed_up: LIBRARY_BACKUP_SCENE === "none" ? 0 : 128,
   books_unavailable: 0,
-  error: null as string | null,
+  error: (LIBRARY_BACKUP_SCENE === "kept" ? "LIBRARY_BACKUP_RECOVERY_POINT_KEPT" : null) as string | null,
 };
 
 /** Same split for chats: the shot shelf gets conversations about its own books. */
@@ -520,6 +530,8 @@ export const FIXTURES: Record<string, Fixture> = {
   update_book_status: null,
   update_book_metadata: null,
   update_book_cover: null,
+  original_book_title: () => null,
+  suggested_book_title: () => null,
   cover_image_preview: () => new ArrayBuffer(0),
   /**
    * The parsed text book. Offsets are computed from the block texts here rather
@@ -866,8 +878,12 @@ export const FIXTURES: Record<string, Fixture> = {
    * Dictionary / lookup
    * ---------------------------------------------------------------- */
   get_cached_lookup: null,
-  // A handful of lookups in the book being read, newest first like the real
-  // query, so the home page's 「上次读到」 has a chapter and its words.
+  // The home page's 「上次读到」 shows this chapter and the words looked up in it.
+  current_chapter: ({ bookId }: Args) => {
+    const lookups = LOOKUP_RECORDS.filter((r) => r.book_id === bookId);
+    const chapter = lookups.find((r) => r.chapter)?.chapter;
+    return chapter ? { chapter, lookups } : null;
+  },
   list_all_lookup_records: ({ bookId }: Args) => {
     const records = LOOKUP_RECORDS.filter((r) => bookId == null || r.book_id === bookId);
     return {
@@ -1075,7 +1091,13 @@ export const FIXTURES: Record<string, Fixture> = {
   // only works with an embedding model behind it — so the promo shelf has one.
   ai_vector_retrieval_status: isShooting()
     ? { available: true, reason: null, dimensions: 1536, model: "harness-embed-3" }
-    : { available: false, reason: "harness", dimensions: null, model: null },
+    : ASK_BOOK === "demo"
+      ? { available: true, reason: null, dimensions: 1536, model: "harness-embed-3" }
+      : { available: false, reason: ASK_BOOK === "unsupported" ? "requires_compatible_provider" : "harness", dimensions: null, model: null },
+  // `?askbook=demo`: 问整本书 on, with a book in each state (`failing`,
+  // `unsupported`: a service that cannot do it).
+  ai_ask_books: () => ASK_BOOK === "demo" ? ASK_BOOKS : [],
+  ai_prepare_opened_book: null,
   /**
    * `IndexDetails` as `IndexManagerModal.tsx` declares it. `sections` and
    * `chunks` must be arrays: the modal calls `.some()` on `sections` during
@@ -1255,6 +1277,13 @@ export const FIXTURES: Record<string, Fixture> = {
       .filter(([, first]) => (first as number) <= section)
       .map(([canonical, first]) => ({ canonical, firstSection: first }));
   },
+  person_card: (args: Args) => ({
+    title: String(args?.entity ?? ""), scope: args?.wholeBook ? "wholeBook" : "safe", intro: null, nothingRead: false, sources: [],
+  }),
+  book_people_relations: (args: Args) => ({
+    people: [], relations: [], picked: null, couldBe: [], scope: args?.wholeBook ? "wholeBook" : "safe", unread: false, collecting: true,
+  }),
+  collect_person_relations: null,
   delete_person_alias: null,
   clear_person_aliases: null,
   build_person_aliases: () => PERSON_ALIAS_GROUPS.map((group) => ({ ...group })),
@@ -1412,11 +1441,19 @@ export const FIXTURES: Record<string, Fixture> = {
   /* ---------------------------------------------------------------- *
    * Settings sections that would otherwise render empty or spin
    * ---------------------------------------------------------------- */
-  /** `?sync=1` shows the first reset step as it reads with iCloud sync on. */
-  reset_data_summary: () => ({
-    bookCount: LIBRARY.length,
-    syncEnabled: new URLSearchParams(location.search).get("sync") === "1",
-  }),
+  /** `?sync=1` shows the first reset step as it reads with iCloud sync on, `?sync=webdav` and `?sync=both` with a cloud drive. With `webdav`, `&unsent=2` leaves two books and other changes waiting (`2books`, `changes`, `unknown`). */
+  reset_data_summary: () => {
+    const params = new URLSearchParams(location.search);
+    const sync = params.get("sync");
+    const unsent = params.get("unsent") ?? "";
+    return {
+      bookCount: LIBRARY.length,
+      sync: sync === "1" ? "icloud" : sync === "webdav" || sync === "both" ? sync : null,
+      unsent: sync === "webdav"
+        ? { known: unsent !== "unknown", books: Number.parseInt(unsent, 10) || 0, changes: /^(\d+|changes)$/.test(unsent) }
+        : null,
+    };
+  },
   reset_all_data: null,
   /**
    * `?sync=ok|too_large|compaction_failed` turns sync on and shows the sync
@@ -1523,6 +1560,56 @@ export const FIXTURES: Record<string, Fixture> = {
       },
     };
   },
+  /**
+   * 网盘书库. The screens show with localStorage `lantern:library-drive-preview`
+   * = 1; `?drive=ok` is connected, `unreadable` fails to say, `?drive-error=AUTH` fails every attempt with
+   * that code, `?drive-error=wait` never answers.
+   */
+  library_drive_status: () => {
+    const drive = new URLSearchParams(location.search).get("drive");
+    if (drive === "unreadable") throw new Error("database is locked");
+    return drive === "ok"
+      ? { server_url: "http://192.168.1.20:5244/dav", username: "reader", plain_http_accepted: true }
+      : null;
+  },
+  library_drive_connect: () => {
+    const code = new URLSearchParams(location.search).get("drive-error");
+    if (code === "wait") return new Promise(() => {});
+    if (code) throw new Error(`LIBRARY_DRIVE_${code}`);
+    return null;
+  },
+  library_drive_disconnect: () => null,
+  /** `?drive-list=wait|empty|OFFLINE|…` for the states of a folder; `?drive-get=wait|adding|late|OFFLINE|…` for a download. */
+  library_drive_list: (a: Args) => {
+    const state = new URLSearchParams(location.search).get("drive-list");
+    if (state === "wait") return new Promise(() => {});
+    if (state === "empty") return [];
+    if (state) throw new Error(`LIBRARY_DRIVE_${state}`);
+    const folder = String(a.folder);
+    const item = (name: string, mb = 0, bookId: string | null = null) => ({
+      name, path: folder ? `${folder}/${name}` : name, is_dir: mb === 0, size: Math.round(mb * 1024 * 1024), modified: null, book_id: bookId,
+    });
+    if (folder === "") return [item("书"), item("课件"), item("Emma - Jane Austen.epub", 0.9)];
+    return [item("Dracula - Bram Stoker.epub", 1.1), item("Middlemarch - George Eliot.epub", 1.9), item("英文小说"),
+      item("Moby Dick - Herman Melville.epub", 1.6, LIBRARY[0].id), item("The Time Machine - H. G. Wells.pdf", 38)];
+  },
+  library_drive_download: (a: Args) => {
+    const state = new URLSearchParams(location.search).get("drive-get");
+    const total = 38 * 1024 * 1024;
+    const progress = (received: number) => setTimeout(() => {
+      void emit("library-drive-progress", { path: a.path, received, total });
+    }, 50);
+    if (state === "wait" || state === "adding") {
+      progress(state === "wait" ? total * 0.42 : total);
+      return new Promise(() => {});
+    }
+    if (state === "late") {
+      return new Promise((_, reject) => setTimeout(() => reject(new Error("LIBRARY_DRIVE_INTERRUPTED")), 1500));
+    }
+    if (state) throw new Error(`LIBRARY_DRIVE_${state}`);
+    return { imported: [LIBRARY[0]], failures: [], on_shelf: [], replace_candidates: [] };
+  },
+  library_drive_cancel: () => null,
   remote_sync_test: () => null,
   remote_sync_enable: () => null,
   remote_sync_disable: () => null,
@@ -1688,26 +1775,25 @@ export const FIXTURES: Record<string, Fixture> = {
   /**
    * Shape mirrors `AutoAnalysisConsoleData` in
    * `src/components/settings/auto-analysis.ts` (camelCase, per the Rust
-   * `#[serde(rename_all = "camelCase")]`). All four real job ids, a mix of on
-   * and off, and one `recommendAuto` row so the recommendation banner renders.
+   * `#[serde(rename_all = "camelCase")]`). The jobs the settings list shows.
    */
   auto_analysis_console: {
-    // Every registered job, in `JOBS` order (commands/auto_analysis.rs).
+    // Every listed job, in `JOBS` order (commands/auto_analysis.rs).
     jobs: [
       ["grounding_context", "book_imported", true, 412, 1_160_000],
       ["person_aliases", "book_imported", true, 2, 1_800],
       ["reading_review", "book_finished", harnessParam("review") !== "consent", 3, 18_400],
-      ["review_pile_curation", "daily", false, 0, 0],
       ["followup_difficulty", "batch", true, 11, 5_900],
       ["user_profile", "batch", true, 2, 7_300],
       ["pregloss", "chapter_opened", true, 64, 260_000],
       ["sentence_gloss", "chapter_opened", true, 64, 190_000],
       ["weave", "chapter_opened", true, 0, 0],
       ["book_summary", "discussion_started", true, 45, 130_000],
+      ["book_relations", "person_card_opened", true, 20, 104_000],
     ].map(([id, trigger, enabled, autoCalls, autoTokens]) => ({
-      id, trigger, enabled, everEnabled: enabled || id === "review_pile_curation", autoCalls, autoTokens,
-      manualRuns: id === "review_pile_curation" ? 6 : 0,
-      recommendAuto: id === "review_pile_curation",
+      id, trigger, enabled, everEnabled: enabled, autoCalls, autoTokens,
+      manualRuns: 0,
+      recommendAuto: false,
     })),
     autoTokens: 1_772_400,
     userTokens: 2_950_000,
@@ -1789,7 +1875,10 @@ export const FIXTURES: Record<string, Fixture> = {
   ],
   // `?shelfauto=demo` (with `&bgmodel=…`): the shelf's background-work lines —
   // the unread book getting ready, the text book waiting, the book being read
-  // stopped on its quota; `?shelfauto=done`: the unread book ready.
+  // stopped on its quota; `?shelfauto=done`: the unread book ready;
+  // `?shelfauto=retry`: broken off and waiting for its next try, and ready
+  // with a few parts skipped; `?shelfauto=chapters-<running|paused|done|
+  // retrying|failed|unread>`: only some chapters, with the whole book at rest beside it.
   list_shelf_auto_status: (a: Args) => {
     const mode = new URLSearchParams(window.location.search).get("shelfauto");
     if (!mode) return [];
@@ -1799,8 +1888,65 @@ export const FIXTURES: Record<string, Fixture> = {
         state: states[index],
         ...extra[index],
       }));
-    const rows = mode === "done"
+    const some = mode.startsWith("chapters-") ? mode.slice(9) : null;
+    const ready = some === "done" ? 149 : 137;
+    const rows = some
+      ? [
+        {
+          bookId: "book-epub-reading",
+          state: some === "paused" ? "queued" : some === "unread" ? "failed" : some,
+          paused: some === "paused",
+          items: [],
+          chapters: {
+            pages: false,
+            count: some === "unread" ? 0 : 364,
+            ready: ready - 129,
+            readyRanges: some === "unread" ? [] : [[130, ready]],
+            askedRanges: some === "unread" ? [] : [[130, 149]],
+            total: 20,
+            done: ready - 129,
+            current: some === "running" ? 138 : undefined,
+            next: 150,
+            error: some === "unread" ? "AI_INDEX_NOT_READY" : some === "retrying" || some === "failed" ? "AI error: AI_ROUTE_FAILED" : undefined,
+          },
+        },
+        {
+          bookId: "book-text-reading",
+          state: "queued",
+          wholeBook: true,
+          paused: true,
+          items: items(["done", "queued", "queued", "queued", "queued"]),
+        },
+      ]
+      : mode === "done"
       ? [{ bookId: "book-pdf-unread", state: "done", items: items(["done", "done", "done", "done", "done"]) }]
+      : mode === "retry"
+      ? [
+        {
+          bookId: "book-pdf-unread",
+          state: "retrying",
+          items: items(["done", "retrying", "done", "done", "done"], {
+            1: {
+              done: 640,
+              total: 9361,
+              error: `AI error: AI_ROUTE_FAILED ${JSON.stringify({
+                kind: "interrupted",
+                services: [{ profileId: "p1", label: "Claude", provider: "anthropic", model: "claude-haiku-5-5", kind: "interrupted" }],
+              })}`,
+            },
+            3: { done: 30, total: 30 },
+          }),
+        },
+        {
+          bookId: "book-text-reading",
+          state: "done",
+          wholeBook: true,
+          items: items(["done", "skipped", "done", "done", "done"], {
+            1: { done: 9349, total: 9361, error: "AI_EMPTY_RESPONSE" },
+            3: { done: 30, total: 30 },
+          }),
+        },
+      ]
       : [
         {
           bookId: "book-pdf-unread",
@@ -1823,6 +1969,15 @@ export const FIXTURES: Record<string, Fixture> = {
     const ids = a.bookIds as string[] | null | undefined;
     return ids ? rows.filter((row) => ids.includes(row.bookId)) : rows;
   },
+  // `?chapters=none`: not indexed yet; `short`: near the end of the book.
+  get_book_chapter_choice: () => {
+    const params = new URLSearchParams(window.location.search);
+    const mode = params.get("chapters");
+    if (mode === "none") return { pages: false, count: 0, next: null };
+    if (mode === "short") return { pages: true, count: 364, next: 352 };
+    return { pages: false, count: 364, next: params.get("shelfauto") ? 150 : 130 };
+  },
+  prepare_book_chapters: true,
   retry_shelf_auto_status: null,
   mark_shelf_auto_status_seen: null,
   list_shelf_coverage: isShooting() ? promoShelfCoverage() : BOOKS.map((book, index) => ({
@@ -1970,6 +2125,11 @@ let AI_STORE: AiStore | null = null;
 /** The AI models and keys as the harness's settings pages have left them, built on first use from the URL. */
 function aiStore(): AiStore {
   if (AI_STORE) return AI_STORE;
+  if (ASK_BOOK === "unsupported") {
+    const profile = demoProfile("demo-claude", 0, { label: "Claude", provider: "anthropic", base_url: "https://api.anthropic.com", model: "claude-sonnet-5" });
+    AI_STORE = { profiles: [profile], credentials: { [profile.id]: demoCredentials(profile.id) }, next: 0 };
+    return AI_STORE;
+  }
   if (demoModels()) {
     const profiles = DEMO_PROFILES.map((profile) => ({ ...profile }));
     AI_STORE = { profiles, credentials: Object.fromEntries(profiles.map((profile) => [profile.id, demoCredentials(profile.id)])), next: 0 };
@@ -2140,7 +2300,7 @@ export const DELIBERATE_REJECTIONS: Record<string, string> = {
   // 主角，而 `LearningCardController` 拿到返回值就直接渲染，走的和线上是同
   // 一条路径 —— 不需要一个假的流式后端，也就不算走后门。
   ...(isShooting() ? {} : { ai_learning_card: "harness: no AI backend" }),
-  ai_xray: "harness: no AI backend",
+  ai_person_intro: "harness: no AI backend",
   ai_vocab_gloss: "harness: no AI backend",
   ai_custom_action: "harness: no AI backend",
   ai_generate_title: "harness: no AI backend",

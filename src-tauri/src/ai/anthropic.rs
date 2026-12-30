@@ -197,6 +197,9 @@ fn request_body(
     body
 }
 
+/// The output limit every Claude model accepts.
+const SMALLEST_OUTPUT_LIMIT: u64 = 4_096;
+
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_chat<R: Runtime>(
     app: &AppHandle<R>,
@@ -261,6 +264,17 @@ pub async fn stream_chat<R: Runtime>(
             }
             continue;
         }
+        // Older models answer in at most 4,096 tokens and refuse a request that
+        // asks for more room; a shorter answer beats none. Not with a thinking
+        // budget, which has to stay below the limit.
+        if body["max_tokens"].as_u64() > Some(SMALLEST_OUTPUT_LIMIT)
+            && body.get("thinking").is_none()
+            && crate::ai::body_rejects_field(status, &error_body, "max_tokens")
+        {
+            log::warn!("ai: {model} refused the output limit, sending {SMALLEST_OUTPUT_LIMIT}");
+            body["max_tokens"] = serde_json::json!(SMALLEST_OUTPUT_LIMIT);
+            continue;
+        }
         return Err(crate::ai::http_status_error_from_body(
             "Anthropic",
             status,
@@ -277,7 +291,7 @@ pub async fn stream_chat<R: Runtime>(
         .await
         .map_err(|_| AppError::Ai("AI_STREAM_IDLE_TIMEOUT".to_string()))?
     {
-        let chunk = chunk.map_err(|e| AppError::Ai(format!("AI_STREAM_INTERRUPTED: {e}")))?;
+        let chunk = chunk.map_err(crate::ai::stream_interrupted)?;
         for data in decoder.push(&chunk)? {
             if process_data(app, event_name, &data, &emitted, &usage, &mut state)? {
                 return Ok(());
@@ -306,11 +320,10 @@ struct ChatStreamState {
 /// stream that never produced text is not an answer at all. Without this an
 /// Anthropic reply truncated at `max_tokens` was reported as success.
 fn validate_completion(state: &ChatStreamState) -> AppResult<()> {
-    if matches!(
-        state.stop_reason.as_deref(),
-        Some("max_tokens") | Some("refusal")
-    ) {
-        return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string()));
+    match state.stop_reason.as_deref() {
+        Some("max_tokens") => return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string())),
+        Some("refusal") => return Err(crate::ai::content_refused()),
+        _ => {}
     }
     if state.saw_text {
         return Ok(());
@@ -972,8 +985,14 @@ mod tests {
         let body = none("claude-sonnet-5-5");
         assert_eq!(body["thinking"]["type"], "between_tools");
         assert!(body.get("output_config").is_none());
-        // Opus 5.5 and Fable cannot stop thinking: lowest effort instead.
-        for model in ["claude-opus-5-5", "claude-fable-5-2"] {
+        // Opus 5.5, Sonnet 5.6 and Fable cannot stop thinking (Sonnet 5.6
+        // refuses `between_tools` too): lowest effort instead.
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "us.anthropic.claude-sonnet-5-6",
+            "claude-fable-5-2",
+        ] {
             let body = none(model);
             assert!(body.get("thinking").is_none(), "{model}");
             assert_eq!(body["output_config"]["effort"], "low", "{model}");
@@ -1077,6 +1096,40 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0]["temperature"], 0.3);
         assert!(bodies[1].get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_model_with_a_smaller_output_limit_is_asked_again_within_it() {
+        let refusal = r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 8000 > 4096, which is the maximum allowed number of output tokens for claude-3-haiku-20240307"}}"#;
+        let (base_url, bodies) = body_capturing_server(vec![
+            ("400 Bad Request", refusal.to_string()),
+            ("200 OK", sse_text_answer("OK")),
+        ])
+        .await;
+        let app = tauri::test::mock_app();
+        let result = stream_chat(
+            app.handle(),
+            &base_url,
+            "test-key",
+            "claude-3-haiku-20240307",
+            0.3,
+            &[ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            false,
+            "test-event",
+            Some(8_000),
+            None,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[1]["max_tokens"], 4_096);
     }
 
     #[tokio::test]

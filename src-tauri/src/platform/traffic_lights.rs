@@ -8,6 +8,22 @@ use crate::commands::traffic_lights::LightsProbe;
 /// work hops to the main thread, where AppKit wants it.
 #[cfg(target_os = "macos")]
 pub fn place(window: &tauri::WebviewWindow, x: f64, y: f64) {
+    with_window(window, move |ns_window| mac::place(ns_window, x, y));
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_hidden(window: &tauri::WebviewWindow, hidden: bool) {
+    with_window(window, move |ns_window| mac::set_hidden(ns_window, hidden));
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_hidden(_window: &tauri::WebviewWindow, _hidden: bool) {}
+
+#[cfg(target_os = "macos")]
+fn with_window(
+    window: &tauri::WebviewWindow,
+    work: impl FnOnce(&objc2_app_kit::NSWindow) + Send + 'static,
+) {
     let target = window.clone();
     let result = window.run_on_main_thread(move || {
         let Ok(raw) = target.ns_window() else { return };
@@ -17,7 +33,7 @@ pub fn place(window: &tauri::WebviewWindow, x: f64, y: f64) {
         // SAFETY: `ns_window()` hands back the live NSWindow behind this
         // Tauri window, and we are on the main thread.
         let ns_window: &objc2_app_kit::NSWindow = unsafe { &*raw.cast() };
-        mac::place(ns_window, x, y);
+        work(ns_window);
     });
     if let Err(error) = result {
         log::warn!("traffic lights: could not reach the main thread: {error}");
@@ -136,6 +152,20 @@ mod mac {
 
     fn key(window: &NSWindow) -> usize {
         window as *const NSWindow as usize
+    }
+
+    pub fn set_hidden(window: &NSWindow, hidden: bool) {
+        for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+            if let Some(button) = window.standardWindowButton(kind) {
+                button.setHidden(hidden);
+            }
+        }
+        // AppKit can reset the last button's origin as it becomes visible.
+        if !hidden {
+            if let Some(placement) = PLACEMENTS.with(|map| map.borrow().get(&key(window)).cloned()) {
+                apply(window, &placement);
+            }
+        }
     }
 
     pub fn place(window: &NSWindow, x: f64, y: f64) {

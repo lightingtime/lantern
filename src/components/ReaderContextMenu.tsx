@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   BookmarkPlus,
@@ -29,7 +29,9 @@ import {
   type DictionaryFailure,
 } from "./dictionary-failure";
 import { useAnchoredPlacement } from "./use-anchored-placement";
-import { pushKeyLayer } from "./layer-stack";
+import { useKeyLayer } from "./use-key-layer";
+import { presencePortal } from "./presence";
+import { SheetHostContext } from "./ui/sheet-recede";
 import { isNodeInside, useOutsideDismiss } from "./outside-dismiss";
 import {
   clickSpendsGlance,
@@ -51,6 +53,7 @@ import {
   type ReaderMenuAction,
 } from "./reader-bindings";
 import { useSettings } from "../hooks/useSettings";
+import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { useIsNarrow } from "../hooks/useIsNarrow";
 
 export type { ReaderMenuAction };
@@ -180,6 +183,16 @@ export default function ReaderContextMenu({
   const [dictionaryFailure, setDictionaryFailure] = useState<DictionaryFailure | null>(null);
   const [offlineQueued, setOfflineQueued] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const moreRowsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!moreOpen) return;
+    // The card is placed again, and may be cut short, in the frame the rows
+    // appear in; bring them into view in the one after.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => moreRowsRef.current?.scrollIntoView({ block: "nearest" }));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [moreOpen]);
   // A new word starts folded, whatever the last one was left at.
   const [moreFor, setMoreFor] = useState(text);
   if (moreFor !== text) {
@@ -309,6 +322,7 @@ export default function ReaderContextMenu({
     return () => menu.removeEventListener("click", noteAction, true);
   }, [dictionaryQuery]);
 
+  const sheetHost = useContext(SheetHostContext);
   const customActionIds = customActions.map((action) => action.id);
   const customActionKey = customActionIds.join(",");
   const actions = useMemo(
@@ -327,7 +341,7 @@ export default function ReaderContextMenu({
     onDismiss: onClose,
   });
 
-  useEffect(() => pushKeyLayer({ onEscape: onClose }), [onClose]);
+  useKeyLayer(true, { onEscape: onClose });
 
   useEffect(() => {
     // Moving focus on mount hides WebKit's native reader selection.
@@ -375,7 +389,14 @@ export default function ReaderContextMenu({
   // when there is not — and never under the window's own chrome: the iPhone
   // status bar and home indicator, the macOS traffic lights. The rule is the
   // shared one every text-anchored card uses (`anchored-placement.ts`).
-  useAnchoredPlacement(menuRef, anchorRect, { side: "right", growFromAnchor: true });
+  // A fingertip's selection has a handle at each end, outside the text's box.
+  const coarsePointer = useCoarsePointer();
+  useAnchoredPlacement(menuRef, anchorRect, {
+    side: "right",
+    gap: coarsePointer ? 20 : undefined,
+    growFromAnchor: true,
+    keepClear: true,
+  });
 
   const primaryIsLookup = kind !== "passage";
   const definitions: Record<string, { label: string; icon: typeof AiMark; run: () => void }> = {
@@ -556,14 +577,19 @@ export default function ReaderContextMenu({
   // `touch:`: 300px already fits a 390px phone, and only the smallest viewports
   // have to give any of it back. The positioner measures `offsetWidth`, so a
   // menu the cap has shrunk is still placed against its real box.
-  return (
+  const menu = (
     <div
       ref={menuRef}
       role="menu"
       aria-label={text}
-      className={`motion-pop surface-menu fixed z-(--layer-popover) max-h-[calc(100dvh-var(--spacing-safe-top)-var(--spacing-safe-bottom)-16px)] max-w-[calc(100vw-16px)] overflow-y-auto ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
+      className={`motion-pop surface-menu fixed flex flex-col z-(--layer-popover) max-h-[calc(100dvh-var(--spacing-safe-top)-var(--spacing-safe-bottom)-16px)] max-w-[calc(100vw-16px)] overflow-y-auto ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
       style={{ left: anchorRect.right, top: anchorRect.bottom + 8 }}
     >
+      {/* Cut short on a small phone, the card scrolls what the word means and
+          keeps its buttons in reach; with a longer list it scrolls as one
+          (`.menu-body` in index.css). */}
+      <div className="menu-body min-h-0" data-pinned={layout && !moreOpen ? "" : undefined}>
+      <div>
       {showDictionary ? (
         <DictionaryCard
           word={text}
@@ -648,6 +674,8 @@ export default function ReaderContextMenu({
           </div>
         )
       ) : null}
+      </div>
+      <div>
       {layout ? (
         <>
           {layout.lead ? renderRow(layout.lead, { isDefault: true }) : null}
@@ -692,7 +720,7 @@ export default function ReaderContextMenu({
             </div>
           ) : null}
           {moreOpen ? (
-            <div className="mt-1 border-t border-border-light pt-1">
+            <div ref={moreRowsRef} className="mt-1 border-t border-border-light pt-1">
               {noteRow}
               {xrayRow}
               {layout.more.map((action) => renderRow(action))}
@@ -707,6 +735,12 @@ export default function ReaderContextMenu({
           {actions.map((action) => renderRow(action, { withBookWordMark: true }))}
         </>
       )}
+      </div>
+      </div>
     </div>
   );
+  // Text in a popover or a sheet opens this menu too, and both are on its own
+  // layer: whichever comes later in the document is on top. The box the sheets
+  // go into is last, so the menu joins them there.
+  return sheetHost ? presencePortal(menu, sheetHost) : menu;
 }

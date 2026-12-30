@@ -14,8 +14,10 @@ import { markWindowChrome } from "./services/window-chrome";
 import { installFocusZoomGuard } from "./services/focus-zoom-guard";
 import { installKeyboardViewport } from "./services/keyboard-viewport";
 import { installHaptics } from "./services/haptics";
+import { handleWindowShortcut } from "./services/window-shortcuts";
 import { installFocusSource } from "./services/focus-source";
 import { installBridgedSpeech } from "./components/speech/android-speech";
+import { installSyncTicks } from "./services/sync-ticks";
 
 // Install global fault sinks before anything else runs. On macOS 12 / Safari
 // 15.1 a missing runtime API can throw at module top-level or inside the PDF
@@ -39,10 +41,12 @@ installHaptics();
 // text-to-speech before anything asks for voices. A no-op wherever the WebView
 // has its own.
 installBridgedSpeech();
+installSyncTicks();
 
 // Focus rings follow the keyboard only: a dialog that moves focus into itself
 // on open shows no ring until Tab or an arrow key asks for one.
 installFocusSource();
+window.addEventListener("keydown", handleWindowShortcut, true);
 
 // Polyfill Map.getOrInsertComputed for PDF.js v5.5+ (Stage 3 proposal, not yet in WebKit)
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

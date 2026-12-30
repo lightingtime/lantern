@@ -1,5 +1,5 @@
 import { useLayoutEffect, type RefObject } from "react";
-import { placeAnchored, type Align, type RectLike, type Side } from "./anchored-placement";
+import { MIN_CLEAR_HEIGHT, placeAnchored, type Align, type RectLike, type Side } from "./anchored-placement";
 import { anchorTransformOrigin } from "./motion";
 import { readFloatingBounds } from "./viewport-bounds";
 
@@ -11,6 +11,12 @@ export interface AnchoredPlacementOptions {
   within?: RectLike | null;
   /** Point the entry animation's transform origin at the anchor. */
   growFromAnchor?: boolean;
+  /**
+   * Shrink the card rather than cover the anchor. It has to scroll inside,
+   * and carries `data-cut` while it is shorter than what it holds: "tall", or
+   * "low" when it is lower than `MIN_CLEAR_HEIGHT`.
+   */
+  keepClear?: boolean;
 }
 
 /**
@@ -30,7 +36,7 @@ export interface AnchoredPlacementOptions {
 export function useAnchoredPlacement(
   ref: RefObject<HTMLElement | null>,
   anchor: RectLike,
-  { side = "below", align = "start", gap, within, growFromAnchor = false }: AnchoredPlacementOptions = {},
+  { side = "below", align = "start", gap, within, growFromAnchor = false, keepClear = false }: AnchoredPlacementOptions = {},
 ): void {
   const { left: aLeft, top: aTop, right: aRight, bottom: aBottom } = anchor;
   const wLeft = within?.left;
@@ -46,14 +52,34 @@ export function useAnchoredPlacement(
       ? null
       : { left: wLeft, top: wTop, right: wRight, bottom: wBottom };
     const place = () => {
-      const { left, top } = placeAnchored({
+      // Measured at its full size, or a card once cut could never grow back.
+      if (keepClear) {
+        element.style.maxHeight = "";
+        element.style.maxWidth = "";
+        element.removeAttribute("data-cut");
+      }
+      const bounds = readFloatingBounds(withinBox);
+      const measureAndPlace = () => placeAnchored({
         anchor: anchorBox,
         size: { width: element.offsetWidth, height: element.offsetHeight },
-        bounds: readFloatingBounds(withinBox),
+        bounds,
         side,
         align,
         gap,
+        keepClear,
       });
+      let placed = measureAndPlace();
+      if (placed.maxWidth !== undefined) {
+        // Narrower, its text wraps into more lines: place the box it becomes.
+        element.style.maxWidth = `${placed.maxWidth}px`;
+        placed = measureAndPlace();
+      }
+      const height = element.offsetHeight;
+      const { left, top, maxHeight } = placed;
+      if (maxHeight !== undefined) element.style.maxHeight = `${maxHeight}px`;
+      if (keepClear && (maxHeight !== undefined || height + 1 > bounds.bottom - bounds.top)) {
+        element.setAttribute("data-cut", element.offsetHeight < MIN_CLEAR_HEIGHT ? "low" : "tall");
+      }
       element.style.left = `${left}px`;
       element.style.top = `${top}px`;
       if (growFromAnchor) {
@@ -72,5 +98,5 @@ export function useAnchoredPlacement(
       observer.disconnect();
       window.removeEventListener("resize", place);
     };
-  }, [ref, aLeft, aTop, aRight, aBottom, wLeft, wTop, wRight, wBottom, side, align, gap, growFromAnchor]);
+  }, [ref, aLeft, aTop, aRight, aBottom, wLeft, wTop, wRight, wBottom, side, align, gap, growFromAnchor, keepClear]);
 }

@@ -99,6 +99,16 @@ pub struct TransferState {
     /// deletion from a file missing here.
     #[serde(default)]
     pub pending_deletes: BTreeSet<String>,
+    /// The last look at the drive was cut short or left something undone
+    /// that `synced` may still call in step. Cleared only by a pass that
+    /// listed everything and left nothing. Only for asking what is on the
+    /// drive (`waiting.rs`); a pass does not read it.
+    #[serde(default)]
+    pub in_doubt: bool,
+    /// Shared files in `synced` that the last listing did not find on the
+    /// drive; they stay here and are not sent again. Also for `waiting.rs`.
+    #[serde(default)]
+    pub missing_on_drive: BTreeSet<String>,
 }
 
 pub struct StateFile {
@@ -128,6 +138,22 @@ impl StateFile {
             }
         }
         StateFile { path: path.to_path_buf(), state }
+    }
+
+    /// The record at `path` as it stands, for asking what is in step without
+    /// a transfer: empty when there is none yet, an error when it is there
+    /// but does not answer that ([`Self::load`] starts over instead).
+    pub fn read(path: &Path, account: &str) -> std::io::Result<TransferState> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TransferState::default()),
+            Err(e) => return Err(e),
+        };
+        let state: TransferState = serde_json::from_slice(&bytes)?;
+        if state.version != STATE_VERSION || state.account != account {
+            return Err(std::io::Error::other("the transfer record is for another version or account"));
+        }
+        Ok(state)
     }
 
     pub fn save(&self) -> std::io::Result<()> {

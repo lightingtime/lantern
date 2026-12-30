@@ -484,7 +484,7 @@ fn delete_language_assessment_in(db: &Db, id: &str) -> AppResult<()> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_language_assessment(
     exam_type: String,
     overall_score: f64,
@@ -508,7 +508,7 @@ pub fn summarize_language_assessments(
     Ok(summarize_assessments(&assessments))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_language_assessment(id: String, db: State<'_, Db>) -> AppResult<()> {
     delete_language_assessment_in(&db, &id)
 }

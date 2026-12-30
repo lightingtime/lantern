@@ -8,7 +8,10 @@ import { useSettings } from "./useSettings";
 import { bookSummaryAutoEnabled } from "../components/settings/book-summary-auto";
 import { effectiveSpoilerGuardEnabled, previousAssistantBeforeLatestUser } from "./aiChatRouting";
 import type { IndexProgress } from "../components/index-state";
-import { quotedContextBlock, type QuotedContext } from "../services/aiHandoff";
+import { quotedContextBlock, type ChatViewport, type QuotedContext } from "../services/aiHandoff";
+import { parseVisitedPlaces, readingTrailBlock, type VisitedPlace } from "../services/reading-trail";
+import { readBookAiState } from "../services/book-ai-state";
+import { parseAiSurface } from "../components/reader-interaction";
 
 /** How long an answer keeps its claim on a switch line after it ends. */
 const SWITCH_LINE_GRACE_MS = 30_000;
@@ -32,6 +35,8 @@ export interface ChatMessage {
    *  everywhere. Each keeps its own kind: a quoted reply must never reach the
    *  provider labelled as book text. */
   contexts?: QuotedContext[];
+  /** The places the reader had jumped between, sent with this question. */
+  trail?: VisitedPlace[];
   contextAnalysis?: string;
   reasoning?: string;
   sources?: CitedSource[];
@@ -306,11 +311,14 @@ interface SummaryProgressEvent {
   done: number;
   total: number;
   phase: "sections" | "book" | "done" | "error";
+  refused?: boolean;
 }
 
 export interface BookAiState {
   indexStatus: "ready" | "building" | "failed" | "unsupported" | "missing";
   hasSummaries: boolean;
+  /** The chapter being read, once it or the next has no summary yet. */
+  summariesDue?: number | null;
   summariesStale: boolean;
 }
 
@@ -325,6 +333,7 @@ interface ChatMessageMetadata {
   previousSentence?: string;
   nextSentence?: string;
   contexts?: QuotedContext[];
+  trail?: VisitedPlace[];
   analysis?: string;
   reasoning?: string;
   sources?: CitedSource[];
@@ -535,6 +544,20 @@ function parseQuotedSources(value: unknown): QuotedSource[] | undefined {
   return quotes.length > 0 ? quotes : undefined;
 }
 
+function parseWeaveReplacements(value: unknown): QuotedContext["weaveReplacements"] {
+  if (!Array.isArray(value)) return undefined;
+  const replacements = value.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const { english, original, selected, kind } = item as Record<string, unknown>;
+    if (typeof english !== "string" || !english.trim()
+      || typeof original !== "string" || !original.trim()
+      || typeof selected !== "string" || !selected.trim() || !english.includes(selected)
+      || (kind !== "word" && kind !== "sentence")) return [];
+    return [{ english, original, selected, kind } as const];
+  });
+  return replacements.length ? replacements : undefined;
+}
+
 function parseQuotedContexts(value: unknown): QuotedContext[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const quotes = value.flatMap((item) => {
@@ -544,10 +567,14 @@ function parseQuotedContexts(value: unknown): QuotedContext[] | undefined {
     return [{
       text: quote.text,
       kind: quote.kind === "reply" ? "reply" as const : undefined,
+      surface: parseAiSurface(quote.surface),
+      about: typeof quote.about === "string" ? quote.about : undefined,
+      footnote: typeof quote.footnote === "string" ? quote.footnote : undefined,
       cfi: typeof quote.cfi === "string" ? quote.cfi : undefined,
       sentence: typeof quote.sentence === "string" && quote.sentence.trim() ? quote.sentence : undefined,
       previousSentence: typeof quote.previousSentence === "string" && quote.previousSentence.trim() ? quote.previousSentence : undefined,
       nextSentence: typeof quote.nextSentence === "string" && quote.nextSentence.trim() ? quote.nextSentence : undefined,
+      weaveReplacements: parseWeaveReplacements(quote.weaveReplacements),
       weaveQuote: typeof quote.weaveQuote === "string" && quote.weaveQuote.trim() ? quote.weaveQuote : undefined,
     }];
   });
@@ -567,6 +594,7 @@ function parseMessageMetadata(metadata: string | null): ChatMessageMetadata {
       previousSentence: typeof value.previousSentence === "string" && value.previousSentence.trim() ? value.previousSentence : undefined,
       nextSentence: typeof value.nextSentence === "string" && value.nextSentence.trim() ? value.nextSentence : undefined,
       contexts: parseQuotedContexts(value.contexts),
+      trail: parseVisitedPlaces(value.trail),
       analysis: typeof value.analysis === "string" ? value.analysis : undefined,
       reasoning: typeof value.reasoning === "string" ? value.reasoning : undefined,
       sources: parseCitedSources(value.sources),
@@ -599,6 +627,7 @@ export function serializeMessageMetadata(metadata: ChatMessageMetadata): string 
   // A lone quote is fully described by context/contextKind/cfi/sentence
   // already — unless it carries the Chinese behind a swapped passage.
   if (needsQuoteList(metadata.contexts)) compact.contexts = metadata.contexts;
+  if (metadata.trail?.length) compact.trail = metadata.trail;
   if (metadata.analysis) compact.analysis = metadata.analysis;
   if (metadata.reasoning) compact.reasoning = metadata.reasoning;
   if (metadata.sources?.length) compact.sources = metadata.sources;
@@ -675,6 +704,7 @@ function messageFromRecord(record: ChatMsgRecord, bookId: string | undefined): C
     contextPreviousSentence: metadata.previousSentence,
     contextNextSentence: metadata.nextSentence,
     contexts: metadata.contexts,
+    trail: metadata.trail,
     contextAnalysis: metadata.analysis,
     reasoning: metadata.reasoning,
     sources: metadata.sources,
@@ -701,7 +731,7 @@ export { quotedContextBlock };
  *  context/sentence fields: more than one, or one with fields those lack. */
 function needsQuoteList(contexts: QuotedContext[] | undefined): boolean {
   if (!contexts?.length) return false;
-  return contexts.length > 1 || contexts.some((quote) => Boolean(quote.weaveQuote?.trim()));
+  return contexts.length > 1 || contexts.some((quote) => Boolean(quote.surface || quote.footnote !== undefined || quote.weaveQuote?.trim() || quote.weaveReplacements?.length));
 }
 
 function messageQuotes(message: ChatMessage): QuotedContext[] {
@@ -730,6 +760,7 @@ function messageContentForApi(message: ChatMessage): string {
       `[Existing learning-card analysis]\n${message.contextAnalysis}\n[/Existing learning-card analysis]`,
     );
   }
+  if (message.trail?.length) context.push(readingTrailBlock(message.trail, message.bookId));
   return context.length > 0
     // Keep the actual question first so a bounded history window never drops
     // the instruction just because an attached quote is long.
@@ -960,8 +991,14 @@ interface BookContext {
   /** Live reader position (CFI / textloc) sent per request for spoiler cutoff. */
   currentCfi?: string;
   /** Text currently visible in the reader, captured at send time. */
-  getViewportText?: () => string | undefined;
+  getViewportText?: () => ChatViewport | undefined;
 }
+
+/**
+ * Book and chapter the overview was asked to follow the reader to this session,
+ * or `<book>:refused` where the model would write nothing at all.
+ */
+const summariesAsked = new Set<string>();
 
 export function useAiChat(bookId?: string, bookContext?: BookContext) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -1095,7 +1132,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       return null;
     }
     try {
-      const next = await invoke<BookAiState>("get_book_ai_state", { bookId });
+      const next = await readBookAiState<BookAiState>(bookId);
       if (bookIdRef.current === bookId) setBookAiState(next);
       return next;
     } catch {
@@ -1111,7 +1148,17 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       if (automatic) overviewWantedAfterIndexRef.current = true;
       return;
     }
-    if (state.hasSummaries && !state.summariesStale) return;
+    let asked = `${bookId}:refused`;
+    if (state.hasSummaries && !state.summariesStale) {
+      // The overview follows the reader. Asked once for each chapter, so that
+      // one the model refuses is not asked for again with every message.
+      const due = automatic ? state.summariesDue ?? null : null;
+      asked = `${bookId}:${due}`;
+      if (due === null || summariesAsked.has(asked)) return;
+      summariesAsked.add(asked);
+    } else if (automatic && summariesAsked.has(asked)) {
+      return;
+    }
     overviewWantedAfterIndexRef.current = false;
     const requestId = `summary-${createUuid()}`;
     summaryRequestIdRef.current = requestId;
@@ -1120,8 +1167,11 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       await invoke("ai_prepare_book", { bookId, requestId, automatic });
     } catch (error) {
       summaryRequestIdRef.current = null;
-      // Switched off since the snapshot was taken: nothing ran, nothing failed.
-      if (String(error).includes("BOOK_SUMMARY_AUTO_DISABLED")) setSummaryProgress(null);
+      // Switched off since the snapshot was taken, or another run is at this
+      // book: nothing ran, nothing failed.
+      const underWay = String(error).includes("BOOK_SUMMARY_UNDER_WAY");
+      if (underWay) summariesAsked.delete(asked);
+      if (underWay || String(error).includes("BOOK_SUMMARY_AUTO_DISABLED")) setSummaryProgress(null);
       else setSummaryProgress({ done: 0, total: 0, phase: "error" });
     }
   }, [bookId, refreshBookAiState]);
@@ -1161,6 +1211,8 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
     track(listen<SummaryProgressEvent>(`ai-summary-progress-${bookId}`, (event) => {
       if (disposed) return;
       setSummaryProgress(event.payload);
+      // Every chapter in reach was refused: the same answer waits next time.
+      if (event.payload.refused) summariesAsked.add(`${bookId}:refused`);
       if (event.payload.phase === "done" || event.payload.phase === "error") {
         summaryRequestIdRef.current = null;
         void refreshBookAiState();
@@ -1492,6 +1544,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
         contextNextSentence?: string;
         /** Every quote attached to this turn, first one first. */
         contexts?: QuotedContext[];
+        trail?: VisitedPlace[];
         /**
          * The user asked again after a failure. Lets the router look past a
          * cooldown it recorded itself, so the model they put first gets
@@ -1623,6 +1676,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
         contextPreviousSentence,
         contextNextSentence,
         contexts: needsQuoteList(options?.contexts) ? options?.contexts : undefined,
+        trail: options?.trail,
         contextAnalysis,
         sectionIndex: bookContext?.scopeStartIndex ?? bookContext?.sectionIndex,
         sectionEndIndex: bookContext?.scopeEndIndex,
@@ -1661,6 +1715,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
             previousSentence: userMessage.contextPreviousSentence,
             nextSentence: userMessage.contextNextSentence,
             contexts: userMessage.contexts,
+            trail: userMessage.trail,
             analysis: contextAnalysis,
             sectionIndex: userMessage.sectionIndex,
             sectionEndIndex: userMessage.sectionEndIndex,
@@ -1813,7 +1868,8 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
 
       // Captured at send time so it reflects what the user is looking at
       // right now. Sent per request, never persisted with the message.
-      const viewportText = getViewportText?.()?.trim().slice(0, VIEWPORT_TEXT_MAX_CHARS) || null;
+      const viewport = getViewportText?.();
+      const viewportText = viewport?.display.trim().slice(0, VIEWPORT_TEXT_MAX_CHARS) || null;
       const scopeOverride = options?.scope && options.scope !== "auto" ? options.scope : null;
 
       try {
@@ -1839,6 +1895,8 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
           scopeOverride,
           currentCfi: bookContext?.currentCfi ?? null,
           viewportText,
+          viewportAssist: viewport?.assist ?? null,
+          viewportBefore: viewport?.before ?? null,
           chatId: currentChatId,
           replaceMessageId: continuing ? null : targetAssistant?.dbId ?? null,
           continueMessageId: continuing ? targetAssistant?.dbId ?? null : null,

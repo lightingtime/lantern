@@ -480,7 +480,7 @@ test("AI panel menus and reader popovers wire useOutsideDismiss and pushKeyLayer
     const source = read(file);
     assert.match(source, /useOutsideDismiss\(/, `${file} must use useOutsideDismiss`);
     assert.doesNotMatch(source, /document\.addEventListener\("pointerdown"/, `${file} must not rely on bubble-phase document pointerdown`);
-    assert.match(source, /pushKeyLayer\(/, `${file} must register Escape with layer-stack`);
+    assert.match(source, /(pushKeyLayer|useKeyLayer)\(/, `${file} must register Escape with layer-stack`);
   }
 
   const interactions = read("pages/reader/useReaderInteractions.ts");

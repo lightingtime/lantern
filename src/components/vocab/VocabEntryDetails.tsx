@@ -12,6 +12,7 @@ import PronounceButton from "../speech/PronounceButton";
 import VocabCardSnapshot from "./VocabCardSnapshot";
 import { canRegenerateCard, regenerateVocabCard } from "./regenerateCard";
 import Spinner from "../ui/Spinner";
+import { quoted } from "../../utils/quoted";
 
 interface WordNote {
   id: string;
@@ -229,7 +230,7 @@ export default function VocabEntryDetails({
           </h3>
           <blockquote className="border-l-2 border-lavender py-0.5 pl-3">
             <p className="text-caption italic leading-[1.5] text-text-secondary">
-              &ldquo;{contextSentence}&rdquo;
+              {quoted(contextSentence)}
             </p>
           </blockquote>
         </section>

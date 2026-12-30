@@ -9,15 +9,16 @@ import Tag from "../ui/Tag";
 import ModelPickList from "../settings/ModelPickList";
 import { KeyField, ListStatus, ServiceKeyFields } from "../settings/ServiceKeyFields";
 import { useModelListing } from "../settings/useModelListing";
-import type { NewServiceTarget } from "../settings/ai-add-target";
+import type { NewServiceKind, NewServiceTarget } from "../settings/ai-add-target";
 import { useServiceDraft } from "../settings/useServiceDraft";
 import { ROLE_ESTIMATE } from "../settings/ai-roles";
 import { commonModelsFor, estimateYuan, formatYuan, knownModel, modelDisplayName } from "../settings/ai-prices";
 import { AI_PRESETS } from "../settings/aiPresets";
 import { saveSettingsBulk } from "../../hooks/useSettings";
-import { openSettings } from "../settings-open";
+import { openSettingsToConnect } from "../settings-open";
 import { platform } from "../../services/platform";
 import { cleanApiKey, cleanText } from "../../utils/cleanInput";
+import { announceAiConfigChange } from "./ai-configured";
 import { reconcileRoles, roleSettings, type StepAiRoles } from "./step-ai-roles";
 
 interface StepAiProps {
@@ -107,7 +108,7 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
       const byModel = new Map(picked.map((model, index) => [model, ids[index]]));
       await saveSettingsBulk(roleSettings((model) => byModel.get(model) ?? "", picked, roles));
       // The library banner (Home.tsx) clears itself on this.
-      window.dispatchEvent(new CustomEvent("lantern:ai-config-changed"));
+      announceAiConfigChange();
       onComplete();
     } catch {
       setSaveFailed(true);
@@ -121,10 +122,10 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
     onSkip();
   };
 
-  const chooseOtherProvider = () => {
+  const chooseOtherProvider = (provider: NewServiceKind) => {
     discard();
     onSkip();
-    openSettings("services");
+    openSettingsToConnect(provider);
   };
 
   const roleOptions = (role: "lookup" | "discussion") => picked.map((id) => {
@@ -287,7 +288,7 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
                   <span className="min-w-0 truncate text-caption font-medium text-text-primary">{t(preset.nameKey)}</span>
                   <button
                     type="button"
-                    onClick={chooseOtherProvider}
+                    onClick={() => chooseOtherProvider(preset.provider as NewServiceKind)}
                     className="shrink-0 text-caption font-medium text-text-secondary hover:text-text-primary"
                   >
                     {t("onboarding.step3.configureInSettings")}
@@ -319,10 +320,16 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
         >
           {t("onboarding.skip")}
         </button>
-        <Button variant="primary" size="md" disabled={picked.length === 0 || saving} onClick={() => void finish()}>
-          {saving && <Spinner size="md" />}
-          {t("onboarding.step3.complete")}
-        </Button>
+        <div className="flex items-center gap-3">
+          {/* The list is there and nothing in it is ticked: why 完成 is still grey. */}
+          {Boolean(models?.length) && picked.length === 0 && (
+            <span role="status" className="text-body text-text-secondary">{t("onboarding.step3.chooseModel")}</span>
+          )}
+          <Button variant="primary" size="md" disabled={picked.length === 0 || saving} onClick={() => void finish()}>
+            {saving && <Spinner size="md" />}
+            {t("onboarding.step3.complete")}
+          </Button>
+        </div>
       </div>
     </div>
   );

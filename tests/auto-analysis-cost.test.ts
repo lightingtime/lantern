@@ -13,9 +13,9 @@ import { BOOK_BACKGROUND, costUsd, knownModel } from "../src/components/settings
 const ALL = Object.keys(BOOK_JOB_USE);
 
 // H3: the per-book figure comes from book_cost_measure on Pride and Prejudice.
-test("every job on, one novel at Luna's official price is about 2.2 yuan", () => {
+test("every job on, one novel at Luna's official price is about 3.2 yuan", () => {
   const yuan = bookCostYuan("gpt-6-luna", ALL);
-  assert.ok(yuan !== null && yuan > 2.1 && yuan < 2.3, `got ${yuan}`);
+  assert.ok(yuan !== null && yuan > 3.1 && yuan < 3.3, `got ${yuan}`);
 });
 
 test("the dearer models cost proportionally more, DeepSeek at its peak price", () => {

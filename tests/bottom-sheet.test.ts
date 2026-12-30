@@ -145,10 +145,13 @@ function createInteractiveSheetHarness({
   coarsePointer = true,
   reducedMotion = false,
   inReaderHost = false,
+  userAgent,
 }: {
   coarsePointer?: boolean;
   reducedMotion?: boolean;
   inReaderHost?: boolean;
+  /** What the platform is read from; without one it is unknown. */
+  userAgent?: string;
 } = {}) {
   const states: unknown[] = [];
   const refs: Array<{ current: unknown }> = [];
@@ -221,6 +224,7 @@ function createInteractiveSheetHarness({
       throw new Error(`unexpected require: ${id}`);
     },
     window: fakeWindow,
+    navigator: userAgent ? { userAgent } : undefined,
     document: { body: {}, activeElement: null, querySelectorAll: () => [] },
     getComputedStyle: (el: FakeElement) => ({
       overflowY: el.overflowY,
@@ -546,4 +550,25 @@ test("non-iOS reader sheets stay solid paper while iOS native-chrome reader shee
     css,
     /\[data-reader-shell\]\s*:is\([^)]*(?:\.surface-panel|\.surface-menu|\.surface-palette)/,
   );
+});
+
+test("on a Mac the title of a sheet pulled right up starts under the traffic lights, and only there", () => {
+  const titleClass = (userAgent: string, props: Record<string, unknown>) => {
+    const h = createInteractiveSheetHarness({ inReaderHost: true, userAgent });
+    h.render({ open: true, onClose: () => {}, inline: true, manageFocus: false, title: "Notes", children: null, ...props });
+    return String(findNode(h.tree(), (el) => el.type === "h2")?.props.className);
+  };
+  const mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
+  const lowered = /pt-\[max\(8px,calc\(var\(--spacing-titlebar\)-24px\)\)\]/;
+  assert.match(titleClass(mac, { detents: true, initialDetent: "full" }), lowered);
+  for (const [userAgent, props] of [
+    [mac, { detents: true, initialDetent: "half" }],
+    [mac, {}],
+    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64)", { detents: true, initialDetent: "full" }],
+    ["Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)", { detents: true, initialDetent: "full" }],
+  ] as const) {
+    const className = titleClass(userAgent, props);
+    assert.doesNotMatch(className, lowered);
+    assert.match(className, /(^| )pt-2( |$)/);
+  }
 });

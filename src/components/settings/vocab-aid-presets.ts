@@ -70,6 +70,7 @@ export interface WeaveAidState {
   enabled: boolean;
   mode: WeaveMode;
   percent: number;
+  percentExplicit: boolean;
   style: WeaveStyle;
 }
 
@@ -191,7 +192,8 @@ export function parseWeaveAidState(settings: Record<string, string | undefined>)
   return {
     enabled: aidEnabled(settings[WEAVE_ENABLED_KEY]),
     mode: parseWeaveMode(settings[WEAVE_MODE_KEY]),
-    percent: parseWeavePercent(settings[WEAVE_MAX_PERCENT_KEY]),
+    percent: parseWeavePercent(settings[WEAVE_MAX_PERCENT_KEY], settings[WEAVE_MODE_KEY]),
+    percentExplicit: settings[WEAVE_MAX_PERCENT_KEY] !== undefined,
     style: parseWeaveStyle(settings[WEAVE_SENTENCES_KEY], settings[WEAVE_HINT_KEY]),
   };
 }
@@ -219,18 +221,27 @@ export function buildWeavePresetSettings(preset: WeavePreset): Record<string, st
       [WEAVE_SENTENCES_KEY]: "false",
     };
   }
-  if (preset === "rich") {
-    return {
-      [WEAVE_MAX_PERCENT_KEY]: "35",
-      [WEAVE_MODE_KEY]: "stretch",
-      [WEAVE_SENTENCES_KEY]: "true",
-    };
-  }
   return {
-    [WEAVE_MAX_PERCENT_KEY]: String(WEAVE_DEFAULT_PERCENT),
+    [WEAVE_MAX_PERCENT_KEY]: preset === "rich" ? "35" : String(WEAVE_DEFAULT_PERCENT),
     [WEAVE_MODE_KEY]: DEFAULT_WEAVE_MODE,
     [WEAVE_SENTENCES_KEY]: "true",
   };
+}
+
+/** The highlighted density is approximate. Only describe the preset if it still matches. */
+export function weaveDensityHint(
+  preset: WeavePreset,
+  state: Pick<WeaveAidState, "mode" | "percent" | "style">,
+) {
+  const settings = buildWeavePresetSettings(preset);
+  if (
+    settings[WEAVE_MAX_PERCENT_KEY] === String(state.percent)
+    && settings[WEAVE_MODE_KEY] === state.mode
+    && settings[WEAVE_SENTENCES_KEY] === String(state.style.sentences)
+  ) return "preset";
+  return state.style.sentences
+    ? "settings.reading.weave.withSentences"
+    : "settings.reading.weave.wordsOnly";
 }
 
 export interface VocabAidCopy {
@@ -305,9 +316,9 @@ export function vocabAidCopy(language: string | undefined): VocabAidCopy {
         rich: "密集",
       },
       weavePresetHints: {
-        subtle: "约 10% 熟悉词，仅替换单词",
-        moderate: "约 20% 词与短句，兼顾流畅与生词",
-        rich: "约 35% 进阶词与整句，沉浸感更强",
+        subtle: "上限 10%，只换熟悉的词",
+        moderate: "上限 20%，可换词和整句",
+        rich: "上限 35%，可换词和整句",
       },
       weaveFootnote: "按章生成替换方案，结果留在本地",
       passiveFineTuneLabel: "展开细调：每屏数量与渐隐阶段",
@@ -351,9 +362,9 @@ export function vocabAidCopy(language: string | undefined): VocabAidCopy {
       rich: "Rich",
     },
     weavePresetHints: {
-      subtle: "About 10% familiar words, no sentences",
-      moderate: "About 20% words and short sentences",
-      rich: "About 35% stretch words and sentences",
+      subtle: "Up to 10%, familiar words only",
+      moderate: "Up to 20%, words and whole sentences",
+      rich: "Up to 35%, words and whole sentences",
     },
     weaveFootnote: "Prepared once per chapter; results stay local",
     passiveFineTuneLabel: "Fine-tune: per-screen limit & stages",

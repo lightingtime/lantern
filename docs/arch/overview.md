@@ -176,6 +176,7 @@ When sync is ENABLED, blobs move to the user-selected iCloud Drive folder:
 │   ├── {device-a-uuid}.jsonl
 │   └── {device-b-uuid}.jsonl
 │   └── {device-uuid}.snapshot.json      compacted state snapshot, beside its log
+├── ai-notes/                            word notes and sentence translations, one file per book and device
 └── manifest.jsonl                       peer metadata (name, platform, version)
 ```
 
@@ -327,7 +328,7 @@ The watcher also handles:
 
 ### 5.8 Export and import between devices
 
-`sync::transfer` (settings → 书库与同步 → 导出与导入) bridges devices that share no sync folder. An export is a `.lantern` zip holding `manifest.json` (with the `sync::compat` `v` / `min_reader`), a full `Snapshot` (`dump_state`), covers, imported fonts and, optionally, the book files. An import merges it through `Snapshot::apply_peer` under a peer id derived from (importer, source device); with sync on the snapshot is also written to `logs/<derived>.snapshot.json`, so every device in the group reads it as one more peer. The importer is that file's only writer (`owned_sync_files`); it stays in the folder until a newer import from the same source replaces it or this device leaves sync (`remove_owned_imports`). Deleting it earlier strands a member that has not read it yet — see `sync/snapshot/import_as_peer_tests.rs`. The one accepted cost: if this device turns sync off before every member has read the file, those members get the data only once this device syncs again (its next snapshot carries it).
+`sync::transfer` (settings → 书库与同步 → 备份) bridges devices that share no sync folder. An export is a `.lantern` zip holding `manifest.json` (with the `sync::compat` `v` / `min_reader`), a full `Snapshot` (`dump_state`), covers, imported fonts and, optionally, the book files. An import merges it through `Snapshot::apply_peer` under a peer id derived from (importer, source device); with sync on the snapshot is also written to `logs/<derived>.snapshot.json`, so every device in the group reads it as one more peer. The importer is that file's only writer (`owned_sync_files`); it stays in the folder until a newer import from the same source replaces it or this device leaves sync (`remove_owned_imports`). Deleting it earlier strands a member that has not read it yet — see `sync/snapshot/import_as_peer_tests.rs`. The one accepted cost: if this device turns sync off before every member has read the file, those members get the data only once this device syncs again (its next snapshot carries it).
 
 An import is refused unless this build understands the whole file (`sync::compat` Skip counts as Stop), and when this device's state merged with the file would not fit in one snapshot (64 MB): every device compacts from its whole local state, so the whole group would stop uploading.
 
@@ -396,6 +397,7 @@ Lantern supports multiple AI providers through a common streaming interface:
 | Custom (OpenAI-compatible) | `ai::openai_compat` | API key |
 
 The `openai_compat` module handles any endpoint that speaks the OpenAI chat completions API. Ollama and custom providers use this path with a different `base_url`.
+Only requests to `opencode.ai` at `/zen/go` or below include the required `x-opencode-session` header, whose random ID lasts for one app process.
 
 ### 8.2 Streaming via event channels
 
@@ -454,6 +456,8 @@ The Reader page embeds Foliate.js (EPUB) or PDF.js (PDF) in an iframe. Communica
 
 - **React → renderer:** navigate to CFI, apply theme, set font/size/margins.
 - **Renderer → React:** text selection (triggers lookup/translation popovers), page turn (triggers progress save), chapter change (updates TOC highlight).
+
+Only macOS installs the native application menu. Windows and Linux keep the reader header free of a second menu bar. The window manager handles Alt+F4. Editing shortcuts stay with the WebView. On GTK 3, Ctrl+Z and Ctrl+Y invoke Undo and Redo on the focused editing document, as the menu did. Both the shell and the focused book document route Ctrl+M to the current window through `services/window-shortcuts.ts`. Settings → General offers Reveal Logs on all desktops and Quit Lantern on Windows, where File → Exit used to close all windows. Quit goes through `ExitRequested` so readers can save progress. Settings → About shows the version and checks for updates.
 
 The reader normally lives in the main window as a route. A reader opened with "Open in new window" is an independent Tauri window. Closing the main window hides it on macOS (standard Mac convention); extra reader windows close normally. The main window reappears on dock icon click.
 
@@ -550,6 +554,8 @@ The 2026-12 performance round ([review](../reviews/archive/performance-architect
 ### 12.3 Paid AI results kept by input
 
 `ai_result_cache` (migration 086, local only, never synced) stores grounding sentences, summaries and alias replies under a hash of the full request + output limit + model name. Embeddings that are still valid are parked in `book_chunk_vector_pool` during a re-chunk and moved back by input hash. A forced rebuild of unchanged text makes 0 model calls (test `paid::tests::rebuild::a_forced_rebuild_buys_nothing_twice`). Manual "regenerate" buttons still call the model. The vector index keeps one copy per chunk (`book_chunk_embeddings`, scanned per book).
+
+Relationships between a book's people (migration 105, `src-tauri/src/ai/grounding/relations/`) are local derived data too: four tables that are never synced and are cleared, by trigger, the moment the book's index is given up. Every row carries the position of its quote, read from the indexed text and never from the model, and every read takes how far the reader has got. Each passage also says which of its names are one person's and what sort of name each is (migrations 107 and 108); who is one person across passages is worked out from that on every read (`whose.rs`), never stored.
 
 ### 12.4 Measuring
 

@@ -113,6 +113,14 @@ export function tokenizeVisibleText(text: string): TokenizedScreen {
   };
 }
 
+/** The chapter a relocate landed in, as the reader's chapter list titles it.
+ * Taken from the relocate itself: React's current chapter is still the
+ * previous one while the event runs. */
+export function chapterOfLocation(location: { tocItem?: { label?: unknown } | null } | null | undefined): string | null {
+  const label = location?.tocItem?.label;
+  return typeof label === "string" ? label.trim() || null : null;
+}
+
 export type ReadingOperationKind = "selection" | "lookup" | "annotation" | "bookmark";
 
 export interface FinalizedScreen {

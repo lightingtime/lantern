@@ -1,4 +1,4 @@
-import { planSpeechPlayback } from "../../hooks/useSpeech";
+import { createMimoRun, planSpeechPlayback } from "../../hooks/useSpeech";
 import { createSentencePrefetch } from "./continuous-prefetch";
 import {
   cancelSpeech,
@@ -8,15 +8,18 @@ import {
   speak,
   subscribeToPlayer,
 } from "./player";
-import { speechSettings } from "./settings-store";
+import { speechSettings, speechSettingsPending } from "./settings-store";
 import type { ContinuousReadPlayer, ContinuousReadSentence } from "../continuous-read-aloud";
 import type { SpeechSettings } from "./types";
 
 export function createContinuousSpeechPlayer(ownerId: string): ContinuousReadPlayer {
   const ahead = createSentencePrefetch();
+  let mimoRun = createMimoRun();
+  const usesMimo = (settings: SpeechSettings) => settings.source === "custom" && settings.protocol === "mimo";
   const planFor = (sentence: ContinuousReadSentence, settings: SpeechSettings, rate: number) =>
     () => planSpeechPlayback(sentence.text, "passage", settings, {
       language: sentence.language,
+      mimoRun,
       rate,
     });
 
@@ -46,16 +49,26 @@ export function createContinuousSpeechPlayer(ownerId: string): ContinuousReadPla
           }
         };
         const unsubscribe = subscribeToPlayer(watch);
-        const settings = speechSettings();
+        const pending = speechSettingsPending?.();
+        let settings = speechSettings();
         void speak(
           ownerId,
-          async () => ahead.take({ id: sentence.id, settings }, planFor(sentence, settings, rate), rate),
+          async () => {
+            if (pending) {
+              await pending;
+              settings = speechSettings();
+            }
+            return usesMimo(settings)
+              ? planFor(sentence, settings, rate)()
+              : ahead.take({ id: sentence.id, settings }, planFor(sentence, settings, rate), rate);
+          },
           { detached: true },
         ).catch((error) => settle(error instanceof Error ? error : new Error(String(error))));
       });
     },
     prefetch(sentence: ContinuousReadSentence, rate: number) {
       const settings = speechSettings();
+      if (usesMimo(settings)) return;
       ahead.warm({ id: sentence.id, settings }, planFor(sentence, settings, rate));
     },
     pause: pauseSpeech,
@@ -64,6 +77,9 @@ export function createContinuousSpeechPlayer(ownerId: string): ContinuousReadPla
     // silences the sentence it is leaving, and the sentence it is skipping *to*
     // is usually the one already warmed. Throwing it away there would spend a
     // second request on audio that had already been paid for.
-    stop: cancelSpeech,
+    stop(reason) {
+      if (reason !== "skip") mimoRun = createMimoRun();
+      cancelSpeech();
+    },
   };
 }

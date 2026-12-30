@@ -134,6 +134,11 @@ pub fn is_usable_icloud_dir(path: &Path) -> bool {
 /// resolves its container through [`ubiquity_sync_root`] instead.
 #[cfg(not(target_os = "ios"))]
 fn ubiquity_container_root() -> Option<PathBuf> {
+    // The container is the released app's. Without this a test build could
+    // reach it anyway, since the path needs no entitlement on the Mac.
+    if crate::platform::paths::is_separate_app() {
+        return None;
+    }
     std::env::var_os("HOME").map(|home| {
         PathBuf::from(home)
             .join("Library/Mobile Documents")

@@ -28,6 +28,9 @@ export const BOOK_JOB_USE: Readonly<Record<string, BookTokenUse>> = {
   grounding_context: { input: 2_320_260, cachedInput: 1_916_032, output: 24_520 },
   book_summary: { input: 191_799, cachedInput: 0, output: 13_913 },
   person_aliases: { input: 306, cachedInput: 0, output: 501 },
+  // 72 passages at the tokens per request Haiku 5.5 used on ten of them, its thinking included.
+  // Plus an estimate for what each chapter changes: 200k in, 75k out.
+  book_relations: { input: 452_000, cachedInput: 0, output: 197_000 },
   pregloss: { input: 200_875, cachedInput: 0, output: 222_796 },
   sentence_gloss: { input: 203_361, cachedInput: 0, output: 112_340 },
   reading_review: { input: 141, cachedInput: 0, output: 390 },
@@ -43,7 +46,7 @@ export const MEASURED_BOOK_WORDS = 122_428;
  * a switch the reader cannot see is a switch they cannot turn off.
  */
 export const CHECKLIST_GROUPS = [
-  { id: "reading", jobs: ["pregloss", "sentence_gloss", "weave"] },
+  { id: "reading", jobs: ["pregloss", "sentence_gloss", "weave", "book_relations"] },
   { id: "discussion", jobs: ["book_summary", "grounding_context", "person_aliases"] },
   { id: "accumulated", jobs: ["reading_review", "followup_difficulty", "user_profile", "review_pile_curation"] },
 ] as const;

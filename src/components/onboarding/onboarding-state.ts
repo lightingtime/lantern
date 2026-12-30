@@ -55,6 +55,17 @@ export function onboardingProgressLabel(
 /** Written once the reader has been told what runs on its own. */
 export const AUTO_ANALYSIS_INTRO_KEY = "auto_analysis_intro_shown";
 
+/** The disclosure is up and the reader has not answered it yet. */
+export const AUTO_ANALYSIS_INTRO_PENDING = "pending";
+
+/**
+ * Whether the disclosure is on the pane now. Stored, not component state:
+ * leaving the tab must not take away something said only once.
+ */
+export function isAutoAnalysisIntroPending(settings: Record<string, string>): boolean {
+  return settings[AUTO_ANALYSIS_INTRO_KEY] === AUTO_ANALYSIS_INTRO_PENDING;
+}
+
 /**
  * Whether the auto-analysis disclosure still needs showing.
  *

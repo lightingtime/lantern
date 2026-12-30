@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import { Search } from "./icons.ts";
+import { Megaphone, Search } from "./icons.ts";
 import LanternLogo from "./LanternLogo";
 import { platform } from "../services/platform";
 import { isNativeChromeActive } from "../services/native-ios-chrome/core.ts";
@@ -27,6 +27,7 @@ import { isShelfFilter, openCommandPalette, requestLibraryAction } from "./libra
 import { WORKSPACES } from "./workspaces";
 import FitLabel from "./ui/FitLabel";
 import SlidingIndicator from "./ui/SlidingIndicator";
+import { openSettings } from "./settings-open";
 import { SyncStatusRailButton, SyncStatusSheet, useSyncButtonState } from "./SyncStatus";
 
 interface NavRailProps {
@@ -148,6 +149,14 @@ export default function NavRail({ activeFilter, onFilterChange, dueForReviewCoun
       >
         <Search size={20} aria-hidden="true" />
         {searchShortcut && <span>{searchShortcut}</span>}
+      </button>
+      <button
+        type="button"
+        onClick={() => openSettings("feedback")}
+        className="flex h-11 w-[60px] cursor-pointer flex-col items-center justify-center gap-1 rounded-item text-micro text-text-secondary transition-colors duration-[var(--motion-instant)] motion-reduce:transition-none hover:bg-bg-surface/70 hover:text-text-primary"
+      >
+        <Megaphone size={20} aria-hidden="true" />
+        <FitLabel maxPx={11} className="px-0.5">{t("settings.feedback.title")}</FitLabel>
       </button>
       <button
         type="button"

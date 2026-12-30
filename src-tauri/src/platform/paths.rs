@@ -6,16 +6,37 @@
 
 use std::path::{Component, Path, PathBuf};
 
+const RELEASE_IDENTIFIER: &str = "com.klaragraff.lantern";
+
+/// The bundle identifier this build is packaged under. A Mac test build has
+/// one of its own (`scripts/tauri.mjs`); every other build has the released
+/// app's.
+pub fn bundle_identifier() -> &'static str {
+    env!("LANTERN_IDENTIFIER")
+}
+
+/// Whether this build is a separate app from the released one. Such a build
+/// keeps away from everything that belongs to the released app by name rather
+/// than by folder: its iCloud container, its keychain items, its entry in
+/// other apps' settings.
+pub fn is_separate_app() -> bool {
+    bundle_identifier() != RELEASE_IDENTIFIER
+}
+
 /// The bundle identifier this build should use for OS-scoped paths
 /// (logs, app_data). Adds the `-dev` suffix in debug builds so a
 /// `pnpm tauri dev` session doesn't pollute the production log dir or
 /// app-data dir the released app uses. Mirrors the dev-suffix logic
 /// already in the setup() callback for `app_data_dir`.
 fn bundle_identifier_for_build() -> &'static str {
-    if cfg!(debug_assertions) {
+    data_identifier(cfg!(debug_assertions), bundle_identifier())
+}
+
+fn data_identifier(debug: bool, identifier: &'static str) -> &'static str {
+    if debug {
         "com.klaragraff.lantern-dev"
     } else {
-        "com.klaragraff.lantern"
+        identifier
     }
 }
 
@@ -544,6 +565,29 @@ mod tests {
             assert!(
                 !stripped.contains("com.klaragraff.lantern"),
                 "debug build log dir {dir_str} leaks the prod identifier outside the -dev suffix",
+            );
+        }
+    }
+
+    /// A library that moved would look lost: the released app's folder name
+    /// must never change with how the app is built.
+    #[test]
+    fn the_release_keeps_its_data_folder_and_a_test_build_has_its_own() {
+        use super::{bundle_identifier, data_identifier, is_separate_app};
+        assert_eq!(bundle_identifier(), "com.klaragraff.lantern");
+        assert!(!is_separate_app());
+        assert_eq!(
+            data_identifier(false, bundle_identifier()),
+            "com.klaragraff.lantern"
+        );
+        assert_eq!(
+            data_identifier(false, "com.klaragraff.lantern.test"),
+            "com.klaragraff.lantern.test"
+        );
+        for identifier in ["com.klaragraff.lantern", "com.klaragraff.lantern.test"] {
+            assert_eq!(
+                data_identifier(true, identifier),
+                "com.klaragraff.lantern-dev"
             );
         }
     }

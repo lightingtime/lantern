@@ -319,6 +319,14 @@ mod tests {
             params![id, definition, explanation, now],
         )
         .unwrap();
+        // Repair writers refuse a word without its five clocks.
+        conn.execute(
+            "INSERT INTO vocab_field_clocks (word_id, field_group, ts, device, evidence)
+             SELECT ?1, value, ?2, 'test', 'add' FROM json_each(
+                 '[\"definition\",\"explanation\",\"card\",\"membership\",\"review\"]')",
+            params![id, now],
+        )
+        .unwrap();
         now
     }
 

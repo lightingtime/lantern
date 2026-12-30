@@ -34,6 +34,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use base64::Engine;
 use serde::Serialize;
@@ -51,6 +53,21 @@ const PROGRESS_EVENT: &str = "update:download-progress";
 /// arrives in ~32 KB chunks; forwarding every one would put a thousand-plus
 /// events through the bridge to move a progress bar a fraction of a pixel.
 const PROGRESS_STRIDE: u64 = 256 * 1024;
+
+/// The plugin sets no timeout of its own. A connection cut off by sleep would
+/// otherwise leave a check pending forever and block every later one.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Held by whoever is working in the staging directory. A check may run while a
+/// download is being written, and its prune would otherwise delete the staging
+/// file before it is renamed into place, failing a download that had arrived
+/// whole. Never held across an await: network time stays outside.
+static STAGING: Mutex<()> = Mutex::new(());
+
+fn lock_staging() -> MutexGuard<'static, ()> {
+    // It guards files, not memory: nothing a panic could leave half-changed.
+    STAGING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,7 +138,8 @@ fn verify(bytes: &[u8], signature_b64: &str, pubkey_b64: &str) -> bool {
 
 /// Reduce the directory to at most the one version worth keeping. Passing
 /// `None` empties it. Staging files orphaned by a crash mid-write are swept by
-/// the same pass, since they never match the kept name.
+/// the same pass, since they never match the kept name. The caller holds
+/// [`STAGING`], so a staging file seen here is never one still being written.
 fn prune(dir: &Path, keep: Option<&str>) {
     let keep = keep.map(package_name);
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -163,46 +181,69 @@ fn write_atomically(dir: &Path, version: &str, bytes: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
+/// Put a downloaded package in place as the only one kept.
+fn stage(dir: &Path, version: &str, bytes: &[u8]) -> AppResult<()> {
+    let _staging = lock_staging();
+    write_atomically(dir, version, bytes)?;
+    // A release published while this download ran would otherwise leave two
+    // packages behind.
+    prune(dir, Some(version));
+    Ok(())
+}
+
+/// Bring the staging directory in line with what the server offers, and say
+/// whether the offered version is already there and genuine.
+fn reconcile(dir: &Path, offered: Option<&str>, genuine: impl FnOnce(&[u8]) -> bool) -> bool {
+    let _staging = lock_staging();
+    prune(dir, offered);
+    let Some(version) = offered else {
+        return false;
+    };
+    let package = dir.join(package_name(version));
+    let Ok(bytes) = std::fs::read(&package) else {
+        return false;
+    };
+    if genuine(&bytes) {
+        return true;
+    }
+    // The bytes on disk are not what the server signed. Nothing to salvage and
+    // nothing to warn the reader about — drop it and let this look like a
+    // fresh update.
+    log::warn!("update: staged v{version} failed verification, discarding");
+    let _ = std::fs::remove_file(&package);
+    false
+}
+
 async fn fetch_update(app: &AppHandle) -> AppResult<Option<Update>> {
-    app.updater()
-        .map_err(|e| AppError::Other(format!("updater unavailable: {e}")))?
-        .check()
+    if super::test_build().is_some() {
+        return Ok(None);
+    }
+    let updater = app
+        .updater()
+        .map_err(|e| AppError::Other(format!("updater unavailable: {e}")))?;
+    tokio::time::timeout(CHECK_TIMEOUT, updater.check())
         .await
+        .map_err(|_| AppError::Other("update check timed out".into()))?
         .map_err(|e| AppError::Other(format!("update check failed: {e}")))
 }
 
 /// Ask the server what is on offer, and reconcile the staging directory with
 /// the answer.
 pub async fn check(app: &AppHandle) -> AppResult<UpdateStatus> {
+    if super::test_build().is_some() {
+        return Ok(UpdateStatus::up_to_date());
+    }
     let dir = stage_dir(app)?;
     let Some(update) = fetch_update(app).await? else {
         // Up to date: whatever is staged can only be obsolete.
-        prune(&dir, None);
+        reconcile(&dir, None, |_| false);
         return Ok(UpdateStatus::up_to_date());
     };
 
-    prune(&dir, Some(&update.version));
-
-    let package = dir.join(package_name(&update.version));
-    let staged = match std::fs::read(&package) {
-        Ok(bytes) => {
-            let pubkey = updater_pubkey(app)?;
-            if verify(&bytes, &update.signature, &pubkey) {
-                true
-            } else {
-                // The bytes on disk are not what the server signed. Nothing to
-                // salvage and nothing to warn the reader about — drop it and
-                // let this look like a fresh update.
-                log::warn!(
-                    "update: staged v{} failed verification, discarding",
-                    update.version
-                );
-                let _ = std::fs::remove_file(&package);
-                false
-            }
-        }
-        Err(_) => false,
-    };
+    let pubkey = updater_pubkey(app)?;
+    let staged = reconcile(&dir, Some(&update.version), |bytes| {
+        verify(bytes, &update.signature, &pubkey)
+    });
 
     Ok(UpdateStatus {
         available: Some(update.version.clone()),
@@ -250,10 +291,7 @@ pub async fn download(app: &AppHandle) -> AppResult<String> {
         },
     );
 
-    write_atomically(&dir, &update.version, &bytes)?;
-    // A release published while this download ran would otherwise leave two
-    // packages behind.
-    prune(&dir, Some(&update.version));
+    stage(&dir, &update.version, &bytes)?;
     Ok(update.version.clone())
 }
 
@@ -289,7 +327,7 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{package_name, prune, verify, write_atomically};
+    use super::{package_name, prune, reconcile, stage, verify, write_atomically};
     use base64::Engine;
     use tempfile::TempDir;
 
@@ -353,5 +391,46 @@ mod tests {
             std::fs::read(dir.path().join(package_name("2.0.0"))).unwrap(),
             b"payload"
         );
+    }
+
+    /// Checks that land while a download is being written must not take its
+    /// staging file away: on Windows that failed the update with "The system
+    /// cannot find the file specified".
+    #[test]
+    fn a_check_during_the_write_does_not_fail_the_download() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = TempDir::new().unwrap();
+        let payload = vec![7u8; 4 * 1024 * 1024];
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    reconcile(dir.path(), Some("2.0.0"), |_| true);
+                    // Lets the writer take the lock between two checks.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            let results: Vec<_> = (0..20)
+                .map(|_| stage(dir.path(), "2.0.0", &payload))
+                .collect();
+            // Before the asserts, or a failure would leave the other thread running.
+            done.store(true, Ordering::Relaxed);
+            for result in results {
+                result.unwrap();
+            }
+        });
+
+        assert!(reconcile(dir.path(), Some("2.0.0"), |bytes| bytes == payload));
+    }
+
+    #[test]
+    fn a_check_discards_a_package_that_is_not_genuine() {
+        let dir = TempDir::new().unwrap();
+        stage(dir.path(), "2.0.0", b"forged").unwrap();
+
+        assert!(!reconcile(dir.path(), Some("2.0.0"), |_| false));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

@@ -1,6 +1,7 @@
 //! Local, rebuildable grounding data for book chat.
 
 pub mod aliases;
+pub(crate) mod answer_language;
 pub mod chunk;
 pub mod context;
 pub mod extract;
@@ -13,6 +14,9 @@ pub mod quotes;
 mod rate_limit_bench;
 #[cfg(test)]
 mod recall_gate;
+// Nothing collects or shows relationships yet; the tables land first.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod relations;
 pub mod retrieve;
 pub mod segment;
 pub mod source;

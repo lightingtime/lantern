@@ -2,7 +2,7 @@
 
 > **Current Mac CI & release policy (2026-12-09):**
 > 1. **Daily development & merges:** run incremental builds and headless unit tests locally in parallel isolated worktrees via `mac-ci-turn` (1–5 min, zero external downloads, never steal foreground focus), then push PRs through GitHub Linux/Windows fast checks (`CI ok` + `Queue ok`, with `MAC_CI_ENABLED` off by default → 0 GitHub Mac CI) and auto-merge to `main`.
-> 2. **Real-window UI tests:** paused until Tart macOS VMs are ready (then enable with `MAC_CI_ENABLED=true`).
+> 2. **Real-window macOS UI tests:** run by hand in a Tart macOS VM only, never on the Mac's own desktop. No CI job runs them on macOS now.
 > 3. **Official releases:** always tag on GitHub (`release-tag.yml` → `release.yml` / `ios-testflight.yml`) so GitHub Actions builds, signs, notarizes, and packages all four platforms in the cloud — never build release packages locally. Legacy `macci` self-hosted runners are decommissioned.
 
 Adopted 2026-12-03. Every pull request runs the cheap checks and merges when they pass. The
@@ -25,11 +25,58 @@ Merge when these are green:
 | `dependency-audit.yml` (when a lock file changes): `cargo audit --deny warnings` and the full `npm audit`, exceptions only from `src-tauri/.cargo/audit.toml`; also weekly and on `main`, where a red run opens an issue | Linux |
 | Reader marks gate (count budgets, when `src/pages/reader/**` etc. change) | Linux |
 | Android compile check (where its paths apply) | Linux |
-| Local checks by the author thread (typecheck, lint, unit tests); no independent review except the three kinds under High-risk | — |
-| UI changes: the check thread samples the 2–3 most changed screens (phone and desktop, one image each, after only). A new style that needs maple's call gets numbered before/after pictures instead | thread container |
+| Local checks by the author (typecheck, lint, full unit suites on the final commit) and a review of the diff by someone other than the author (`CLAUDE.md` § Working rules) | — |
+| UI changes: the writing thread screenshots the 2–3 most changed screens (fixed window, data, language and scheme) and compares them with the approved mockup through the `ui-check` agent before review. A new style that needs maple's call gets numbered before/after pictures instead | thread container |
 
 The end-to-end workflows no longer run on the pull request: they run once in the merge queue
 (next section). To see one early, dispatch it on the branch (`workflow_dispatch`).
+
+## Test builds
+
+A build made to try something is called a test build, so that nobody takes it for the released app.
+
+| Where | Name |
+| --- | --- |
+| Mac: Finder, Spotlight, Dock, file name | `Lantern 测试版 <version> (<build>)` |
+| iPhone Home Screen, which cuts long names | `测试版 <version>` |
+| Settings → About, everywhere | `Lantern 测试版 <version> (<build>)` |
+| Released app, TestFlight included | `Lantern` |
+
+`<build>` is the number of commits up to the one it was built from, so the higher number is the newer
+build (in a shallow clone it is the short commit hash).
+
+- **Build with `npm run tauri build -- …`**, `npm run tauri ios build -- …` or `npm run package`.
+  `scripts/tauri.mjs` adds the name by itself. `npx tauri build` outside GitHub Actions stops with a
+  message, so an unnamed build cannot happen by accident. So does `tauri bundle`, which would wrap a
+  binary built earlier under another identifier: run the whole build again instead.
+- **A test build never updates itself.** Checking for updates always answers "up to date".
+- **On the Mac it is an app of its own:** identifier `com.klaragraff.lantern.test`, an empty library in
+  its own data folder of that name (`com.klaragraff.lantern-dev` with `--debug`), no iCloud container,
+  no iCloud Keychain, no file associations, and its own entry (`lantern-test`) when it is added to
+  Claude Code or Codex. It never moves, copies or opens the released app's library. To try opening a
+  book from Finder, use the e2e build (`e2e-open-with.yml`).
+- **A build made before this rule, and any Windows or Linux build without `--debug`,** still uses the
+  released app's data folder. Open those only in a VM or with a `HOME` of their own.
+- **iPhone:** a local build has the released app's identifier, so it installs *over* the released app
+  and works on its data (a `--debug` one shows an empty library instead, in the same container).
+  Never put one on maple's iPhone without maple's own yes; use the Simulator. A separate App ID,
+  which would let the two sit side by side, is a later option.
+- **TestFlight** hands out the build that is released, so it keeps the plain name. Tell builds apart
+  by the version and build number the TestFlight app shows for Lantern.
+- **Clean up when the test ends.** Whoever made the build deletes the `.app`, the `.dmg`, installed
+  copies, the build directory and its data folder (`~/Library/Application Support/com.klaragraff.lantern.test`,
+  never the one without `.test`), for good rather than into the Trash. Delete only what is named
+  测试版 or what you know you built; ask about anything else. A new build removes the earlier test
+  bundles in its own target directory.
+- **Releases:** `scripts/check-release-app.sh`, called by `release.yml`, `android-build.yml` and
+  `ios-testflight.yml`, fails a release that is a test build. `release-app-check.yml` proves that on
+  real Mac, Windows and iPhone Simulator builds, publishing nothing; it runs when these scripts
+  change, or by hand.
+- **A draft from a `release.yml` rehearsal keeps the plain name**, because it is a release build under
+  another tag. Never hand one to maple as a test build and never open one on maple's own account: it
+  opens the real library, and nothing in its name tells it apart.
+- A local Android test build has the name in About and the updater off, but the launcher still says
+  Lantern.
 
 ## Merge queue
 
@@ -40,7 +87,7 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
 - **On the pull request:** the fast Linux checks above. `ci.yaml` ends in one job, **CI ok**.
 - **In the queue** (`queue.yml`, event `merge_group`): GitHub tests main + the pull requests
   ahead + this one, once. `ci.yaml` runs again, and `queue.yml` runs the slow checks whose paths
-  the group changes. `.github/ci-paths/<check>.txt` lists each check's paths (the ones it used to
+  the group changes, plus the docs guard every time. `.github/ci-paths/<check>.txt` lists each check's paths (the ones it used to
   have under `pull_request:`); `.github/scripts/queue-select.py` matches them. It ends in one
   job, **Queue ok**.
 - **Required checks** are only `CI ok` and `Queue ok`. A workflow skipped by `paths:` reports
@@ -79,8 +126,8 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
   `release-candidate.yml`, `warm-caches.yml`, `e2e-sync-interop.yml`, and each
   mixed workflow while keeping Windows, Linux, and Android jobs running). Daily
   macOS builds and headless tests run locally in isolated worktrees via
-  `mac-ci-turn` without stealing foreground focus; real-window UI tests wait for
-  Tart VMs; official releases (`release-tag.yml` / `release.yml` /
+  `mac-ci-turn` without stealing foreground focus; real-window UI tests are run
+  by hand in a Tart VM; official releases (`release-tag.yml` / `release.yml` /
   `ios-testflight.yml` `upload` and `distribute`) remain on GitHub Actions and
   are unaffected by `MAC_CI_ENABLED`. When `MAC_CI_ENABLED=true`, `mac-route.yml`
   and `docs/guide/mac-runner.md` govern runner selection.
@@ -128,10 +175,16 @@ check (`e2e-open-with.yml`) keeps its macOS half in its own job: it opens books 
   baseline's own spread, confirmed by a second round (same standard as 2026-12-02). Measure
   on Linux first; go to the Mac only for what Linux cannot measure.
 - **Mac (L3):** one handoff per batch, not per pull request. Checks that take the foreground
-  run at night. For timing on the Mac: on mains power, no other build running, lid open and
+  run inside a Tart VM, never on its desktop. For timing on the Mac: on mains power, no other build running, lid open and
   screen unlocked, discard a round with an obvious outlier (such as a first load far above
   normal), alternate before/after, several rounds, take the median.
 - **Release:** the commit a release is tagged from must pass `release-candidate.yml`, which runs the same end-to-end rows plus the sync rows.
+
+**A green batch may have tested nothing.** A `batch-verify.yml` run that stops at its first job
+(fewer than 3 commits since the last green batch or the last attempt) also ends in success, even
+right after a red one. Before calling `main` verified, check that the run's end-to-end jobs ran.
+Look at the nightly `android-smoke.yml` run every morning and before a release: most pull
+requests never run it, and from 2026-12-20 it was red two nights running before anyone noticed.
 
 ## Caches
 
@@ -180,7 +233,7 @@ per 30 minutes). A red night is read like a red batch, below.
 
 ## High-risk changes: verify before merging
 
-Independent review (one round, Opus) only for sync, data structure (migrations, backup/restore, import/export) and credentials/privacy; the rest of the table is covered by the end-to-end run. The merge queue runs the end-to-end workflows whose paths the
+Every pull request is reviewed by someone other than its author. High-risk changes — sync and sharing, migrations, backup/restore, import/export, deletion, credentials/privacy, signing and releases, test thresholds or CI — get a separate high-effort review, and whoever queues it reads the whole diff first. The merge queue runs the end-to-end workflows whose paths the
 change touches before it lands; their `paths:` lists include the high-risk paths. Where none
 does, dispatch the one or two workflows that cover the change on the branch before enabling
 auto-merge, not `batch-verify.yml`, which runs on `main` only.

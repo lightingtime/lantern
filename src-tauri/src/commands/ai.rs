@@ -7,7 +7,7 @@ pub struct ChatMessage {
 }
 
 mod answer;
-mod book_index;
+pub(crate) mod book_index;
 mod chat;
 mod complete_text;
 pub(crate) mod context;
@@ -16,7 +16,10 @@ mod explain;
 mod intent;
 mod learning_card;
 mod lookup;
+mod people_relations;
 mod person_aliases;
+mod person_card;
+mod person_intro;
 mod prompt;
 mod request_counts;
 mod routing;
@@ -25,7 +28,6 @@ mod title;
 mod usage;
 pub(crate) mod vocabulary;
 mod word_forms;
-mod xray;
 
 // Command modules are re-exported whole: `#[tauri::command]` generates companion
 // items next to each function, and `tauri::generate_handler!` in lib.rs resolves
@@ -38,14 +40,17 @@ pub(crate) use context::learner;
 pub use custom_action::*;
 pub use explain::*;
 pub use learning_card::*;
+pub(crate) use learning_card::{append_reading_assist_rule, validate_reading_assist_replacements};
 pub use lookup::*;
+pub use people_relations::*;
 pub use person_aliases::*;
+pub use person_card::*;
+pub use person_intro::*;
 pub use request_counts::*;
 pub use stream::*;
 pub use title::*;
 pub use usage::*;
 pub use vocabulary::*;
 pub use word_forms::*;
-pub use xray::*;
 
 pub(crate) use prompt::book_reference_block;

@@ -108,6 +108,10 @@ export function setBookDifficultyOverride(
 export interface UseBookDifficulty {
   difficulty: BookDifficulty | null;
   loading: boolean;
+  /** How many times a count of this book has reported in since the page opened:
+   *  the cue to read again what is stored beside the row. Its `computedAt` is
+   *  no cue, being written before the chapters are. */
+  reports: number;
   /** A command that failed to even dispatch — distinct from `status: failed`,
    *  which is a completed analysis that did not finish. */
   callError: string | null;
@@ -126,6 +130,7 @@ export interface UseBookDifficulty {
 export function useBookDifficulty(bookId: string | undefined): UseBookDifficulty {
   const [difficulty, setDifficulty] = useState<BookDifficulty | null>(null);
   const [loading, setLoading] = useState(true);
+  const [reports, setReports] = useState(0);
   const [callError, setCallError] = useState<string | null>(null);
   useEffect(() => {
     if (!bookId) {
@@ -150,6 +155,7 @@ export function useBookDifficulty(bookId: string | undefined): UseBookDifficulty
       if (!alive || event.payload.bookId !== bookId) return;
       heard = true;
       setDifficulty(event.payload);
+      setReports((n) => n + 1);
     })
       .then((unlisten) => {
         if (alive) stop = unlisten;
@@ -213,5 +219,5 @@ export function useBookDifficulty(bookId: string | undefined): UseBookDifficulty
     [bookId, difficulty],
   );
 
-  return { difficulty, loading, callError, compute, setOverride };
+  return { difficulty, loading, reports, callError, compute, setOverride };
 }

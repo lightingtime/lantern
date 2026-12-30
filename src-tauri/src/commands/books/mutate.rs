@@ -3,6 +3,7 @@ use super::text_prepare::{
     prepared_document_temporary_path,
 };
 use super::*;
+use crate::sync::ai_notes;
 use rusqlite::OptionalExtension;
 
 const MAX_CUSTOM_COVER_BYTES: u64 = 10 * 1024 * 1024;
@@ -417,6 +418,13 @@ pub(crate) fn do_delete_book_with_note_policy(
         }
     }
 
+    // Its word notes and translations, whichever device wrote them.
+    if ai_notes::ENABLED {
+        if let Ok(dir) = db.data_dir() {
+            blobs.extend(ai_notes::files::remove_deleted(&dir, db, Some(id), &|| false));
+        }
+    }
+
     // The library-relative paths of the files removed, for a cloud-drive
     // device to remove from the drive as well.
     Ok(blobs)
@@ -578,7 +586,7 @@ pub(crate) fn do_update_reading_progress(
     Ok(should_finish)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_pages(id: String, pages: i32, db: State<'_, Db>) -> AppResult<()> {
     // Local-only — `pages` is derived from the book file on this device and
     // not part of the sync contract. Plain DB write, no SyncWriter.
@@ -643,7 +651,7 @@ fn do_mark_finished(db: &Db, sync: &SyncWriter, id: &str) -> AppResult<()> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mark_finished(id: String, db: State<'_, Db>, sync: State<'_, SyncWriter>) -> AppResult<()> {
     do_mark_finished(&db, &sync, &id)
 }
@@ -660,6 +668,7 @@ pub(crate) fn do_update_book(
     let device = sync.self_device().to_string();
     sync.with_tx_now(db, |tx, now, events| {
         if let Some(t) = title {
+            crate::commands::book_title::keep_original(tx, id, t)?;
             tx.execute(
                 "UPDATE books SET title = ?1, updated_at = ?2, updated_by_device = ?3 WHERE id = ?4",
                 params![t, now, device, id],
@@ -707,7 +716,7 @@ pub(crate) fn do_update_book(
     query_book(db, id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_status(
     id: String,
     status: String,
@@ -718,7 +727,7 @@ pub fn update_book_status(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_metadata(
     id: String,
     title: String,
