@@ -46,7 +46,7 @@ export default function ReaderDiagnosticsPanel({ open, onClose }: ReaderDiagnost
       description={t("reader.diagnostics.description")}
       closeLabel={t("reader.diagnostics.close")}
       onClose={onClose}
-      className="h-[min(640px,calc(100dvh-32px))]"
+      className="h-[min(640px,calc(var(--app-viewport-height,100dvh)-32px))]"
       bodyClassName="flex flex-1 flex-col"
       footer={(
         <>

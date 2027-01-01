@@ -69,6 +69,21 @@ test("opened again it is in the same folder, but another drive starts at its top
   assert.equal(browser.get().items, null);
 });
 
+test("a search ends with its folder, and with closing the browser", async () => {
+  const { browser, answer } = drive();
+  browser.open(HOME);
+  await answer([item("a", true)]);
+  browser.search("moby");
+  await answer([item("a", true)]);
+  assert.equal(browser.get().query, "moby", "an answer from the drive leaves it");
+  browser.go("a");
+  assert.equal(browser.get().query, "");
+  browser.search("dick");
+  browser.open(HOME);
+  assert.equal(browser.get().query, "", "opened again it shows the whole folder");
+  assert.equal(browser.get().folder, "a");
+});
+
 test("a folder that cannot be read says why, and trying again clears it", async () => {
   const { browser, answer, refuse } = drive();
   browser.open(HOME);

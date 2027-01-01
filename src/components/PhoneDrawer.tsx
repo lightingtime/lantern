@@ -1133,7 +1133,10 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       >
         <div
           ref={deskInnerRef}
-          className="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain pl-[max(16px,var(--spacing-safe-left))] pt-[calc(var(--spacing-safe-top)+12px)] pb-[calc(var(--spacing-safe-bottom)+24px)]"
+          // A narrow Mac window has this layout too, with its buttons top left.
+          className={`min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain pl-[max(16px,var(--spacing-safe-left))] pb-[calc(var(--spacing-safe-bottom)+24px)] ${
+            platform.hasTitleBarInset ? "pt-titlebar" : "pt-[calc(var(--spacing-safe-top)+12px)]"
+          }`}
         >
           <div className="mb-4 flex items-center justify-between gap-2 px-0.5">
             <h2 className="text-headline font-semibold tracking-[-0.3px] text-text-primary">

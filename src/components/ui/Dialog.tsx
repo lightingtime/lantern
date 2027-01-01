@@ -55,6 +55,9 @@ const DIALOG_MOTION: CompositorPresenceSpec = {
  *   something they would lose. `dismissible={false}` (work in progress that
  *   cannot be stopped) ignores both.
  * - Focus moves in when it opens and back to the opener when it closes.
+ * - Its height stops at `--app-viewport-height`, what the on-screen keyboard
+ *   leaves (`keyboard-viewport.ts`). It is centred, so measured against `100dvh`
+ *   its title and first field ran off the top of an iPad on its side.
  * - It leaves with the dialog exit; for that the caller mounts it inside
  *   `<Presence>` (`<Presence>{open && <XDialog/>}</Presence>`), or passes
  *   `open` and keeps it mounted.
@@ -193,7 +196,7 @@ function DialogLayer({
         aria-busy={ariaBusy}
         tabIndex={-1}
         data-dialog-size={size}
-        className={`surface-dialog relative flex max-h-[calc(100dvh-32px)] flex-col p-5 outline-none ${WIDTH[size]} ${
+        className={`surface-dialog relative flex max-h-[calc(var(--app-viewport-height,100dvh)-32px)] flex-col p-5 outline-none ${WIDTH[size]} ${
           fullScreenOnPhone ? PHONE_FULL_SCREEN : ""
         } ${className}`}
       >

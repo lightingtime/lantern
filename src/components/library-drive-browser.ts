@@ -37,6 +37,8 @@ export interface DriveOutcome {
 export interface DriveBrowserState {
   /** The open folder, `""` for the address itself. */
   folder: string;
+  /** What is typed in the search field, for this folder and this opening only. */
+  query: string;
   /** Its content, or null before the first answer. */
   items: DriveItem[] | null;
   loading: boolean;
@@ -66,6 +68,7 @@ export function sortDriveItems(items: readonly DriveItem[]): DriveItem[] {
 export function createLibraryDriveBrowser(call: Call) {
   const EMPTY: DriveBrowserState = {
     folder: "",
+    query: "",
     items: null,
     loading: false,
     listErrorKey: null,
@@ -103,13 +106,16 @@ export function createLibraryDriveBrowser(call: Call) {
   /** Open a folder. One already seen shows at once, while the drive is asked again. */
   const go = (folder: string) => {
     const items = listings.get(folder) ?? null;
-    set({ folder, items });
+    set({ folder, query: "", items });
     void reload();
   };
 
-  /** The browser is shown: the same place as before, unless the drive is another one. */
+  const search = (query: string) => set({ query });
+
+  /** The browser is shown: the same place as before, unless the drive is another one, and the whole folder. */
   const open = (account: Pick<LibraryDriveAccount, "server_url" | "username">) => {
     const key = `${account.server_url}\n${account.username}`;
+    set({ query: "" });
     if (key !== accountKey) {
       accountKey = key;
       listings = new Map();
@@ -184,6 +190,7 @@ export function createLibraryDriveBrowser(call: Call) {
   return {
     open,
     go,
+    search,
     reload,
     add,
     cancel,

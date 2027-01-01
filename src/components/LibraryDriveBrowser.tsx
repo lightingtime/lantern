@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import { Check, ChevronLeft, ChevronRight, FileText, FolderOpen, Search } from "./icons.ts";
@@ -39,11 +39,8 @@ interface Props {
 export default function LibraryDriveBrowser({ open, account, onClose, phone }: Props) {
   const { t } = useTranslation();
   const state = useDriveBrowser();
-  const { folder } = state;
+  const { folder, query } = state;
   const { dialog: consentDialog, requestConsent } = useCellularDownloadConsent();
-  const [search, setSearch] = useState({ folder, query: "" });
-  // What was typed belongs to the folder it was typed in.
-  const query = search.folder === folder ? search.query : "";
 
   const { server_url, username } = account;
   useEffect(() => {
@@ -64,7 +61,7 @@ export default function LibraryDriveBrowser({ open, account, onClose, phone }: P
       <input
         type="text"
         value={query}
-        onChange={(event) => setSearch({ folder, query: event.target.value })}
+        onChange={(event) => driveBrowser.search(event.target.value)}
         placeholder={t("libraryDrive.find")}
         aria-label={t("libraryDrive.find")}
         spellCheck={false}

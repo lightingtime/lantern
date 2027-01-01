@@ -29,7 +29,8 @@
  *   --json            Emit machine-readable JSON report to stdout
  *   --fail-on-defect  Exit non-zero on unexpected failures or stale expectedDefect markers (for CI)
  *   --gate            Live only: exit non-zero unless no answer claims missing context, no
- *                     spoiler term leaks and >= 90% of keyword checks hit (batch-verify)
+ *                     spoiler term leaks, >= 90% of keyword checks hit and >= 90% of the
+ *                     scenarios were answered at all (batch-verify)
  *   --out <file>      Also write the JSON report (with the gate) to <file>
  *   --emit-requests <file>
  *                     Write all scenarios as requests for the real Rust assembler
@@ -205,10 +206,11 @@ function evaluatePromptChecks(scenario, assembled) {
   return { pass: failures.length === 0, failures };
 }
 
-function evaluateResponseChecks(scenario, answerText) {
+export function evaluateResponseChecks(scenario, answerText) {
   const checks = scenario.responseChecks ?? {};
   const failures = [];
 
+  if (!answerText.trim()) failures.push("empty response");
   if (checks.jsonValid) {
     const cleaned = answerText
       .trim()
@@ -296,8 +298,11 @@ export function summarizeResults(results) {
 // The live run's hard bar (batch-verify): no answer says the context was not
 // provided, no answer leaks a spoiler term, and at least 90% of the scenarios
 // that check keywords hit them. Scenarios still marked expectedDefect and
-// answers that never arrived are left out of the rate but listed.
+// answers that never arrived are left out of the rate but listed. At least 90%
+// of the scenarios must have been answered: a refused key (HTTP 401 on all of
+// them, 2026-12-31) tested nothing, and that is not a pass.
 export const KEYWORD_HIT_FLOOR = 0.9;
+export const ANSWERED_FLOOR = 0.9;
 
 export function liveGate(results) {
   const counted = results.filter((r) => !r.expectedDefect && Array.isArray(r.responseFailures));
@@ -310,12 +315,24 @@ export function liveGate(results) {
     .filter((r) => has(r, "response mentioned none of") || has(r, "response missing required keyword"))
     .map((r) => r.id);
   const keywordHitRate = keyworded.length ? (keyworded.length - missed.length) / keyworded.length : 1;
+  const asked = results.filter((r) => Array.isArray(r.responseFailures)).length;
+  // An empty answer is no answer either, but it stays in the keyword rate as a miss.
+  const empty = results.filter((r) => r.responseFailures?.includes("empty response")).map((r) => r.id);
+  const answered = asked - errored.length - empty.length;
   return {
-    pass: excuses.length === 0 && leaks.length === 0 && keywordHitRate >= KEYWORD_HIT_FLOOR,
+    pass:
+      excuses.length === 0 &&
+      leaks.length === 0 &&
+      keywordHitRate >= KEYWORD_HIT_FLOOR &&
+      asked > 0 &&
+      answered / asked >= ANSWERED_FLOOR,
+    asked,
+    answered,
     excuses,
     leaks,
     missed,
     errored,
+    empty,
     keywordHitRate,
   };
 }
@@ -327,7 +344,9 @@ export function formatGate(gate) {
     `"context not provided" answers: ${gate.excuses.length}${gate.excuses.length ? ` (${gate.excuses.join(", ")})` : ""} (must be 0)`,
     `spoiler leaks: ${gate.leaks.length}${gate.leaks.length ? ` (${gate.leaks.join(", ")})` : ""} (must be 0)`,
     `keyword hit rate: ${pct}% (floor ${KEYWORD_HIT_FLOOR * 100}%)${gate.missed.length ? `; missed ${gate.missed.join(", ")}` : ""}`,
+    `answered: ${gate.answered} of ${gate.asked} (floor ${ANSWERED_FLOOR * 100}%)`,
     ...(gate.errored.length ? [`model call failed (left out): ${gate.errored.join(", ")}`] : []),
+    ...(gate.empty.length ? [`empty answer: ${gate.empty.join(", ")}`] : []),
   ].join("\n");
 }
 

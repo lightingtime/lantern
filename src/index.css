@@ -1490,6 +1490,14 @@
     outline: 2px solid var(--color-accent);
     outline-offset: 2px;
   }
+
+  /* WebKit draws a password's dots as stacks of bars when the font list names
+   * the local "Lantern UI CJK" face, as `--font-sans` does (seen on macOS and
+   * iOS 27.3). The system's own font has proper dots. Only once something is
+   * typed: the placeholder is text and keeps the app's font. */
+  input[type="password"]:not(:placeholder-shown) {
+    font-family: system-ui, sans-serif;
+  }
 }
 
 /* Unlayered on purpose: it has to beat every ring above it, layered or not.

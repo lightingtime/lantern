@@ -79,8 +79,9 @@ export function useDriveImport({ importFiles, onOutcome, isNarrow }: {
   const startImport = useCallback<StartImport>((event) => {
     const anchor = event?.currentTarget ?? null;
     if (nativeMenu && shouldUseNativeMenus()) {
-      // The iPad's own + sends no element; it sits in the top right corner.
-      const anchorRect = measureElementRect(anchor, { x: window.innerWidth - 48, y: 48 });
+      // The iPad's own + sends no element: under its middle, left of the
+      // settings button (measured on an iPad Air, both ways up).
+      const anchorRect = measureElementRect(anchor, { x: window.innerWidth - 94, y: 80 });
       void presentNativeContextMenu({ anchorRect, nodes: nativeMenu }).then(({ actionId }) => {
         if (actionId) importFrom(actionId);
       });

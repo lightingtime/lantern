@@ -4,7 +4,8 @@ name: AI eval (real model)
 # per batch (batch-verify.yml) and by hand. The fast checks run the same
 # scenarios without a model (`npm run eval:ai`). Hard bar (`--gate`): no
 # answer says the book context was not provided, no answer leaks a spoiler
-# term, and at least 90% of the keyword checks hit. The key is the repository
+# term, at least 90% of the keyword checks hit and at least 90% of the
+# scenarios got an answer at all. The key is the repository
 # secret LANTERN_EVAL_KEY (a test-only key); LANTERN_EVAL_BASE_URL and
 # LANTERN_EVAL_MODEL pick the OpenAI-compatible endpoint and model. Without
 # the key the job says so and passes, so a fork or a fresh clone stays green.

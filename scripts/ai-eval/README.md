@@ -53,4 +53,4 @@ node scripts/ai-eval/run-eval.mjs --rust --live --gate --fail-on-defect --out re
 
 ## 真模型评测（攒批 / 手动触发）
 
-`batch-verify.yml` 每批调用 `ai-eval-live.yml`（也支持 `workflow_dispatch` 手动触发）：`run-eval.mjs --live --gate --rust-prompts ...`。硬门槛：不准有回答说「没提供上下文」、不准漏剧透词（都要 0），关键词命中率 ≥ 90%；仍标 `expectedDefect` 的场景不计入。需要仓库 secret `LANTERN_EVAL_KEY`（测试专用 key），`LANTERN_EVAL_BASE_URL`、`LANTERN_EVAL_MODEL` 选接口和模型；没有 key 时跳过并提示。报告 JSON 上传为 `ai-eval-live` 附件。
+`batch-verify.yml` 每批调用 `ai-eval-live.yml`（也支持 `workflow_dispatch` 手动触发）：`run-eval.mjs --live --gate --rust-prompts ...`。硬门槛：不准有回答说「没提供上下文」、不准漏剧透词（都要 0），关键词命中率 ≥ 90%，至少 90% 的场景真的收到了模型回答（密钥失效、全部 401 时算失败，不算通过）；仍标 `expectedDefect` 的场景不计入。需要仓库 secret `LANTERN_EVAL_KEY`（测试专用 key），`LANTERN_EVAL_BASE_URL`、`LANTERN_EVAL_MODEL` 选接口和模型；没有 key 时跳过并提示。报告 JSON 上传为 `ai-eval-live` 附件。

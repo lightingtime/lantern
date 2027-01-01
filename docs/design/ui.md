@@ -271,6 +271,8 @@ Settled with maple on 2026-12-05 (D1):
 - **Title top left, no icon.** A dangerous action says so with the red primary
   (`<Button variant="danger">`), not with a picture.
 - **× only on `lg`.** `sm` and `md` close with 取消 and Escape.
+- **It fits above the on-screen keyboard.** Heights are measured against
+  `var(--app-viewport-height,100dvh)`, never `100dvh` alone.
 - **Buttons bottom right**, cancel first, the one primary last (one amber
   primary per screen; a delete is red).
 - **Escape closes the topmost layer only**, never the one under it

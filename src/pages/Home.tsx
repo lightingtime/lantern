@@ -1089,7 +1089,7 @@ export default function Home() {
           : isCollectionFilter
             ? t("home.noCollectionBooks")
             : shelfFilter !== "all"
-              ? t("home.noFilteredBooks", { filter: shelfFilter })
+              ? t(shelfFilter === "finished" ? "home.noFinishedBooks" : "home.noReadingBooks")
               : t(platform.hasDragDrop ? "home.empty" : "home.emptyNoDrop")}
       </p>
       {libraryEmpty && (
